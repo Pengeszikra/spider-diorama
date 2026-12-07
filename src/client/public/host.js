@@ -6,7 +6,8 @@
 //   the planet choice (Select your planet base form: Globe, Flat Earth or Cube).
 //
 // The post's card in the feed shows the turntable of what the camera showed at /daily, as an animated GIF (from where the eye
-// was, round the middle of the objects in view; none in view: the whole scene from three quarters; an empty view: none).
+// was, round the middle of the objects in view; none in view: the whole scene from three quarters). An empty scene is posted
+// as the globe, each land in a random material.
 //
 // The scene travels gzipped and base64-coded (a 3Draft scene shrinks 5-10 x), so a bigger model still fits in one request
 // and in one Redis value.
@@ -25,10 +26,10 @@
   };
   // the card's GIF: smaller until it fits (a post carries at most GIF_MAX bytes of it); null when it cannot be made
   const GIF_MAX = 900_000;
-  const cardGif = async (api) => {
+  const cardGif = async (api, whole = false) => {
     for (const o of [{ size: 288, frames: 24 }, { size: 224, frames: 18 }, { size: 160, frames: 12 }]) {
       try {
-        const bytes = await api.gif?.({ ...o, seconds: 3 });
+        const bytes = await api.gif?.({ ...o, seconds: 3, whole });
         if (!bytes) return null;
         if (bytes.length <= GIF_MAX) return b64(bytes);
       } catch {
@@ -64,10 +65,16 @@
         free: true,
         run: async (arg, api) => {
           if (api.viewOnly()) return 'daily: this post only shows a model; open Spider Diorama to build one';
-          if (!api.objects()) return 'daily: the scene is empty, make something first';
+          let whole = false;
+          if (!api.objects()) {
+            // nothing made: the post shows the globe, its lands in random materials (its card: the whole globe turning)
+            if (!api.globe) return 'daily: the scene is empty, make something first';
+            await api.globe();
+            whole = true;
+          }
           const title = String(arg ?? '').trim().slice(0, 120);
           api.note(`daily: drawing the card… ${NOTICE}`);
-          const gif = await cardGif(api);
+          const gif = await cardGif(api, whole);
           api.note(`daily: posting… ${NOTICE}`);
           const r = await call('/api/daily', { title, objects: api.objects(), scene: await pack(api.scene(title || 'daily')), gif });
           // posted: out of the program (back to the feed, or to the new post)

@@ -5,7 +5,7 @@ professional review; it does not claim that anything here meets any law or polic
 
 ## spider-diorama (Reddit / Devvit)
 
-- `/daily` publishes user-made worlds as **public Reddit posts** made by the app (`reddit.submitCustomPost`), in the subreddit the
+- `/daily` publishes user-made worlds (an empty scene is posted as the globe with random land materials) as **public Reddit posts** made by the app (`reddit.submitCustomPost`), in the subreddit the
   app is installed in. The post title is the user's text (up to 120 characters).
 - The scene (a gzipped 3Draft scene file), the title, the author's username and the object count are kept in the app's Redis,
   keyed by post id (`post:`, `scene:`, `meta:`), and the post card's turntable GIF of the model (`gif:`, at most about 1 MB). Nothing else is stored; there are no accounts.
