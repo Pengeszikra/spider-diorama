@@ -30,18 +30,21 @@
     .then(async (d) => (d.mode === 'daily' ? { viewOnly: true, scene: d.scene ? await unpack(d.scene) : null, title: d.title, author: d.author } : { mode: d.mode, user: d.user, intro: 'planet' }))
     .catch(() => ({})); // (outside Reddit: plain Spider-Paint)
 
+  // shown before a world goes public (the /daily hint and the posting note), no dialog; the full text: /legal
+  const NOTICE = "By publishing this world, you confirm that you are responsible for its content and that it complies with applicable laws and Reddit's policies. Full disclaimer: /legal";
+
   globalThis.SPIDER_HOST = {
     ready,
     commands: [
       {
         names: ['daily'],
-        hint: 'post this model to the subreddit: a new post that shows it in a viewer (look round, no editing) · /daily <title>',
+        hint: `post this model to the subreddit: a new post that shows it in a viewer (look round, no editing) · /daily <title> · ${NOTICE}`,
         free: true,
         run: async (arg, api) => {
           if (api.viewOnly()) return 'daily: this post only shows a model; open Spider Diorama to build one';
           if (!api.objects()) return 'daily: the scene is empty, make something first';
           const title = String(arg ?? '').trim().slice(0, 120);
-          api.note('daily: posting…');
+          api.note(`daily: posting… ${NOTICE}`);
           const r = await call('/api/daily', { title, objects: api.objects(), scene: await pack(api.scene(title || 'daily')) });
           // posted: out of the program (back to the feed, or to the new post)
           setTimeout(() => globalThis.SPIDER_DEVVIT?.leave(r.url), 1200);

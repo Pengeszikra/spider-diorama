@@ -31,3 +31,8 @@ export const dailyOf = async (postId: string) => {
   const [scene, meta] = await Promise.all([redis.get(`scene:${postId}`), redis.get(`meta:${postId}`)]);
   return { scene: scene ?? null, meta: meta ? (JSON.parse(meta) as Meta) : null };
 };
+
+// everything kept for a post (when it is deleted)
+export const forgetPost = async (postId: string): Promise<void> => {
+  await redis.del(`post:${postId}`, `scene:${postId}`, `meta:${postId}`);
+};

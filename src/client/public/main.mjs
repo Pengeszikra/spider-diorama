@@ -5481,7 +5481,7 @@
       if (helpLoaded) return;
       try {
         const get = async (f) => {
-          const res = await fetch(`help/${f}`);
+          const res = await fetch(/^DISCLAIMER(\.hu)?\.md$/.test(f) ? f : `help/${f}`); // (the disclaimer: the repository's own files, beside index.html)
           if (!res.ok) throw new Error(`${f}: ${res.status}`);
           return res.text();
         };
@@ -5493,6 +5493,8 @@
           const md = await get('import.md').catch(() => null);
           if (md) (helpMd['import.md'] = md), helpIndex.push({ file: 'import.md', title: 'Free models' });
         }
+        // the disclaimer in the other language too (the section is the English one; its link opens this)
+        if (helpIndex.some((x) => x.file === 'DISCLAIMER.md')) helpMd['DISCLAIMER.hu.md'] = await get('DISCLAIMER.hu.md').catch(() => null);
         helpLoaded = true;
         showHelp('index.md');
       } catch (err) {
@@ -10734,6 +10736,15 @@
           vvClear();
           redraw();
           return n ? `sketch: ${n} stroke${n === 1 ? '' : 's'} forgotten` : 'sketch: nothing to clear';
+        } },
+        { names: ['legal'], hint: 'the content disclaimer, in the help: /legal (your browser\'s language) · /legal en · /legal hu', free: true, run: async (a) => {
+          const w = String(a ?? '').trim().toLowerCase();
+          const hu = w === 'hu' || (w !== 'en' && /^hu\b/.test((navigator.language || '').toLowerCase()));
+          await openHelp(true);
+          const file = hu ? 'DISCLAIMER.hu.md' : 'DISCLAIMER.md';
+          if (!helpMd[file]) return 'legal: the disclaimer could not be loaded (DISCLAIMER.md beside the program)';
+          showHelp(file);
+          return hu ? 'Jogi információk (Esc: vissza)' : 'Legal (Esc: back)';
         } },
         { names: ['tint'], hint: 'the sketch\'s colour: /tint #4dabf7 · a colour name · a material\'s name · /tint (back to orange)', free: true, run: (a) => {
           const w = String(a ?? '').trim();

@@ -9,6 +9,7 @@
 //                               client calls it needs, bundled by Vite). The PWA links (icon, manifest) go.
 //   src/client/public/          main.mjs, inline-N.js and what they load at run time, at the same paths as in Spider-Paint
 //                               (the page fetches them relative to itself): engine/, src/, models/, help/.
+//   src/client/public/DISCLAIMER.md, DISCLAIMER.hu.md   the content disclaimer (/legal shows it).
 //   src/client/public/SPIDER-PAINT.txt   which Spider-Paint version it is.
 import { readFileSync, writeFileSync, rmSync, cpSync, mkdirSync, existsSync, readdirSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
@@ -29,6 +30,8 @@ for (const d of DIRS) rmSync(join(pub, d), { recursive: true, force: true });
 mkdirSync(pub, { recursive: true });
 for (const f of readdirSync(pub)) if (f === 'main.mjs' || /^inline-\d+\.js$/.test(f)) rmSync(join(pub, f));
 for (const d of DIRS) cpSync(join(from, d), join(pub, d), { recursive: true });
+// the content disclaimer (the help's /legal fetches it beside the page)
+for (const f of ['DISCLAIMER.md', 'DISCLAIMER.hu.md']) cpSync(join(from, f), join(pub, f));
 
 // the page
 let html = readFileSync(join(from, 'index.html'), 'utf8');
