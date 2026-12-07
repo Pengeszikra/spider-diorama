@@ -30,6 +30,15 @@ for (const d of DIRS) rmSync(join(pub, d), { recursive: true, force: true });
 mkdirSync(pub, { recursive: true });
 for (const f of readdirSync(pub)) if (f === 'main.mjs' || /^inline-\d+\.js$/.test(f)) rmSync(join(pub, f));
 for (const d of DIRS) cpSync(join(from, d), join(pub, d), { recursive: true });
+// the LARK-4C stories (Spider-Paint keeps them for its tests, 8 MB): not in the post; the list takes them from 3draft-models
+const LOCAL_ONLY = /^lark-4.*\.3draft$/;
+for (const f of readdirSync(join(pub, 'models'))) if (LOCAL_ONLY.test(f)) rmSync(join(pub, 'models', f));
+{
+  const at = join(pub, 'models', 'index.json');
+  const idx = JSON.parse(readFileSync(at, 'utf8'));
+  idx.scenes = (idx.scenes ?? []).filter((x) => !LOCAL_ONLY.test(x.file ?? ''));
+  writeFileSync(at, `${JSON.stringify(idx, null, 2)}\n`);
+}
 // the content disclaimer (the help's /legal fetches it beside the page)
 for (const f of ['DISCLAIMER.md', 'DISCLAIMER.hu.md']) cpSync(join(from, f), join(pub, f));
 

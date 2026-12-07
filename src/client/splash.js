@@ -7,8 +7,13 @@ $('start').addEventListener('click', (e) => requestExpandedMode(e, 'game'));
 
 const start = async () => {
   try {
-    const d = await (await fetch('/api/init')).json();
+    const d = await (await fetch('/api/card')).json();
     if (d.mode === 'daily') {
+      if (d.gif) {
+        $('pic').src = `data:image/gif;base64,${d.gif}`;
+        $('pic').hidden = false;
+        document.body.classList.add('pictured');
+      }
       $('kicker').textContent = 'Spider Diorama · daily';
       $('title').textContent = d.title || 'A model';
       $('text').textContent = `by u/${d.author ?? '?'} · ${d.objects ?? '?'} object${d.objects === 1 ? '' : 's'} · look round it in 3D`;

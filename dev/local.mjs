@@ -28,15 +28,19 @@ const server = createServer(async (req, res) => {
     const p = posts.get(postOf(req));
     return json(res, 200, p ? { status: 'ok', mode: 'daily', scene: p.scene, ...p.meta } : { status: 'ok', mode: 'app', user: 'local' });
   }
+  if (url.pathname === '/api/card') {
+    const p = posts.get(postOf(req));
+    return json(res, 200, p ? { status: 'ok', mode: 'daily', ...p.meta, gif: p.gif ?? null } : { status: 'ok', mode: 'app' });
+  }
   if (url.pathname === '/api/daily' && req.method === 'POST') {
     let body = '';
     for await (const chunk of req) body += chunk;
-    const { title, scene, objects } = JSON.parse(body || '{}');
+    const { title, scene, objects, gif } = JSON.parse(body || '{}');
     if (typeof scene !== 'string' || !scene) return json(res, 400, { status: 'error', message: 'No scene to post' });
     const id = `t3_local${next++}`;
     const t = `${title || 'A Spider Diorama model'} · by u/local`;
-    posts.set(id, { scene, meta: { title: t, author: 'local', objects } });
-    console.log(`daily post ${id}: ${t} (${Math.round(scene.length / 1024)} kB packed) -> http://localhost:${server.address().port}/game.html?post=${id}`);
+    posts.set(id, { scene, gif: typeof gif === 'string' ? gif : null, meta: { title: t, author: 'local', objects } });
+    console.log(`daily post ${id}: ${t} (${Math.round(scene.length / 1024)} kB packed, card GIF ${gif ? `${Math.round(gif.length / 1024)} kB` : 'none'}) -> http://localhost:${server.address().port}/game.html?post=${id}`);
     return json(res, 200, { status: 'ok', id, title: t, url: `/game.html?post=${id}` });
   }
   if (url.pathname.startsWith('/api/')) return json(res, 404, { status: 'error', message: 'no such endpoint' });

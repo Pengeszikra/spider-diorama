@@ -1,7 +1,7 @@
 {
   "private": true,
   "name": "spider-diorama",
-  "version": "26.12.7009",
+  "version": "26.12.7010",
   "license": "MIT",
   "type": "module",
   "scripts": {

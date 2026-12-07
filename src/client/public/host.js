@@ -5,6 +5,9 @@
 // - In a daily post, `ready` hands Spider-Paint that post's scene and asks for the viewer; in the app's post it starts with
 //   the planet choice (Select your planet base form: Globe, Flat Earth or Cube).
 //
+// The post's card in the feed shows the turntable of what the camera showed at /daily, as an animated GIF (from where the eye
+// was, round the middle of the objects in view; none in view: the whole scene from three quarters; an empty view: none).
+//
 // The scene travels gzipped and base64-coded (a 3Draft scene shrinks 5-10 x), so a bigger model still fits in one request
 // and in one Redis value.
 (() => {
@@ -14,6 +17,25 @@
     let s = '';
     for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     return btoa(s);
+  };
+  const b64 = (bytes) => {
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(s);
+  };
+  // the card's GIF: smaller until it fits (a post carries at most GIF_MAX bytes of it); null when it cannot be made
+  const GIF_MAX = 900_000;
+  const cardGif = async (api) => {
+    for (const o of [{ size: 288, frames: 24 }, { size: 224, frames: 18 }, { size: 160, frames: 12 }]) {
+      try {
+        const bytes = await api.gif?.({ ...o, seconds: 3 });
+        if (!bytes) return null;
+        if (bytes.length <= GIF_MAX) return b64(bytes);
+      } catch {
+        return null; // (no GPU here: the post goes without its picture)
+      }
+    }
+    return null;
   };
   const unpack = async (b64) => {
     const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
@@ -44,8 +66,10 @@
           if (api.viewOnly()) return 'daily: this post only shows a model; open Spider Diorama to build one';
           if (!api.objects()) return 'daily: the scene is empty, make something first';
           const title = String(arg ?? '').trim().slice(0, 120);
+          api.note(`daily: drawing the card… ${NOTICE}`);
+          const gif = await cardGif(api);
           api.note(`daily: posting… ${NOTICE}`);
-          const r = await call('/api/daily', { title, objects: api.objects(), scene: await pack(api.scene(title || 'daily')) });
+          const r = await call('/api/daily', { title, objects: api.objects(), scene: await pack(api.scene(title || 'daily')), gif });
           // posted: out of the program (back to the feed, or to the new post)
           setTimeout(() => globalThis.SPIDER_DEVVIT?.leave(r.url), 1200);
           return `daily: posted "${r.title}"`;
