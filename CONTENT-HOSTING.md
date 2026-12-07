@@ -8,8 +8,8 @@ professional review; it does not claim that anything here meets any law or polic
 - `/daily` publishes user-made worlds as **public Reddit posts** made by the app (`reddit.submitCustomPost`), in the subreddit the
   app is installed in. The post title is the user's text (up to 120 characters).
 - The scene (a gzipped 3Draft scene file), the title, the author's username and the object count are kept in the app's Redis,
-  keyed by post id (`post:`, `scene:`, `meta:`). Nothing else is stored; there are no accounts.
-- When a post is deleted (by its author, a moderator or Reddit) the `onPostDelete` trigger deletes those three keys
+  keyed by post id (`post:`, `scene:`, `meta:`), and the post card's turntable GIF of the model (`gif:`, at most about 1 MB). Nothing else is stored; there are no accounts.
+- When a post is deleted (by its author, a moderator or Reddit) the `onPostDelete` trigger deletes those keys
   (`src/server/routes/triggers.ts`). Not yet tried on Reddit itself.
 - Moderation is Reddit's own: posts can be reported, removed and locked with the normal Reddit tools; the app adds no
   moderation of its own and no filter of scene contents (a scene is geometry, colours and a title).
