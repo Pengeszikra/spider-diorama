@@ -22,7 +22,7 @@ step by step into a diorama builder.
 |---|---|
 | `src/client/game.html` | Spider-Paint's `index.html` (the expanded post), made by the sync |
 | `src/client/public/` | what that page loads, at Spider-Paint's own paths: `main.mjs` (its module), `inline-N.js`, `engine/`, `src/`, `models/`, `help/` (all from the sync), plus our own `host.js` (the `/daily` command and the viewer) and `boot.js` (starts `main.mjs`) |
-| `src/client/splash.*` | the feed card |
+| `src/client/splash.*` | the feed card (the default inline entrypoint): the app's post shows `src/client/public/cover.webp` full size with the words and the button at the bottom; a daily post shows its turntable GIF |
 | `src/server/` | Hono on Devvit: `/api/init` (which post is this: the app, or a daily post and its scene), `/api/daily` (a new daily post), the menu item and the install trigger |
 | `tools/sync-spider-paint.mjs` | brings Spider-Paint over |
 | `dev/local.mjs` | a local stand-in for Reddit |

@@ -30,13 +30,16 @@ for (const d of DIRS) rmSync(join(pub, d), { recursive: true, force: true });
 mkdirSync(pub, { recursive: true });
 for (const f of readdirSync(pub)) if (f === 'main.mjs' || /^inline-\d+\.js$/.test(f)) rmSync(join(pub, f));
 for (const d of DIRS) cpSync(join(from, d), join(pub, d), { recursive: true });
-// the LARK-4C stories (Spider-Paint keeps them for its tests, 8 MB): not in the post; the list takes them from 3draft-models
-const LOCAL_ONLY = /^lark-4.*\.3draft$/;
-for (const f of readdirSync(join(pub, 'models'))) if (LOCAL_ONLY.test(f)) rmSync(join(pub, 'models', f));
+// the deep sky (a universe to try, 1 MB) stays out of the post: a diorama is built on a planet; the list takes it from
+// 3draft-models if asked. The LARK-4C stories come along.
+const LEFT_OUT = /^deepsky\.3draft$/;
+for (const f of readdirSync(join(pub, 'models'))) if (LEFT_OUT.test(f)) rmSync(join(pub, 'models', f));
 {
   const at = join(pub, 'models', 'index.json');
   const idx = JSON.parse(readFileSync(at, 'utf8'));
-  idx.scenes = (idx.scenes ?? []).filter((x) => !LOCAL_ONLY.test(x.file ?? ''));
+  idx.scenes = (idx.scenes ?? []).filter((x) => !LEFT_OUT.test(x.file ?? ''));
+  if (Array.isArray(idx.offline)) idx.offline = idx.offline.filter((f) => !LEFT_OUT.test(f));
+  idx.about = String(idx.about ?? '').replace(/ and the deep sky \(the universe to try\),? and /, ' and ');
   writeFileSync(at, `${JSON.stringify(idx, null, 2)}\n`);
 }
 // the content disclaimer (the help's /legal fetches it beside the page)
