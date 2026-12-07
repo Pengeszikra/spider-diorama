@@ -1,6 +1,6 @@
 // spider-diorama's side of Spider-Paint (it runs before Spider-Paint's module: Spider-Paint reads globalThis.SPIDER_HOST).
 //
-// - /daily [title]: the model on screen goes to the subreddit as a new post. The post opens a viewer: the same Spider-Paint,
+// - /daily [title]: the model on screen goes to the subreddit as a new post, then the program closes. The post opens a viewer: the same Spider-Paint,
 //   with the HUD to look round but without its edit parts (no Q, no VV, no painting).
 // - In a daily post, `ready` hands Spider-Paint that post's scene and asks for the viewer; in the app's post it starts with
 //   the planet choice (Select your planet base form: Globe, Flat Earth or Cube).
@@ -43,6 +43,8 @@
           const title = String(arg ?? '').trim().slice(0, 120);
           api.note('daily: posting…');
           const r = await call('/api/daily', { title, objects: api.objects(), scene: await pack(api.scene(title || 'daily')) });
+          // posted: out of the program (back to the feed, or to the new post)
+          setTimeout(() => globalThis.SPIDER_DEVVIT?.leave(r.url), 1200);
           return `daily: posted "${r.title}"`;
         },
       },

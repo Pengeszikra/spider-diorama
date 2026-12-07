@@ -5414,7 +5414,7 @@
     const helpEl = document.getElementById('helpPanel');
     const helpDoc = document.getElementById('helpDoc');
     const storyPanelEl = document.getElementById('storyPanel');
-    const sidePanels = [paletteEl, helpEl, storyPanelEl, document.getElementById('charPanel'), document.getElementById('svgPanel')];
+    const sidePanels = [paletteEl, storyPanelEl, document.getElementById('charPanel'), document.getElementById('svgPanel')];
     const syncScrim = () => (scrim.hidden = keyPanel.hidden);
     const closeModals = () => toggleKeys(false);
     const closeSide = () => {
@@ -5425,12 +5425,34 @@
       for (const p of sidePanels) p.hidden = p !== el || !on;
     };
     document.getElementById('palClose').addEventListener('click', closeSide);
-    document.getElementById('helpClose').addEventListener('click', closeSide);
     let helpLoaded = false;
-    const toggleHelp = async () => {
-      openSide(helpEl);
-      if (!helpEl.hidden) await ensureHelp();
+    // the help is a full-screen page over everything (spi3derr's help): open, it takes the keys (helpKeys below)
+    const openHelp = async (on = helpEl.hidden) => {
+      helpEl.hidden = !on;
+      if (on) await ensureHelp();
     };
+    const toggleHelp = () => openHelp();
+    document.getElementById('helpClose').addEventListener('click', () => openHelp(false));
+    window.addEventListener('keydown', (e) => {
+      if (helpEl.hidden || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.target?.closest?.('input, textarea, select')) return;
+      e.stopImmediatePropagation();
+      const line = 40, page = helpEl.clientHeight * 0.85;
+      const files = ['index.md', ...helpIndex.map((x) => x.file)];
+      const go = (d) => showHelp(files[(files.indexOf(helpAt) + d + files.length) % files.length]);
+      const k = e.key;
+      if (k === 'Escape' || k === 'q' || k === '?') openHelp(false);
+      else if (k === 'ArrowDown' || k === 'j') helpEl.scrollBy(0, line);
+      else if (k === 'ArrowUp' || k === 'k') helpEl.scrollBy(0, -line);
+      else if (k === 'PageDown' || k === ' ') helpEl.scrollBy(0, e.shiftKey ? -page : page);
+      else if (k === 'PageUp') helpEl.scrollBy(0, -page);
+      else if (k === 'Home' || k === 'g') helpEl.scrollTo(0, 0);
+      else if (k === 'End' || k === 'G') helpEl.scrollTo(0, helpEl.scrollHeight);
+      else if (k === 'ArrowRight' || k === 'l' || (k === 'Tab' && !e.shiftKey)) go(1);
+      else if (k === 'ArrowLeft' || k === 'h' || (k === 'Tab' && e.shiftKey)) go(-1);
+      else return; // (other keys: nothing, but no shortcut either)
+      e.preventDefault();
+    }, true);
     // The help: help/index.md lists the sections (one markdown file each); the panel shows a row of them and one section.
     // All are read once (the /help command searches them all).
     let helpIndex = [], helpMd = {}, helpAt = 'index.md';
@@ -10834,7 +10856,7 @@
         }, run: (a) => {
           const b = helpList[Number(a)];
           if (!b) return;
-          openSide(helpEl, true);
+          openHelp(true);
           showHelp(b.file, b.id);
           // the block itself: the first element under the heading that holds its words
           const key = b.text.slice(0, 40);

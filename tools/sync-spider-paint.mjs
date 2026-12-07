@@ -5,7 +5,8 @@
 //   src/client/game.html        Spider-Paint's index.html, the expanded post. Its scripts become files (a Reddit webview may
 //                               not run inline scripts): the classic ones inline-N.js, the big module main.mjs (started by
 //                               boot.js, a classic script, so Vite leaves it alone), and host.js (spider-diorama's own: the
-//                               /daily command, the viewer of a daily post) goes in first. The PWA links (icon, manifest) go.
+//                               /daily command, the viewer of a daily post) goes in first, with bridge.js (the Devvit
+//                               client calls it needs, bundled by Vite). The PWA links (icon, manifest) go.
 //   src/client/public/          main.mjs, inline-N.js and what they load at run time, at the same paths as in Spider-Paint
 //                               (the page fetches them relative to itself): engine/, src/, models/, help/.
 //   src/client/public/SPIDER-PAINT.txt   which Spider-Paint version it is.
@@ -35,7 +36,7 @@ html = html.replace(/^\s*<link rel="(icon|apple-touch-icon|manifest)"[^>]*>\n/gm
 let n = 0;
 let first = true;
 html = html.replace(/<script(\s[^>]*)?>([\s\S]*?)<\/script>/g, (all, attrs = '', body) => {
-  const host = first ? '<script src="host.js"></script>\n  ' : '';
+  const host = first ? '<script src="host.js"></script>\n  <script type="module" src="./bridge.js"></script>\n  ' : '';
   first = false;
   if (/\ssrc=/.test(attrs)) return host + all; // (already a file)
   if (/type="module"/.test(attrs)) {
