@@ -1,4 +1,32 @@
     import { PROCEDURALS, EDGE_PROCEDURALS, VOLUME_PROCEDURALS, PROCEDURAL_DEFAULTS, createTsh, readHands, TSH_BONES, TSH_JOINTS, boolean, health, validate, mergeFlat, saw, planeThroughLine, planeThroughTriangle, sectionSegments, moveVertexSet, reshape, outlineOf, faceNormal, project, initKernel, createGpu, createGl, buildInstances, bounds, orbit as orbitView, makeCamera, ray, pick, pickParts, crosshair, standOn, instantiate, lodLevel, box, merge, textMesh, faceFrame, lathe, bevel, renderView, version, displayVersion, humanoidRig, posed, posedJoints, walkPose, HUMANOID_POSES, boneMatrices, poseLift, galaxyPoints, mul4, skyScene, jointNow, hingeTo, pivotTurn, railNear, springStep, springMesh, carried as carriedBy, holderOf, moveMesh } from './engine/42d8bbd1bf71/index.js';
+    // The arrow keys are W A S D (first of all, before every other key handler): ← A, → D, ↑ W, ↓ S, held or tapped, with the
+    // same Shift / Ctrl (in the edit mode with Shift: flying, not the edit keys). They keep their own job only where they are text or list keys: in a text field, the help, the Enter box's
+    // list and the planet choice.
+    {
+      const ARROW_WASD = { ArrowUp: ['w', 'KeyW'], ArrowDown: ['s', 'KeyS'], ArrowLeft: ['a', 'KeyA'], ArrowRight: ['d', 'KeyD'] };
+      const asWasd = (e) => {
+        const m = ARROW_WASD[e.key];
+        if (!m || !e.isTrusted) return;
+        const t = e.target;
+        if (t?.closest?.('input, textarea, select, [contenteditable]')) return;
+        if (document.getElementById('helpPanel')?.hidden === false || document.getElementById('findBox')?.hidden === false) return;
+        if (document.body.classList.contains('planet')) return;
+        try {
+          if (xf) return; // (a move, turn, size, bevel under way: its own arrow keys, the nudges and the bevel's segments)
+        } catch {}
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        let edit = false; // (in the edit mode W A S D are edit keys: the arrows fly there with Shift, as the HUD's sticks do)
+        try {
+          edit = Boolean(editing);
+        } catch {}
+        const shift = e.shiftKey || edit;
+        const key = shift ? m[0].toUpperCase() : m[0];
+        (t instanceof Node ? t : document).dispatchEvent(new KeyboardEvent(e.type, { key, code: m[1], shiftKey: shift, ctrlKey: e.ctrlKey, altKey: e.altKey, metaKey: e.metaKey, repeat: e.repeat, bubbles: true, cancelable: true, composed: true }));
+      };
+      window.addEventListener('keydown', asWasd, true);
+      window.addEventListener('keyup', asWasd, true);
+    }
     import * as storyFormat from './src/spider-build/spider-build-v2.mjs'; // Spider Build v2 story files (.build.json)
     import { animatedSvg, spread, storyView, svgBackground, titledSvg } from './src/svg-anim.js';
     import { cropSvg, litSvg } from './src/svg-lit.js';
@@ -9156,7 +9184,7 @@
       <button type="button" class="fold side" title="the materials: in, out">›</button>
       <div class="matedit" hidden aria-label="The material"></div>
       <button type="button" class="fold bot" title="the sticks and the round keys: down, up">▾</button>
-      <div class="toprow"><span class="modes" aria-label="The modes that are on"></span><div class="etop"><button type="button" data-mode="vertex">1<small>pt</small></button><button type="button" data-mode="edge">2<small>ln</small></button><button type="button" data-mode="face">3<small>fc</small></button><i></i><button type="button" data-axis="x">X</button><button type="button" data-axis="y">Y</button><button type="button" data-axis="z">Z</button></div></div>
+      <div class="toprow"><span class="modes" aria-label="The modes that are on"></span><button type="button" class="fold tools" title="the edit buttons (Q): in, out">‹</button><div class="etop"><button type="button" data-mode="vertex">1<small>pt</small></button><button type="button" data-mode="edge">2<small>ln</small></button><button type="button" data-mode="face">3<small>fc</small></button><i></i><button type="button" data-axis="x">X</button><button type="button" data-axis="y">Y</button><button type="button" data-axis="z">Z</button></div></div>
       <div class="etools">
         <button type="button" data-tool="select" title="select: a tap picks, a drag turns the view">sel</button>
         <button type="button" data-tool="g" title="move: drag">G<small>move</small></button>
@@ -9373,9 +9401,10 @@
       try {
         on ? localStorage.setItem(`3draft.hud.${cls}`, '1') : localStorage.removeItem(`3draft.hud.${cls}`);
       } catch {}
-      gameHudEl.querySelector(cls === 'botclosed' ? '.fold.bot' : '.fold.side').textContent = cls === 'botclosed' ? (on ? '▴' : '▾') : on ? '‹' : '›';
+      const b = gameHudEl.querySelector({ botclosed: '.fold.bot', swclosed: '.fold.side', toolsclosed: '.fold.tools' }[cls]);
+      b.textContent = { botclosed: on ? '▴' : '▾', swclosed: on ? '‹' : '›', toolsclosed: on ? '›' : '‹' }[cls];
     };
-    for (const cls of ['botclosed', 'swclosed']) {
+    for (const cls of ['botclosed', 'swclosed', 'toolsclosed']) {
       let was = false;
       try {
         was = localStorage.getItem(`3draft.hud.${cls}`) === '1';
@@ -9384,6 +9413,7 @@
     }
     gameHudEl.querySelector('.fold.bot').addEventListener('pointerdown', (e) => (e.preventDefault(), e.stopPropagation(), hudFold('botclosed', !gameHudEl.classList.contains('botclosed'))));
     gameHudEl.querySelector('.fold.side').addEventListener('pointerdown', (e) => (e.preventDefault(), e.stopPropagation(), hudFold('swclosed', !gameHudEl.classList.contains('swclosed'))));
+    gameHudEl.querySelector('.fold.tools').addEventListener('pointerdown', (e) => (e.preventDefault(), e.stopPropagation(), hudFold('toolsclosed', !gameHudEl.classList.contains('toolsclosed'))));
     swatchEl.addEventListener('pointerdown', (e) => {
       const b = e.target.closest('[data-mat]');
       if (!b) return;

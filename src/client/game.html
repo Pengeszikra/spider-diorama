@@ -625,6 +625,10 @@
     #gameHud.botclosed .fold.bot { bottom: calc(max(6px, env(safe-area-inset-bottom, 0px)) + var(--strip)); }
     #gameHud .fold.side { right: max(8px, env(safe-area-inset-right, 0px)); top: max(64px, calc(50% - 262px)); width: 22px; height: 40px; }
     #gameHud.swclosed .swatches, #gameHud.swclosed .matedit { display: none !important; }
+    /* the edit buttons (Q: the tool column, 1 2 3, X Y Z) fold away to the left: their switch sits after the modes, top left */
+    #gameHud .fold.tools { display: none; position: static; width: 22px; height: 26px; border-radius: 7px; }
+    #gameHud.editing .fold.tools { display: block; }
+    #gameHud.toolsclosed .etools, #gameHud.toolsclosed .etop { display: none !important; }
     /* the HUD's own material setter (… on the swatches): the current material's colour and surface, beside the swatches */
     #gameHud .matedit { position: absolute; right: calc(max(12px, env(safe-area-inset-right, 0px)) + 48px); top: 50%; transform: translateY(-55%); width: min(240px, calc(100vw - 80px)); max-height: 70vh; overflow-y: auto; pointer-events: auto; padding: 10px; border: 1.5px solid currentColor; border-radius: 12px; background: color-mix(in srgb, #000 45%, transparent); backdrop-filter: blur(6px); display: grid; gap: 6px; font-size: 11px; }
     #gameHud .matedit[hidden] { display: none; }
