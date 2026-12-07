@@ -5491,7 +5491,7 @@
         // an optional part's own section (help/import.md beside /import): in the row only where the part is
         if (await globalThis.__importReady) {
           const md = await get('import.md').catch(() => null);
-          if (md) (helpMd['import.md'] = md), helpIndex.push({ file: 'import.md', title: 'Free models' });
+          if (md && !helpIndex.some((x) => x.file === 'import.md')) (helpMd['import.md'] = md), helpIndex.push({ file: 'import.md', title: 'Free models' }); // (once: two openings at the same time both get here)
         }
         // the disclaimer in the other language too (the section is the English one; its link opens this)
         if (helpIndex.some((x) => x.file === 'DISCLAIMER.md')) helpMd['DISCLAIMER.hu.md'] = await get('DISCLAIMER.hu.md').catch(() => null);
