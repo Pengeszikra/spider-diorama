@@ -1,19 +1,20 @@
 {
   "private": true,
   "name": "spider-diorama",
-  "version": "26.12.7001",
+  "version": "26.12.7002",
   "license": "MIT",
   "type": "module",
   "scripts": {
     "build": "vite build",
     "bump": "node scripts/bump.mjs",
     "deploy": "vite build && devvit upload",
-    "dev": "devvit playtest",
+    "dev": "vite build && devvit playtest",
     "launch": "npm run deploy && devvit publish",
     "local": "node dev/local.mjs",
     "login": "devvit login",
     "sync": "node tools/sync-spider-paint.mjs",
-    "test:types": "tsc --build"
+    "test:types": "tsc --build",
+    "init": "vite build && devvit init"
   },
   "engines": {
     "node": ">=24.0.0"

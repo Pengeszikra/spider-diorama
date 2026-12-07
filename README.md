@@ -37,6 +37,7 @@ npm install
 npm run sync -- ../Spider-Paint   # after Spider-Paint changes
 npm run local                     # http://localhost:5175/game.html, without Reddit (/daily prints the viewer's address)
 npm run login                     # once
+npm run init                      # once: vite build + devvit init (registers the app)
 npm run dev                       # devvit playtest in your test subreddit
 npm run deploy                    # vite build + devvit upload
 npm run bump                      # the date version (YY.M.DNNN), each commit
