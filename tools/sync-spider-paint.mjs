@@ -30,16 +30,18 @@ for (const d of DIRS) rmSync(join(pub, d), { recursive: true, force: true });
 mkdirSync(pub, { recursive: true });
 for (const f of readdirSync(pub)) if (f === 'main.mjs' || /^inline-\d+\.js$/.test(f)) rmSync(join(pub, f));
 for (const d of DIRS) cpSync(join(from, d), join(pub, d), { recursive: true });
-// the deep sky (a universe to try, 1 MB) stays out of the post: a diorama is built on a planet; the list takes it from
-// 3draft-models if asked. The LARK-4C stories come along.
-const LEFT_OUT = /^deepsky\.3draft$/;
+// the post's own models: the globe, and the plain LARK-4C lander (assets/models/, from 3draft-models); the deep sky and the
+// LARK-4C stories stay out (a diorama is built on a planet, and the stories are 8 MB): the list takes them from 3draft-models
+const LEFT_OUT = /^(deepsky|lark-4.*-story)\.3draft$/;
+const OWN = {"value": "lark-4", "label": "LARK\u20134C \u2014 crew and cargo lander", "file": "lark-4.3draft", "kind": "scene"};
 for (const f of readdirSync(join(pub, 'models'))) if (LEFT_OUT.test(f)) rmSync(join(pub, 'models', f));
+cpSync(join(root, 'assets', 'models', OWN.file), join(pub, 'models', OWN.file));
 {
   const at = join(pub, 'models', 'index.json');
   const idx = JSON.parse(readFileSync(at, 'utf8'));
-  idx.scenes = (idx.scenes ?? []).filter((x) => !LEFT_OUT.test(x.file ?? ''));
+  idx.scenes = [...(idx.scenes ?? []).filter((x) => !LEFT_OUT.test(x.file ?? '') && x.value !== OWN.value), OWN];
   if (Array.isArray(idx.offline)) idx.offline = idx.offline.filter((f) => !LEFT_OUT.test(f));
-  idx.about = String(idx.about ?? '').replace(/ and the deep sky \(the universe to try\),? and /, ' and ');
+  idx.about = "This post's own models: the globe and the LARK-4C lander. Every other model comes from the shared library, https://github.com/Pengeszikra/3draft-models.";
   writeFileSync(at, `${JSON.stringify(idx, null, 2)}\n`);
 }
 // the content disclaimer (the help's /legal fetches it beside the page)
