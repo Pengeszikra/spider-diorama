@@ -8,7 +8,8 @@ step by step into a diorama builder.
 ## How it works on Reddit
 
 - **The app's post** (made when the app is installed, or by a moderator from the subreddit menu: *Spider Diorama: post the
-  app*): its card opens **Spider Paint**, the whole program (the HUD, Q edit, VV, materials, everything).
+  app*): its card opens **Spider Paint**, which starts with the planet choice (*Select your planet base form*: Globe, Flat Earth or
+  Cube; Tab / the pointer, Enter / a click), then the whole program (the HUD, Q edit, VV, materials, everything).
 - **`/daily [title]`** (Enter, then the command): the model on screen goes to the subreddit as a **new post**,
   titled *title · by u/you*. The scene travels gzipped (a 3Draft scene shrinks 5–10 x; up to about 4 MB packed).
 - **A daily post**: its card shows the title and the author; *View in 3D* opens the model in a **viewer**: the same

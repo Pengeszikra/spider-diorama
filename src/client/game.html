@@ -412,6 +412,16 @@
     body.zen header.bar, body.zen footer.bar, body.zen #hud, body.zen #editbar { display: none; }
     body.zen #stage { position: fixed; inset: 0; border: 0; border-radius: 0; z-index: 1; }
     body.zen #zenOff { display: block; }
+    /* the planet choice at the start (?planet, or the host's intro): the 3D alone, no HUD, no bars */
+    body.planet { padding: 0; gap: 0; }
+    body.planet :is(header.bar, footer, #hud, #editbar, #pad, #enterBtn, #gameHud, .side, #keypanel, #scrim, #zenOff, #flight, #screens, #cmdToast) { display: none !important; }
+    body.planet #stage { position: fixed; inset: 0; border: 0; border-radius: 0; z-index: 1; cursor: pointer; }
+    #planetPick { position: fixed; inset: 0; z-index: 5; pointer-events: none; color: #f2ead3; font: 500 13px/1.3 var(--font-mono, ui-monospace, monospace); text-shadow: 0 1px 3px #0009; }
+    #planetPick h1 { position: absolute; left: 0; right: 0; top: 9%; margin: 0; text-align: center; font: 600 clamp(20px, 4.4vw, 38px)/1.15 var(--font-mono, ui-monospace, monospace); letter-spacing: 0.02em; }
+    #planetPick h1 span { display: block; padding-left: 4.5em; font-size: 0.72em; color: #4fb5a5; }
+    #planetPick .lab { position: absolute; transform: translate(-50%, 0); padding: 5px 12px; border: 1px solid transparent; border-radius: 999px; white-space: nowrap; transition: opacity 0.4s; }
+    #planetPick .lab.on { border-color: #f2ead3; }
+    #planetPick.done h1, #planetPick.done .lab { opacity: 0; transition: opacity 0.5s; }
     body.show #zenOff, body.show #flight, body.show #screens { display: none !important; }
 
     /* Phones, tablets and small windows: nothing leaves the screen */

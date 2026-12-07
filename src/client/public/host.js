@@ -2,7 +2,8 @@
 //
 // - /daily [title]: the model on screen goes to the subreddit as a new post. The post opens a viewer: the same Spider-Paint,
 //   with the HUD to look round but without its edit parts (no Q, no VV, no painting).
-// - In a daily post, `ready` hands Spider-Paint that post's scene and asks for the viewer.
+// - In a daily post, `ready` hands Spider-Paint that post's scene and asks for the viewer; in the app's post it starts with
+//   the planet choice (Select your planet base form: Globe, Flat Earth or Cube).
 //
 // The scene travels gzipped and base64-coded (a 3Draft scene shrinks 5-10 x), so a bigger model still fits in one request
 // and in one Redis value.
@@ -26,7 +27,7 @@
   };
 
   const ready = call('/api/init')
-    .then(async (d) => (d.mode === 'daily' ? { viewOnly: true, scene: d.scene ? await unpack(d.scene) : null, title: d.title, author: d.author } : { mode: d.mode, user: d.user }))
+    .then(async (d) => (d.mode === 'daily' ? { viewOnly: true, scene: d.scene ? await unpack(d.scene) : null, title: d.title, author: d.author } : { mode: d.mode, user: d.user, intro: 'planet' }))
     .catch(() => ({})); // (outside Reddit: plain Spider-Paint)
 
   globalThis.SPIDER_HOST = {
