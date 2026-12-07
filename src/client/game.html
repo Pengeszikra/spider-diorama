@@ -1,0 +1,1084 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <title>Spider Diorama</title>
+  <meta name="theme-color" content="#0b0b0a">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="spider-paint">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@600&family=DM+Mono:wght@400;500&display=swap">
+  <style>
+    /* Layout: one-screen instrument. Slim title bar, one square drawing stage, readout bar below. */
+    :root {
+      --bg: #f3f4f1;
+      --panel: #fbfbf9;
+      --fg: #1c1f1d;
+      --muted: #656b66;
+      --line: #d3d7d0;
+      --edge: #1d1d1f;
+      --point: #d6336c;
+      --cursor: #0b7285;
+      --accent: #c2255c;
+      --font-display: 'Barlow Semi Condensed', 'Arial Narrow', system-ui, sans-serif;
+      --font-mono: 'DM Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+      color-scheme: light;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #141614;
+        --panel: #1b1e1b;
+        --fg: #e8eae5;
+        --muted: #9aa19a;
+        --line: #2f342f;
+        --edge: #efe9df;
+        --point: #ff6b9a;
+        --cursor: #3bc9db;
+        --accent: #ff7aa6;
+        color-scheme: dark;
+      }
+    }
+    :root[data-theme="dark"] {
+      --bg: #141614;
+      --panel: #1b1e1b;
+      --fg: #e8eae5;
+      --muted: #9aa19a;
+      --line: #2f342f;
+      --edge: #efe9df;
+      --point: #ff6b9a;
+      --cursor: #3bc9db;
+      --accent: #ff7aa6;
+      color-scheme: dark;
+    }
+
+    html, body { height: 100%; }
+    html, body { overscroll-behavior: none; } /* a sideways swipe on a trackpad does not page back out of the program */
+    body {
+      box-sizing: border-box;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin: 0;
+      padding-block: 12px;
+      padding-left: max(16px, env(safe-area-inset-left, 0px));
+      padding-right: max(16px, env(safe-area-inset-right, 0px));
+      background: var(--bg);
+      color: var(--fg);
+      font: 14px/1.4 var(--font-mono);
+    }
+
+    .bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 6px 20px;
+    }
+    h1 {
+      margin: 0;
+      font: 600 22px/1 var(--font-display);
+      letter-spacing: 0.02em;
+    }
+    h1 span {
+      margin-left: 8px;
+      font: 400 12px/1 var(--font-mono);
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .build, .hint, .read { margin: 0; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .read { display: flex; flex-wrap: wrap; gap: 6px 20px; }
+    .read b { display: inline-block; min-width: 4ch; font-weight: 500; color: var(--fg); }
+    .read .surface { min-width: 34ch; }
+    .read .surface b { min-width: 0; }
+    .read .surface b.ok { color: #2f9e44; }
+    .read .surface b.warn { color: #e67700; }
+    .read .surface b.bad { color: #e03131; }
+    .actions { display: flex; gap: 8px; }
+
+    #stage {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+      place-items: unsafe center;
+      overflow: hidden;
+      cursor: crosshair;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+    /* H: faces only, no edges and no points */
+    #stage.clean svg polygon { stroke: none; }
+    #stage.clean svg circle { display: none; }
+    #stage, #stage:focus, #stage:focus-visible { outline: none; }
+    #frame { position: relative; isolation: isolate; }
+    #loader { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 6; display: flex; align-items: center; gap: 10px; padding: 10px 16px; border-radius: 999px; background: rgba(17, 17, 17, 0.82); color: var(--cream, #efe6cf); font: 12px/1 var(--font-mono, monospace); letter-spacing: 0.08em; pointer-events: none; box-shadow: 0 4px 18px rgba(0, 0, 0, 0.35); }
+    #loader[hidden] { display: none; }
+    #loader i { width: 16px; height: 16px; border-radius: 50%; border: 2px solid rgba(47, 184, 192, 0.25); border-top-color: #2fb8c0; animation: loaderTurn 0.8s linear infinite; }
+    @keyframes loaderTurn { to { transform: rotate(360deg); } }
+    /* the loader: a little star system (a glowing star, three planets on tilted orbits), the scene's name, the step, a bar */
+    #stage #loader { flex-direction: column; gap: 10px; padding: 22px 30px 18px; border-radius: 18px; background: rgba(10, 11, 9, 0.88); border: 1px solid #2a2c24; box-shadow: 0 10px 40px #000c; min-width: 220px; }
+    #stage #loader .orb { position: relative; width: 84px; height: 84px; }
+    #stage #loader .orb i { position: absolute; left: 50%; top: 50%; width: 14px; height: 14px; margin: -7px; border: 0; border-radius: 50%; background: radial-gradient(circle, #fff6d8 0 30%, #ffc45a 60%, #ff8a2a00 100%); box-shadow: 0 0 18px 6px #ffb44a66; animation: loaderPulse 1.6s ease-in-out infinite; }
+    #stage #loader .orb b { position: absolute; inset: 0; border: 1px solid #ffffff1a; border-radius: 50%; animation: loaderTurn 1.4s linear infinite; }
+    #stage #loader .orb b::after { content: ''; position: absolute; top: -3px; left: 50%; width: 6px; height: 6px; margin-left: -3px; border-radius: 50%; background: #2fb8c0; box-shadow: 0 0 8px #2fb8c0; }
+    #stage #loader .orb b:nth-of-type(2) { inset: 14px; animation-duration: 0.9s; transform: rotateX(60deg); }
+    #stage #loader .orb b:nth-of-type(2)::after { background: #e8a45c; box-shadow: 0 0 8px #e8a45c; }
+    #stage #loader .orb b:nth-of-type(3) { inset: 28px; animation-duration: 0.55s; }
+    #stage #loader .orb b:nth-of-type(3)::after { width: 4px; height: 4px; margin-left: -2px; top: -2px; background: #cfe3ff; box-shadow: 0 0 6px #cfe3ff; }
+    #stage #loader span { font: 600 12px/1 var(--font-display, monospace); letter-spacing: 0.16em; text-transform: uppercase; color: var(--cream, #efe6cf); }
+    #stage #loader em { font: 500 10px/1.2 var(--font-mono, monospace); font-style: normal; color: #9a9d90; min-height: 1.2em; }
+    #stage #loader s { display: block; width: 180px; height: 3px; border-radius: 3px; background: #ffffff14; overflow: hidden; text-decoration: none; }
+    #stage #loader s u { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #2fb8c0, #e8a45c); transition: width 0.15s; }
+    #stage #loader s.busy u { width: 35% !important; animation: loaderSlide 1.1s ease-in-out infinite; }
+    @keyframes loaderPulse { 50% { transform: scale(1.25); box-shadow: 0 0 26px 10px #ffb44a55; } }
+    @keyframes loaderSlide { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+    #workNote { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 6; padding: 5px 12px; border-radius: 999px; background: rgba(10, 11, 9, 0.8); border: 1px solid #2a2c24; font: 500 10px/1 var(--font-mono, monospace); color: #9a9d90; pointer-events: none; }
+    #workNote[hidden] { display: none; }
+    #selArea { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 3; }
+    #stage #selArea path { fill: rgba(34, 184, 207, 0.12) !important; stroke: #22b8cf !important; stroke-width: 1.5px !important; stroke-dasharray: 5 4; opacity: 1 !important; }
+    #stage.selecting { cursor: crosshair; }
+    /* in a GPU view the pages sit BEHIND the canvas, which is see-through only where a screen face shows (a depth-tested hole), so
+       whatever stands in front of a screen hides it; a page that has the control comes to the front */
+    #stage.gpu #screens { z-index: -1; }
+    #stage.gpu #screens.ctl { z-index: 2; }
+    /* the pages of the screen materials (iframes warped onto four-cornered faces); the pointer goes through them to the 3D view */
+    #screens { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+    footer.console .grp[hidden] { display: none; }
+    #netUrl { display: block; max-width: 230px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--teal, #2fb8c0); font: 500 10px/1.2 var(--font-mono); text-decoration: none; padding: 3px 4px; }
+    #netUrl:hover { text-decoration: underline; }
+    #screens iframe { position: absolute; left: 0; top: 0; border: 0; background: #fff; transform-origin: 0 0; pointer-events: none; }
+    /* the small readout in the top left corner: what is under the cross, and the target state */
+    #stage { position: relative; }
+    #hud { position: absolute; left: 10px; top: 10px; z-index: 3; min-width: 150px; max-width: 46%; padding: 6px 9px; background: color-mix(in srgb, var(--panel) 82%, transparent); border: 1px solid var(--line); border-radius: 6px; font: 500 12px/1.45 var(--font-mono); color: var(--muted); pointer-events: none; }
+    #hud b { color: var(--fg, inherit); font-weight: 600; }
+    #hud .row { display: flex; justify-content: space-between; gap: 14px; }
+    #hud .lock { color: #4dabf7; }
+    #hud[hidden] { display: none; }
+    #frame canvas { display: block; }
+    #frame canvas[hidden] { display: none; }
+    /* a game's ship (the bridge): its own canvas over the universe, see-through where the ship is open */
+    #frame #bridge { position: absolute; top: 0; left: 0; pointer-events: none; z-index: 2; }
+    #gameBtn { position: fixed; top: 108px; right: 16px; z-index: 8; padding: 6px 10px; border-radius: 8px; font: 600 11px/1 var(--font-mono); letter-spacing: 0.08em; }
+    #gameBtn[hidden] { display: none; }
+    /* A cinematic story draws the native sky behind its opaque animated foreground. */
+    #frame.story-sky > #gpu, #frame.story-sky > #gl { position: relative; z-index: 1; }
+    #frame.story-sky > #hole, #frame.story-sky > #cloud, #frame.story-sky > #glow { z-index: 0; }
+    #layer { position: absolute; inset: 0; }
+    #layer:not(.over) { position: static; }
+    #stage svg { display: block; max-width: 100%; }
+    /* WebGPU mode: the SVG is only the cross on top of the canvas */
+    #stage.gpu #layer { pointer-events: none; }
+    #stage.gpu svg rect, #stage.gpu svg text { display: none; }
+    /* the renderer writes light-theme colors as attributes; the tokens win in either theme */
+    #stage svg rect { fill: var(--panel); stroke: var(--line); }
+    #stage svg text { fill: var(--muted); font-family: var(--font-mono); }
+    #stage svg polygon { stroke: var(--edge); }
+    #stage svg circle { fill: var(--point); }
+    #stage svg polyline[data-mark="cursor"] { stroke: var(--cursor); }
+
+    /* P: the material palette. Data first: every entry is a plain object, the swatches are drawn from the list. */
+    /* the side panels (palette, help): one vertical panel on the right, one at a time; the desktop console lies over their foot */
+    .side { position: fixed; top: 0; right: 0; bottom: 0; z-index: 9; width: min(88vw, 320px); box-sizing: border-box; padding: 12px 14px 104px; overflow-y: auto; background: color-mix(in srgb, #0b0b0a 95%, transparent); border-left: 1.5px solid var(--outline); display: grid; align-content: start; gap: 8px; font: 500 12px/1.3 var(--font-mono); color: var(--muted); }
+    .side[hidden] { display: none !important; } /* a panel's own #id layout (e.g. #svgPanel: flex) must not show it when hidden */
+    .side.wide { width: min(92vw, 430px); }
+    /* the character builder */
+    #charView { width: 100%; height: 340px; flex: none; border-radius: 10px; overflow: hidden; background: #1b1c17; cursor: grab; touch-action: none; }
+    #charView svg { width: 100%; height: 100%; display: block; }
+    #charView svg text { display: none; }
+    #charView canvas { display: block; margin: 0 auto; }
+    #charPanel .crow { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    #charPanel .crow button { padding: 6px 10px; border-radius: 8px; }
+    #charPanel #charName { flex: 1; min-width: 90px; }
+    #charPanel #charLib { max-width: 140px; }
+    #charControls { display: grid; gap: 8px; }
+    #charControls .cgroup { display: grid; grid-template-columns: auto 1fr; gap: 4px 8px; align-items: center; padding: 8px; border: 1px solid #ffffff14; border-radius: 10px; }
+    #charControls .cgroup > b { grid-column: 1 / -1; color: var(--cream); font: 600 11px/1 var(--font-display); letter-spacing: 0.14em; text-transform: uppercase; }
+    #charControls .cgroup > select { grid-column: 1 / -1; }
+    /* the svg export: label and control on one row per setting */
+    #svgPanel { display: flex; flex-direction: column; gap: 10px; }
+    #svgPanel .cgroup { display: grid; grid-template-columns: auto 1fr; gap: 6px 10px; align-items: center; padding: 8px; border: 1px solid #ffffff14; border-radius: 10px; }
+    #svgPanel .cgroup > b { grid-column: 1 / -1; color: var(--cream); font: 600 11px/1 var(--font-display); letter-spacing: 0.14em; text-transform: uppercase; }
+    #svgPanel .cgroup > input, #svgPanel .cgroup > select { width: 100%; box-sizing: border-box; min-width: 0; }
+    #svgPanel .crow { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    #svgPanel .crow[hidden] { display: none; }
+    #svgPanel .crow button { padding: 6px 10px; border-radius: 8px; }
+    #charControls .slider { grid-column: 1 / -1; display: grid; grid-template-columns: 84px 1fr 36px; gap: 6px; align-items: center; }
+    #charControls .slider em { font-style: normal; text-align: right; color: var(--cream); }
+    #charControls .lab { color: var(--muted); }
+    #charControls .tick { grid-column: 1 / -1; }
+    /* a material choice: the palette entry's name, its colour as a dot */
+    #charControls .matpick { display: flex; gap: 6px; align-items: center; min-width: 0; }
+    #charControls .matpick i { flex: none; width: 16px; height: 16px; border-radius: 50%; border: 2px solid #0008; }
+    #charControls .matpick select { flex: 1; min-width: 0; }
+    #palette.side { top: 0; max-height: none; width: min(88vw, 320px); border-width: 0 0 0 1.5px; border-radius: 0; background: color-mix(in srgb, #0b0b0a 95%, transparent); }
+    .side .sidehead { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .side .sidehead b { font: 600 13px/1 var(--font-display); letter-spacing: 0.14em; color: var(--cream); text-transform: uppercase; }
+    .side .sidehead button { padding: 6px 10px; border-radius: 8px; }
+    @media (min-width: 641px) { .side { z-index: 6; } }
+    /* the help page: Markdown rendered into plain HTML */
+    #helpDoc { color: #c9cdc2; line-height: 1.5; font-size: 12px; }
+    #helpNav { display: flex; flex-wrap: wrap; gap: 4px; position: sticky; top: -12px; z-index: 1; margin: -12px -14px 4px; padding: 10px 14px 8px; background: #0b0b0a; border-bottom: 1px solid var(--line); }
+    #helpNav button { padding: 3px 7px; border-radius: 6px; border: 1px solid #2a2d27; background: #141512; color: var(--muted); font: 500 11px var(--font-mono); cursor: pointer; }
+    #helpNav button.on { background: var(--teal); border-color: var(--teal); color: #04181a; }
+    #helpDoc .brand { display: block; width: 100%; max-width: 360px; aspect-ratio: 1; height: auto; object-fit: contain; margin: 0 auto 24px; border-radius: 16px; }
+    #helpDoc pre { margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: #121311; color: #c9cdc2; overflow-x: auto; font: 11.5px/1.45 var(--font-mono); tab-size: 2; }
+    #helpDoc pre code { padding: 0; background: none; color: inherit; font: inherit; }
+    #helpDoc blockquote { margin: 8px 0; padding: 2px 0 2px 10px; border-left: 2px solid #3b4a3b; color: var(--muted); }
+    #helpDoc img { max-width: 100%; }
+    #helpDoc hr { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
+    #helpDoc h1 { margin: 0 0 6px; font: 600 18px/1.2 var(--font-display); color: var(--cream); }
+    #helpDoc h2 { margin: 18px 0 6px; padding-top: 8px; border-top: 1px solid var(--line); font: 600 13px/1.2 var(--font-display); letter-spacing: 0.08em; text-transform: uppercase; color: var(--teal); }
+    #helpDoc p, #helpDoc ul, #helpDoc ol { margin: 6px 0; }
+    #helpDoc ul, #helpDoc ol { padding-left: 18px; }
+    #helpDoc code { padding: 1px 4px; border-radius: 4px; background: #1d201b; color: var(--cream); font: 11px var(--font-mono); }
+    #helpDoc a { color: var(--teal); }
+    #helpDoc table { width: 100%; border-collapse: collapse; margin: 6px 0; }
+    #helpDoc th { text-align: left; color: var(--muted); font-weight: 500; font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; }
+    #helpDoc th, #helpDoc td { padding: 4px 6px 4px 0; border-bottom: 1px solid #23261f; vertical-align: top; }
+    #helpDoc td:first-child { white-space: nowrap; color: var(--cream); font-weight: 600; }
+    /* pop-ups are modals: one at a time, over a scrim; a tap on the scrim (or Esc) closes it */
+    #scrim { position: fixed; inset: 0; z-index: 8; background: rgba(0, 0, 0, 0.62); }
+    #scrim[hidden] { display: none; }
+    #storePane { position: fixed; left: 0; top: 0; height: 100%; width: var(--splitW, 33.333vw); border: 0; border-right: 2px solid #34382f; background: #0c0d0b; z-index: 2; }
+    #storePane[hidden] { display: none; }
+    body.split { --splitW: 33.333vw; }
+    body.split.focusStore #storePane { outline: 2px solid #2fb8c0; outline-offset: -2px; }
+    body.split:not(.focusStore) #stage::before { content: ''; position: absolute; inset: 0; border: 2px solid #2fb8c0; pointer-events: none; z-index: 5; }
+    body.split:not(.pwa) header.bar { left: calc(var(--splitW) + 14px); }
+    body.split:not(.nope) #stage, body.split.pwa #stage { left: var(--splitW); }
+    body.split:not(.pwa) footer.console { left: var(--splitW); }
+    body.split:not(.pwa) footer.console .read, body.split #editbar { left: calc(50% + var(--splitW) / 2); }
+    body.split #hud { left: calc(var(--splitW) + 10px); }
+    @media (max-width: 640px) {
+      body.split { --splitW: 0px; --splitH: 38vh; }
+      #storePane { width: 100%; height: var(--splitH, 38vh); border-right: 0; border-bottom: 2px solid #34382f; }
+      body.split:not(.nope) #stage, body.split.pwa #stage { top: var(--splitH); left: 0; }
+      body.split #hud { top: calc(var(--splitH) + 8px); left: 8px; }
+      body.split.pwa #enterBtn { top: calc(var(--splitH) + 8px); }
+    }
+    body.dropping, body.dropping #stage { cursor: copy; }
+    body.embed { padding: 0; gap: 0; }
+    body.embed #stage { position: fixed; inset: 0; border: 0; border-radius: 0; }
+    body.embed header.bar, body.embed footer, body.embed #pad, body.embed #enterBtn, body.embed #gameHud, body.embed .side, body.embed #keypanel, body.embed #scrim, body.embed #zenOff { display: none !important; }
+    body.embed::after { content: 'STORE'; position: fixed; right: 12px; top: 10px; z-index: 6; color: #2fb8c0; font: 600 10px var(--font-mono); letter-spacing: 0.2em; pointer-events: none; }
+    #palette[hidden] { display: none; }
+    #boolq { position: fixed; left: 50%; bottom: 72px; transform: translateX(-50%); z-index: 6; max-width: min(92vw, 520px); padding: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; display: grid; gap: 8px; font: 500 12px/1.3 var(--font-mono); color: var(--muted); }
+    #boolq[hidden] { display: none; }
+    #editbar { position: fixed; left: 50%; top: 70px; transform: translateX(-50%); z-index: 6; max-width: min(94vw, 760px); padding: 0; background: none; border: 0; font: 500 12px/1.4 var(--font-mono); color: #e6e6e6; text-align: center; pointer-events: none; }
+    #editbar { width: max-content; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 10px; }
+    #editbar, #editbar b { color: #fff; }
+    #editbar .modes { display: inline-flex; gap: 4px; margin-left: 10px; vertical-align: middle; }
+    #editbar .modes i { font-style: normal; padding: 1px 7px; border-radius: 9px; border: 1px solid rgba(255,255,255,.28); opacity: .55; }
+    #editbar .modes i.on { opacity: 1; background: #fff; color: #111; border-color: #fff; }
+    #editbar .note { margin-left: 0; opacity: .85; }
+    #editbar button { pointer-events: auto; cursor: pointer; font: inherit; line-height: 1; padding: 2px 8px; border-radius: 10px; border: 1px solid var(--line); background: none; color: var(--muted); }
+    #editbar button.on { color: #fff; border-color: #fff; }
+    #editbar #editHelpText { flex-basis: 100%; }
+    #editbar #editHelpText[hidden] { display: none; }
+    #editbar[hidden] { display: none; }
+    #boolq .row { display: flex; flex-wrap: wrap; gap: 6px; }
+    #boolq i { color: #e8590c; font-style: normal; }
+    #palette .grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; }
+    #palette .sw { aspect-ratio: 1; padding: 0; border-radius: 3px; border: 1px solid var(--line); }
+    #palette .sw.on { outline: 2px solid var(--cursor); outline-offset: 1px; }
+    #palette label { display: grid; grid-template-columns: 52px 1fr 30px; gap: 6px; align-items: center; }
+    #palette input[type=range] { width: 100%; margin: 0; }
+    #palette .row { display: flex; gap: 6px; align-items: center; }
+    #palette input[type=text] { width: 76px; box-sizing: border-box; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: none; color: var(--fg); font: inherit; }
+    /* our own colour picker (the browser's is a disaster on a phone): a saturation / brightness square and a hue slider */
+    #palette .picker { display: grid; gap: 8px; }
+    #palette .sv { position: relative; height: 120px; border-radius: 8px; touch-action: none; cursor: crosshair; background: linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, hsl(var(--hue, 0), 100%, 50%)); }
+    #palette .sv i { position: absolute; width: 16px; height: 16px; margin: -8px 0 0 -8px; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 0 0 1px #000; pointer-events: none; }
+    #palette #pickHue { height: 18px; -webkit-appearance: none; appearance: none; border-radius: 9px; background: linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00); }
+    #palette #pickHue::-webkit-slider-thumb { -webkit-appearance: none; width: 22px; height: 22px; border-radius: 50%; background: #fff; border: 2px solid #000; }
+    #palette #pickHue::-moz-range-thumb { width: 18px; height: 18px; border-radius: 50%; background: #fff; border: 2px solid #000; }
+    #palette b { color: var(--fg); font-weight: 500; }
+    button {
+      font: 500 13px/1 var(--font-mono);
+      color: var(--fg);
+      background: transparent;
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      padding: 8px 14px;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--muted); }
+    select {
+      font: 500 13px/1 var(--font-mono);
+      color: var(--fg);
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      padding: 8px 10px;
+      cursor: pointer;
+    }
+    select:hover { border-color: var(--muted); }
+    .actions button.on { border-color: var(--cursor); }
+    button:focus, button:focus-visible { outline: none; }
+
+    /* Phone-narrow windows: the stage fills the screen (the touch pad of the app takes the controls: #pad) */
+    @media (max-width: 640px) {
+      body { padding: 0; gap: 0; overflow: hidden; }
+      header.bar, footer.bar { display: none; }
+      #stage { position: fixed; inset: 0; background: var(--panel); }
+      #stage svg rect, #stage svg text { display: none; }
+    }
+
+    /* ===== Control-panel look: black ground, cream keycaps, red and teal accents, thin rounded outlines ===== */
+    :root:root:root {
+      --bg: #0b0b0a; --panel: #121210; --fg: #e4dfbc; --muted: #948f76; --line: #3a382d; --edge: #efe9df;
+      --point: #f1481c; --cursor: #2fb8c0; --accent: #f1481c;
+      --cream: #d9d3a7; --cream-2: #b8b287; --ink: #17150f; --red: #f1481c; --teal: #2fb8c0; --slate: #4b483f; --outline: #cfc9a0;
+      color-scheme: dark;
+    }
+    html, body { height: 100dvh; }
+    body { height: 100dvh; overflow: hidden; gap: 10px; padding-block: 10px; }
+    h1 { color: var(--cream); letter-spacing: 0.06em; }
+    h1 span { color: var(--muted); }
+    .build { padding: 3px 9px; border: 1px solid var(--line); border-radius: 9px; font-size: 11px; }
+    #fps { display: inline-block; min-width: 48px; text-align: right; margin-right: 8px; color: #8fd18b; }
+    #stage { border: 1.5px solid var(--outline); border-radius: 22px; background: var(--panel); }
+    .read { gap: 6px 8px; }
+    .read > span { display: inline-flex; align-items: baseline; gap: 6px; padding: 4px 10px; border: 1px solid var(--outline); border-radius: 10px; font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
+    .read b { min-width: 0; font-size: 13px; letter-spacing: 0.02em; text-transform: none; color: var(--cream); }
+    .read .surface { min-width: 0; }
+    footer.bar { display: grid; gap: 8px; max-height: 44dvh; overflow-y: auto; align-items: start; }
+    .actions { flex-wrap: wrap; gap: 8px 8px; padding-bottom: 5px; }
+    button {
+      font: 600 12px/1 var(--font-mono); letter-spacing: 0.05em; color: var(--ink); background: var(--cream);
+      border: 0; border-radius: 9px; padding: 10px 13px; cursor: pointer;
+      box-shadow: 0 3px 0 #77735a, 0 6px 10px #0009; transition: transform 0.05s, box-shadow 0.05s, filter 0.1s;
+    }
+    button:hover { border: 0; filter: brightness(1.08); }
+    button:active, button.on, button.down { transform: translateY(2px); box-shadow: 0 1px 0 #77735a, 0 2px 4px #0009; }
+    button.on, .actions button.on { background: var(--teal); color: #04181a; box-shadow: 0 1px 0 #17707a, 0 2px 4px #0009; border: 0; }
+    button.red { background: var(--red); color: #1b0803; box-shadow: 0 3px 0 #8a2a0f, 0 6px 10px #0009; }
+    button.red:active { box-shadow: 0 1px 0 #8a2a0f; }
+    button.teal { background: var(--teal); color: #04181a; box-shadow: 0 3px 0 #17707a, 0 6px 10px #0009; }
+    button.slate { background: var(--slate); color: var(--cream); box-shadow: 0 3px 0 #2a2822, 0 6px 10px #0009; }
+    button.slate.on { background: var(--teal); color: #04181a; }
+    select { font: 600 12px/1 var(--font-mono); color: var(--cream); background: var(--panel); border: 1.5px solid var(--outline); border-radius: 9px; padding: 9px 10px; max-width: 100%; }
+    input[type=range] { accent-color: var(--teal); }
+    #hud, #palette, #boolq { border: 1.5px solid var(--outline); border-radius: 14px; background: color-mix(in srgb, var(--panel) 92%, transparent); }
+    #hud { width: min(46%, 240px); max-width: none; box-sizing: border-box; }
+    #hud .row > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+    #hud .row > :last-child { flex: none; font-variant-numeric: tabular-nums; }
+    #hud .row i.cat { font-style: normal; opacity: 0.6; margin-left: 6px; }
+    #hud .row.info > span { white-space: normal; max-width: 46ch; opacity: 0.75; font-size: 0.92em; line-height: 1.35; }
+    #hud .row + .row + .row { margin-top: 4px; }
+    #palette { max-height: calc(100dvh - 90px); overflow-y: auto; }
+    #palette .sw { box-shadow: none; padding: 0; border-radius: 6px; }
+
+    /* the key explainer: a keyboard you can read, hover, press and run */
+    #keypanel { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 11; width: min(96vw, 880px); max-height: 86dvh; overflow-y: auto; box-sizing: border-box; padding: 12px 14px 14px; background: #0b0b0a; border: 1.5px solid var(--outline); border-radius: 20px; display: grid; gap: 10px; --u: clamp(19px, calc((min(96vw, 880px) - 56px) / 15.8), 46px); }
+    #keypanel[hidden] { display: none; }
+    #keypanel .head { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; justify-content: space-between; }
+    #keypanel .head b { font: 600 14px/1 var(--font-display); letter-spacing: 0.14em; color: var(--cream); }
+    #keypanel .legend { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 10px; color: var(--muted); letter-spacing: 0.06em; }
+    #keypanel .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 4px; vertical-align: -1px; }
+    #keypanel .ctx { font-size: 10px; letter-spacing: 0.08em; color: var(--muted); text-transform: uppercase; }
+    #keypanel .ctx b { font: 600 10px/1 var(--font-mono); color: var(--teal); }
+    .kb { display: grid; gap: calc(var(--u) * 0.14); justify-content: center; }
+    .kb .row { display: flex; gap: calc(var(--u) * 0.14); justify-content: center; }
+    .kb .gap { flex: none; }
+    .kb button { position: relative; flex: none; height: calc(var(--u) * 0.98); padding: 0; display: grid; place-items: center; align-content: center; gap: 0; border-radius: calc(var(--u) * 0.2); font-size: calc(var(--u) * 0.36); line-height: 1; box-shadow: 0 calc(var(--u) * 0.07) 0 #77735a, 0 calc(var(--u) * 0.12) calc(var(--u) * 0.2) #0009; }
+    .kb button small { display: block; font: 500 calc(var(--u) * 0.17)/1 var(--font-mono); letter-spacing: 0; opacity: 0.75; margin-top: calc(var(--u) * 0.06); max-width: 100%; overflow: hidden; white-space: nowrap; }
+    .kb button.cream { background: var(--cream); color: var(--ink); }
+    .kb button.teal { background: var(--teal); color: #04181a; box-shadow: 0 calc(var(--u) * 0.07) 0 #17707a, 0 calc(var(--u) * 0.12) calc(var(--u) * 0.2) #0009; }
+    .kb button.red { background: var(--red); color: #1b0803; box-shadow: 0 calc(var(--u) * 0.07) 0 #8a2a0f, 0 calc(var(--u) * 0.12) calc(var(--u) * 0.2) #0009; }
+    .kb button.slate { background: var(--slate); color: var(--cream); box-shadow: 0 calc(var(--u) * 0.07) 0 #2a2822, 0 calc(var(--u) * 0.12) calc(var(--u) * 0.2) #0009; }
+    .kb button.free { background: transparent; color: #5b584a; border: 1px dashed #3d3b30; box-shadow: none; }
+    .kb button.ctx-on { outline: 2px solid #fff; outline-offset: 2px; }
+    .kb button.sel { outline: 2px solid var(--teal); outline-offset: 2px; }
+    .kb button.down { transform: translateY(calc(var(--u) * 0.06)); filter: brightness(1.25); }
+    #keyinfo { min-height: 92px; padding: 10px 12px; border: 1px solid var(--outline); border-radius: 14px; display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+    #keyinfo .t { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+    #keyinfo .t b { font: 600 15px/1 var(--font-display); letter-spacing: 0.06em; color: var(--cream); }
+    #keyinfo .t em { font-style: normal; font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; padding: 2px 7px; border-radius: 6px; color: var(--ink); background: var(--cream); }
+    #keyinfo .t em.teal { background: var(--teal); } #keyinfo .t em.red { background: var(--red); } #keyinfo .t em.slate { background: var(--slate); color: var(--cream); }
+    #keyinfo p { margin: 0; line-height: 1.45; }
+    #keyinfo p span { color: var(--cream); font-weight: 600; }
+    #keyinfo p.on span { color: var(--teal); }
+    #keyinfo .run { justify-self: start; margin-top: 4px; }
+    #zenOff { position: fixed; right: 12px; bottom: 12px; z-index: 7; display: none; opacity: 0.28; padding: 8px 11px; }
+    #zenOff:hover, #zenOff:focus-visible { opacity: 1; }
+
+    /* Zen: only the stage, edge to edge */
+    body.zen { padding: 0; gap: 0; }
+    body.zen header.bar, body.zen footer.bar, body.zen #hud, body.zen #editbar { display: none; }
+    body.zen #stage { position: fixed; inset: 0; border: 0; border-radius: 0; z-index: 1; }
+    body.zen #zenOff { display: block; }
+    body.show #zenOff, body.show #flight, body.show #screens { display: none !important; }
+
+    /* Phones, tablets and small windows: nothing leaves the screen */
+    @media (max-width: 640px) {
+      #stage { border: 0; border-radius: 0; }
+      #hud { top: max(8px, env(safe-area-inset-top, 0px)); left: 8px; font-size: 11px; max-width: 58%; }
+      .kb button small { display: none; }
+      #keypanel { bottom: 6px; max-height: 92dvh; }
+    }
+    @media (max-height: 520px) and (min-width: 641px) { footer.bar { max-height: 38dvh; } .actions button { padding: 8px 10px; } }
+
+    /* fixed-width readouts and a fixed-height key description: nothing shifts while values or texts change */
+    .read b { display: inline-block; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+    #yaw, #pitch { width: 5.2ch; text-align: right; }
+    #speed { width: 7ch; text-align: right; }
+    #pick { width: 4ch; } #count { width: 4.5ch; text-align: right; } #mode { width: 4.5ch; } #live { width: 3.5ch; }
+    .read .surface { display: inline-flex; width: 26ch; max-width: 100%; } .read .surface b { width: auto; min-width: 0; flex: 1; }
+    #keyinfo { height: 136px; overflow-y: auto; align-content: start; box-sizing: border-box; }
+    @media (max-width: 640px) { #keyinfo { height: 150px; } }
+
+    /* labels are not selectable (the error box stays copyable) */
+    body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+    #gpuerr, #gpuerr * { -webkit-user-select: text; user-select: text; }
+    #textBox { position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%); z-index: 30; width: min(360px, 80vw); box-sizing: border-box; background: #14160f; color: var(--cream); border: 1px solid var(--cream); border-radius: 8px; padding: 9px 12px; font: 600 14px/1 var(--font-mono); }
+    #textBox[hidden] { display: none; }
+    #findBox { position: fixed; left: 50%; top: 38%; transform: translate(-50%, -50%); z-index: 40; width: min(420px, calc(100vw - 32px)); }
+    #findBox[hidden] { display: none; }
+    /* the / inside the input, at its left end: a click (a tap) starts a command; from the input ← at its start gives it the focus,
+       then Enter or Space puts the /, → goes back (a / is far on many keyboards: not an English layout, a phone) */
+    #findRow { position: relative; }
+    #findSlash { position: absolute; left: 6px; top: 50%; transform: translateY(-50%); width: 30px; height: 30px; min-width: 0; padding: 0; border-radius: 6px; font: 700 16px/1 var(--font-mono); touch-action: manipulation; -webkit-tap-highlight-color: transparent; box-shadow: none; z-index: 1; }
+    #findSlash:focus-visible, #findSlash:focus { outline: 2px solid var(--cream); outline-offset: 1px; }
+    #findList:focus { outline: 1px solid var(--cream); outline-offset: 1px; }
+    #findInput { min-width: 0; flex: 1; width: 100%; box-sizing: border-box; background: #14160f; color: var(--cream); border: 1px solid var(--cream); border-radius: 8px; padding: 11px 14px 11px 44px; font: 600 15px/1 var(--font-mono); outline: none; box-shadow: 0 6px 30px #000c; }
+    #findList { margin-top: 4px; background: #14160fee; border-radius: 8px; overflow: hidden; font: 500 12px/1.2 var(--font-mono); }
+    #findList:empty { display: none; }
+    #findList div { display: flex; justify-content: space-between; gap: 12px; padding: 6px 14px; color: #c9cbbf; cursor: pointer; }
+    #findList div span:last-child { color: #8a8d80; white-space: nowrap; }
+    #findList div i { font-style: normal; color: #8a8d80; font-size: 11px; margin-left: 6px; }
+    #findList div.sel { background: #2fb8c033; color: var(--cream); }
+    #findList b { color: #39ff14; font-weight: 600; }
+    #findList div em.sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 8px; vertical-align: -1px; box-shadow: 0 0 0 1px #0008; }
+    #helpDoc .found { outline: 2px solid var(--teal); outline-offset: 3px; border-radius: 4px; }
+    input[type=text], input[type=search], textarea { -webkit-user-select: text; user-select: text; }
+
+    /* no frame round the 3D view, and the target readout floats without a box */
+    #stage { border: 0; border-radius: 0; }
+    #hud { border: 0; background: none; padding: 0; }
+
+    #keyinfo { border: 0; padding-inline: 4px; }
+
+    /* the surface line sits on its own row above the other readouts */
+    .read .surface { order: -1; width: auto; min-height: 1.6em; flex: 0 0 100%; border: 0; padding: 0 4px; }
+
+        #pick { width: 7ch; } #mode { width: 12ch; }
+
+    /* Installed app (PWA) or ?pwa: no keyboard, so the keys are buttons: W A S D R F, Space, Tab, Esc, M, V, Shift+X, Q (edit mode, with its own tool set), U and the GPU/SVG switch */
+    #pad { display: none; }
+    body.pwa header.bar, body.pwa footer.bar, body.pwa #keypanel, body.pwa #zenOff { display: none; }
+    body.pwa { padding: 0; gap: 0; }
+    body.pwa #stage { position: fixed; inset: 0; border-radius: 0; }
+    body.pwa #stage svg rect, body.pwa #stage svg text { display: none; }
+    body.pwa #hud { top: max(8px, env(safe-area-inset-top, 0px)); left: max(8px, env(safe-area-inset-left, 0px)); font-size: 11px; width: min(58%, 240px); }
+    body.pwa #pad { --k: clamp(34px, min(10.5vw, 9.5dvh), 48px); display: flex; justify-content: space-between; align-items: flex-end; position: fixed; left: max(8px, env(safe-area-inset-left, 0px)); right: max(8px, env(safe-area-inset-right, 0px)); bottom: max(8px, env(safe-area-inset-bottom, 0px)); z-index: 5; pointer-events: none; }
+    #pad .grp { display: grid; grid-template-columns: repeat(var(--cols, 3), var(--k)); grid-auto-rows: var(--k); gap: 6px; }
+    body.pwa #hud, body.pwa #pad { pointer-events: none; background: none; }
+    #pad button { pointer-events: auto; width: auto; height: auto; padding: 0; border-radius: 12px; font-size: calc(var(--k) * 0.3); touch-action: manipulation; -webkit-tap-highlight-color: transparent; opacity: 0.92; }
+    #pad button.wide2 { grid-column: span 2; }
+    #pad button.long { font-size: calc(var(--k) * 0.23); }
+    #pad button.gap { visibility: hidden; pointer-events: none; }
+    #pad .grp.qtools, body.editing #pad .grp.tools { display: none; } body.editing #pad .grp.qtools { display: grid; } /* Q: the tools give way to the Q tools, the camera stays */
+    #flight { position: fixed; z-index: 3; top: 46px; right: 28px; text-align: right; font: 500 12px/1.45 var(--font-mono); color: var(--muted); pointer-events: none; font-variant-numeric: tabular-nums; }
+    #flight b { color: var(--fg, inherit); font-weight: 600; }
+    #flight .lock { color: #4dabf7; }
+    #flight .vec { opacity: 0.75; font-size: 0.9em; }
+    #driveGrp { color: #d8d4c6; }
+    #driveGrp:not(.on) { display: none; } /* only with the car */
+    #skyGrp:not(.on) { display: none; } /* only with the starship */
+    #skyGuide { margin-left: 10px; color: var(--teal, #2fb8c0); font: 600 10px var(--font-mono); letter-spacing: 0.1em; text-transform: uppercase; text-decoration: none; align-self: center; }
+    #skyGuide:hover { text-decoration: underline; }
+    #driveText .brake { color: #ff5a4f; }
+    /* story mode (a .build.json): the scene and sys groups give way, the xr group holds the player */
+    .story-only { display: none !important; }
+    body.story .story-only { display: flex !important; }
+    body.story #xrNoteRow, body.story footer.console .grp[data-label="scene"], body.story footer.console .grp[data-label="sys"], body.story #driveGrp, body.story #skyGrp { display: none !important; }
+    body.story #xrGrp .row { gap: 6px; align-items: center; }
+    #stTime { width: 170px; accent-color: var(--teal, #2fb8c0); }
+    #stClock { font: 500 10px/1 var(--font-mono); color: var(--cream); min-width: 78px; white-space: nowrap; }
+    #stSpeed { max-width: 58px; }
+    #stExit { padding: 6px 9px; }
+    #storyCaption { position: fixed; left: 0; right: 0; margin-inline: auto; width: fit-content; bottom: 128px; z-index: 5; max-width: min(1600px, calc(100vw - 32px)); display: grid; gap: 10px; justify-items: center; text-align: center; pointer-events: none; font: 500 min(39px, 6.5vw)/1.3 var(--font-mono); color: var(--cream); }
+    #storyCaption[hidden] { display: none; }
+    /* a story's presentation.background (build_story background): a colour behind the model, or transparent (the embedding page shows through) */
+    html:has(body.story-bg), body.story-bg, body.story-bg #stage { background: var(--story-bg) !important; }
+    /* story text three times the console size, so it reads from across the room (smaller on a phone) */
+    /* the chapter title under the text: the box grows upward from the bottom, so the title stays put whether the text runs to
+       one, two or three lines */
+    #storyCaption b { order: 2; font: 600 min(30px, 5vw)/1.15 var(--font-display); letter-spacing: 0.18em; text-transform: uppercase; color: #e8a45c; }
+    .st-title { font: 600 15px/1.25 var(--font-display); letter-spacing: 0.06em; color: var(--cream); }
+    .st-meta { font: 500 10px/1.5 var(--font-mono); color: #8a8d80; }
+    .st-chapter { font: 500 12px/1.6 var(--font-mono); color: #c9cbbf; white-space: pre-line; }
+    .st-action { padding: 9px 10px; border-left: 3px solid #e8a45c; background: #1a1c16; color: var(--cream); font: 500 12px/1.5 var(--font-mono); white-space: pre-line; min-height: 2.6em; }
+    .st-views { display: flex; flex-wrap: wrap; gap: 6px; }
+    .st-views button { padding: 6px 9px; border-radius: 7px; }
+    #storyPanel select { width: 100%; }
+    #storyPanel pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 10px/1.5 var(--font-mono); color: #9a9d90; }
+    #storyPanel summary { cursor: pointer; color: #9a9d90; }
+    #xrNote { 500 9px/1.2 var(--font-mono, ui-monospace, monospace); color: #9a9d90; max-width: 230px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #xrNote.press { color: #39ff14; }
+    body.car footer.console .grp[data-label="sys"] { display: none; } /* driving: only VR (outside the groups) stays */
+    #driveGrp.in #wheelGauge { color: #39ff14; }
+    #gasGauge { position: relative; width: 10px; height: 38px; border-radius: 3px; background: #22251f; overflow: hidden; }
+    #gasGauge::after { content: ''; position: absolute; left: 0; right: 0; top: 50%; height: 1px; background: #5b5f55; }
+    #gasGauge i { position: absolute; left: 0; right: 0; bottom: 50%; height: 0; background: #39d98a; }
+    #gasGauge i.brake { bottom: auto; top: 50%; background: #ff5a4f; }
+    #driveText { font: 600 11px/1.25 ui-monospace, monospace; min-width: 38px; text-align: right; }
+    #driveTune { display: grid; grid-template-columns: auto auto; gap: 2px 10px; font: 500 9px/1 var(--font-mono, ui-monospace, monospace); color: #9a9d90; }
+    #driveTune label { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+    #driveTune input { width: 64px; height: 12px; accent-color: #2fb8c0; }
+    #driveTune b { color: #7c8074; font-weight: 500; }
+    #flight .orbit { color: #39ff14; font-weight: 600; letter-spacing: 0.12em; }
+    #flight .orbit.dim { opacity: 0.45; }
+    #flight .orbit.blink { animation: orbitBlink 0.25s steps(2) infinite; }
+    #flight .orbit.grav { color: #9be7ff; letter-spacing: 0.04em; font-weight: 500; }
+    @keyframes orbitBlink { 50% { opacity: 0.15; } }
+    #flight div { min-height: 1.45em; }
+    body.zen #flight { display: none; }
+    @media (max-width: 640px) { #flight { top: 96px; } } /* a phone has two buttons up there; a desktop has only the build stamp */
+    body.pwa #flight { top: calc(max(8px, env(safe-area-inset-top, 0px)) + clamp(34px, min(10.5vw, 9.5dvh), 48px) * 0.8 + 8px); right: max(10px, env(safe-area-inset-right, 0px)); font-size: 12px; }
+    #enterBtn { display: none; }
+    body.pwa #enterBtn { display: block; position: fixed; z-index: 6; top: max(8px, env(safe-area-inset-top, 0px)); right: max(8px, env(safe-area-inset-right, 0px)); width: calc(clamp(34px, min(10.5vw, 9.5dvh), 48px) * 0.9); height: calc(clamp(34px, min(10.5vw, 9.5dvh), 48px) * 0.8); padding: 0; border-radius: 12px; font-size: 12px; touch-action: manipulation; -webkit-tap-highlight-color: transparent; opacity: 0.92; }
+    /* The HUD (/hud, /hud off): its own layer over the 3D view, apart from the touch pad (which it hides with the console
+       while it is on). See-through buttons: only their rim and label, in --hudInk, the ink that reads on the sky (showBackdrop). */
+    #gameHud { display: none; position: fixed; inset: 0; z-index: 6; pointer-events: none; color: var(--hudInk, #f2ead3); font: 600 13px var(--font-mono); letter-spacing: 0.06em; user-select: none; -webkit-user-select: none; }
+    body.hud #gameHud { display: block; }
+    /* the viewer (?view, a daily post): the HUD without its edit parts */
+    body.viewonly #gameHud :is([data-key="q"], [data-key="v"], [data-key="u"], .swatches, .fold.side, .matedit, .etop, .etools) { display: none !important; }
+    body.hud header.bar, body.hud #pad, body.hud #enterBtn, body.hud:not(.zen) #zenOff { display: none !important; }
+    /* HUD: of the footer only its readout strip stays (objects, mode, live, the surface, the notes: saved, …), at the bottom edge */
+    body.hud footer.console { display: block !important; position: fixed; inset: auto 0 0 0; height: 0; padding: 0; margin: 0; border: 0; background: none; overflow: visible; max-height: none; pointer-events: none; z-index: 7; }
+    body.hud footer.console > :not(.read) { display: none !important; }
+    body.hud footer.console .read { position: fixed !important; top: auto !important; bottom: max(2px, env(safe-area-inset-bottom, 0px)) !important; left: 50% !important; transform: translateX(-50%) !important; display: flex !important; flex-wrap: nowrap !important; gap: 2px 12px !important; max-width: calc(100vw - 12px); overflow: hidden; white-space: nowrap; margin: 0; pointer-events: none; color: var(--hudInk, #f2ead3); opacity: 0.85; }
+    body.hud footer.console .read > span { border: 0 !important; padding: 0 !important; font-size: 9px !important; color: inherit; flex: 0 0 auto; }
+    body.hud footer.console .read b { color: inherit; font-size: 10px; }
+    body.hud footer.console .read > span:has(#live) { order: -2; } body.hud footer.console .read #live { width: auto; max-width: 46ch; } /* the notes (saved, …) first, whole */
+    body.hud footer.console .read .surface { order: -1 !important; flex: 0 1 auto !important; width: auto !important; min-height: 0 !important; overflow: hidden; }
+    body.hud.zen footer.console { display: none !important; }
+    /* zen hides the HUD too; its own small button (or Z, Esc) brings back what it hid */
+    body.hud.zen #gameHud { display: none !important; }
+    body.hud.zen #zenOff { display: block; opacity: 0.5; }
+    #gameHud button { pointer-events: auto; background: transparent; color: inherit; border: 1.5px solid currentColor; border-radius: 10px; box-shadow: none; font: inherit; text-transform: none; padding: 0 12px; min-width: 52px; height: 40px; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+    #gameHud button:active, #gameHud button.held { background: color-mix(in srgb, currentColor 18%, transparent); }
+    #gameHud .topright { position: absolute; top: max(10px, env(safe-area-inset-top, 0px)); right: max(10px, env(safe-area-inset-right, 0px)); display: flex; gap: 8px; }
+    /* the keys in the middle: round, spread in a loose arc as a controller's face buttons (each placed by --x, --y in the cluster) */
+    #gameHud { --strip: 18px; --stickW: clamp(110px, 30vmin, 170px); }
+    #gameHud .mid { position: absolute; left: 50%; bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)) + var(--strip)); transform: translateX(-50%); width: 290px; height: 128px; }
+    /* the swatches on the right: a few palette materials (the current one ringed); a tap paints, a double tap paints the whole model */
+    #gameHud .swatches { position: absolute; right: max(12px, env(safe-area-inset-right, 0px)); top: 50%; transform: translateY(-62%); display: flex; flex-direction: column; gap: 8px; align-items: center; }
+    #gameHud .swatches button { width: 34px; height: 34px; min-width: 0; padding: 0; border-radius: 50%; background: var(--c); }
+    #gameHud .swatches button.on { background: var(--c); outline: 2px solid currentColor; outline-offset: 3px; }
+    #gameHud .swatches button.more { background: transparent; font-size: 12px; }
+    #gameHud .mid button { position: absolute; left: var(--x); top: var(--y); width: var(--d, 48px); height: var(--d, 48px); min-width: 0; padding: 0; border-radius: 50%; }
+    #gameHud .toprow { position: absolute; left: max(10px, env(safe-area-inset-left, 0px)); top: max(10px, env(safe-area-inset-top, 0px)); display: flex; gap: 6px; align-items: center; }
+    #gameHud .modes { display: flex; gap: 4px; }
+    #gameHud .modes i { font-style: normal; display: grid; place-items: center; min-width: 26px; height: 26px; padding: 0 5px; border-radius: 6px; background: var(--m); color: #111; font-size: 12px; font-weight: 700; box-sizing: border-box; }
+    #gameHud .stick { position: absolute; bottom: calc(max(14px, env(safe-area-inset-bottom, 0px)) + var(--strip)); width: var(--stickW); aspect-ratio: 1; border: 1.5px solid currentColor; border-radius: 50%; pointer-events: auto; touch-action: none; }
+    #gameHud .stick.l { left: max(14px, env(safe-area-inset-left, 0px)); }
+    #gameHud .stick.r { right: max(14px, env(safe-area-inset-right, 0px)); }
+    #gameHud .stick i { position: absolute; left: 50%; top: 50%; width: 38%; aspect-ratio: 1; margin: -19% 0 0 -19%; border: 1.5px solid currentColor; border-radius: 50%; }
+    #gameHud .stick.held i { background: color-mix(in srgb, currentColor 18%, transparent); }
+    #gameHud .stick b { position: absolute; inset: -1.6em 0 auto; text-align: center; font-size: 10px; font-weight: 600; opacity: 0.8; }
+    body.hud #flight { top: calc(max(10px, env(safe-area-inset-top, 0px)) + 52px); } /* (under the HUD's Enter) */
+    /* a phone: smaller sticks, the round keys closer, still between them */
+    @media (max-width: 560px) {
+      #gameHud { --stickW: clamp(84px, 24vw, 124px); }
+      #gameHud .stick.l { left: 8px; } #gameHud .stick.r { right: 8px; }
+      #gameHud .mid { width: 176px; height: 104px; }
+      #gameHud .mid button { width: 40px !important; height: 40px !important; font-size: 11px; }
+      #gameHud .mid button[data-key='u'] { left: 0; top: 4px; } #gameHud .mid button[data-key='q'] { left: 44px; top: 0; }
+      #gameHud .mid button[data-key='t'] { left: 90px; top: 4px; } #gameHud .mid button[data-key='Tab'] { left: 136px; top: 10px; }
+      #gameHud .mid button[data-key='Escape'] { left: 0; top: 56px; } #gameHud .mid button[data-key='v'] { left: 46px; top: 50px; }
+      #gameHud .mid button[data-key='0'] { left: 92px; top: 56px; } #gameHud .mid button[data-key=' '] { left: 136px; top: 62px; }
+    }
+    /* the bottom (sticks, round keys) folds down, the swatches fold to the right */
+    #gameHud button.fold { position: absolute; min-width: 0; width: 44px; height: 22px; padding: 0; border-radius: 11px; font-size: 12px; opacity: 0.8; }
+    #gameHud .fold.bot { left: 50%; transform: translateX(-50%); bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)) + var(--strip) + 136px); }
+    @media (max-width: 560px) { #gameHud .fold.bot { bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)) + var(--strip) + 112px); } }
+    #gameHud.botclosed .stick, #gameHud.botclosed .mid { display: none; }
+    #gameHud.botclosed .fold.bot { bottom: calc(max(6px, env(safe-area-inset-bottom, 0px)) + var(--strip)); }
+    #gameHud .fold.side { right: max(8px, env(safe-area-inset-right, 0px)); top: max(64px, calc(50% - 262px)); width: 22px; height: 40px; }
+    #gameHud.swclosed .swatches, #gameHud.swclosed .matedit { display: none !important; }
+    /* the HUD's own material setter (… on the swatches): the current material's colour and surface, beside the swatches */
+    #gameHud .matedit { position: absolute; right: calc(max(12px, env(safe-area-inset-right, 0px)) + 48px); top: 50%; transform: translateY(-55%); width: min(240px, calc(100vw - 80px)); max-height: 70vh; overflow-y: auto; pointer-events: auto; padding: 10px; border: 1.5px solid currentColor; border-radius: 12px; background: color-mix(in srgb, #000 45%, transparent); backdrop-filter: blur(6px); display: grid; gap: 6px; font-size: 11px; }
+    #gameHud .matedit[hidden] { display: none; }
+    #gameHud .matedit .mh { display: flex; gap: 6px; align-items: center; }
+    #gameHud .matedit .mh b { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #gameHud .matedit .mh button { min-width: 0; width: 32px; height: 28px; padding: 0; }
+    #gameHud .matedit .mall { display: flex; flex-wrap: wrap; gap: 5px; max-height: 64px; overflow-y: auto; }
+    #gameHud .matedit .mall button { width: 22px; height: 22px; min-width: 0; padding: 0; border-radius: 50%; background: var(--c); border-width: 1px; }
+    #gameHud .matedit .mall button.on { outline: 2px solid currentColor; outline-offset: 2px; }
+    #gameHud .matedit label { display: grid; grid-template-columns: 4.2em 1fr 2.6em; gap: 6px; align-items: center; }
+    #gameHud .matedit input[type=range] { width: 100%; accent-color: currentColor; pointer-events: auto; touch-action: none; height: 22px; }
+    #gameHud .matedit .hue input { background: linear-gradient(90deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00); border-radius: 6px; height: 12px; -webkit-appearance: none; appearance: none; }
+    #gameHud .matedit select { pointer-events: auto; background: transparent; color: inherit; border: 1px solid currentColor; border-radius: 6px; font: inherit; padding: 2px 4px; }
+    #gameHud .matedit select option { color: #111; }
+    #gameHud .matedit .chip { height: 22px; border-radius: 6px; border: 1px solid currentColor; background: var(--c); }
+    /* the HUD in the edit mode (Q), as Blender's touch layout: a tool column on the left (a tool is armed, then a drag on the view
+       does it: the press starts it where the finger is, the lift confirms it), the select modes and axis locks along the top */
+    #gameHud .etools, #gameHud .etop { display: none; position: absolute; gap: 6px; }
+    #gameHud.editing .etools { display: grid; left: max(10px, env(safe-area-inset-left, 0px)); top: calc(max(10px, env(safe-area-inset-top, 0px)) + 52px); grid-auto-flow: column; grid-template-rows: repeat(auto-fill, 40px); grid-auto-columns: 44px; height: calc(100dvh - 52px - clamp(110px, 30vmin, 170px) - 60px); }
+    #gameHud.editing .etop { display: flex; position: static; }
+    #gameHud .etools button, #gameHud .etop button { min-width: 0; width: 42px; height: 40px; padding: 0; font-size: 12px; }
+    #gameHud .etop i { width: 6px; }
+    #gameHud button.on { background: color-mix(in srgb, currentColor 26%, transparent); }
+    #gameHud button small { display: block; font-size: 8px; font-weight: 500; opacity: 0.75; margin-top: -2px; }
+    body.hud.editing #hud, body.hud.editing #flight { visibility: hidden; } /* (the edit HUD takes the corners) */
+    body.hud #editbar { top: auto; bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)) + 128px); left: calc(50% + 30px); max-width: calc(100vw - 140px); color: var(--hudInk); } /* the edit's note line: above the middle keys, clear of the tool column */
+    body.hud #editbar, body.hud #editbar b { color: var(--hudInk); }
+    body.hud #editbar .modes { display: none; } /* (the HUD's 1 2 3 show the mode) */
+    @media (max-width: 520px) { body.hud #editbar { bottom: calc(max(14px, env(safe-area-inset-bottom, 0px)) + clamp(110px, 30vmin, 170px) + 150px); } }
+    #vr { display: none; position: fixed; inset: 0; z-index: 30; background: #000; touch-action: none; user-select: none; -webkit-user-select: none; }
+    #vr.on { display: flex; }
+    #vr .eye { position: relative; flex: 1 1 50%; height: 100%; overflow: hidden; }
+    #vr canvas { display: block; width: 100%; height: 100%; }
+    #vr .eye::after { content: ''; position: absolute; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px 0 0 -3px; border-radius: 50%; background: #4aa3ff; box-shadow: 0 0 0 1px #000a; }
+    #vr .eye b { position: absolute; left: 0; right: 0; bottom: 8%; text-align: center; font: 600 13px var(--font-mono); color: #cfe3ff; }
+    #stage.frozen::after { content: ''; position: absolute; inset: 5px; border: 3px dashed #4aa3ff; border-radius: 0; pointer-events: none; z-index: 4; }
+    #editSw.on,
+    #freeze.on { background: var(--red); color: #1b0803; box-shadow: 0 3px 0 #8a2a0f, 0 6px 10px #0009; }
+    #pad button.freeze.on { background: var(--red); color: #1b0803; box-shadow: 0 3px 0 #8a2a0f, 0 6px 10px #0009; }
+    #loader { display: none; position: fixed; inset: 0; z-index: 8; align-items: center; justify-content: center; flex-direction: column; gap: 14px; background: #000a; color: var(--cream); font: 600 14px var(--font-mono); letter-spacing: 0.1em; }
+    #loader.on { display: flex; }
+    #loader i { width: 38px; height: 38px; border-radius: 50%; border: 4px solid #fff3; border-top-color: var(--teal); animation: spin 0.8s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #pad button small { display: block; font-size: 0.62em; opacity: 0.7; font-weight: 500; margin-top: 2px; }
+
+    #vec { display: none; }
+    body.pwa #vec { display: block; flex: 1 1 0; min-width: 0; max-width: 140px; height: auto; aspect-ratio: 1; margin: 0 4px; align-self: flex-end; pointer-events: none; opacity: 0.9; }
+  
+    /* ===== Desktop: the 3D view is the whole window, the console lies over its bottom edge, the readouts float on top.
+       (The phone layout above is untouched: there the footer is hidden and the fab / pad rule.) ===== */
+    @media (min-width: 641px) {
+      body:not(.pwa):not(.zen) { padding: 0; gap: 0; }
+      body:not(.pwa) #stage { position: fixed; inset: 0; border: 0; border-radius: 0; z-index: 1; }
+      body:not(.pwa) header.bar { position: fixed; top: 10px; left: 14px; right: 14px; z-index: 6; pointer-events: none; align-items: center; }
+      body:not(.pwa) h1 { font-size: 15px; }
+      body:not(.pwa) h1 span { font-size: 10px; }
+      body:not(.pwa) .build { pointer-events: auto; background: none; border-color: transparent; opacity: 0.7; }
+      body:not(.pwa) #hud { top: 46px; left: 14px; }
+      /* the readouts: one quiet line at the top, no boxes */
+      body:not(.pwa) footer.console .read { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); z-index: 6; margin: 0; gap: 2px 14px; flex-wrap: nowrap; pointer-events: none; }
+      body:not(.pwa) footer.console .read > span { border: 0; padding: 0; font-size: 9px; }
+      body:not(.pwa) footer.console .read b { font-size: 11px; }
+      body:not(.pwa) footer.console .read .surface { display: none; }
+      /* the console: a dark metal band along the bottom, chamfered at the top corners, a few engraved labels, LEDs and an orange accent */
+      body:not(.pwa) footer.console { position: fixed; left: 0; right: 0; bottom: 0; z-index: 7; display: block; max-height: none; overflow: visible; padding: 14px 22px 9px; box-sizing: border-box; background: linear-gradient(#171917, #0c0d0b); border-top: 2px solid #34382f; clip-path: polygon(0 16px, 16px 0, calc(50% - 90px) 0, calc(50% - 74px) -0px, calc(50% + 74px) 0, calc(50% + 90px) 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 0 100%); }
+      footer.console::before { content: ''; position: absolute; top: 0; left: 22px; width: 42px; height: 4px; background: var(--red); box-shadow: 52px 0 0 #3a3d33, 64px 0 0 #3a3d33, 76px 0 0 #3a3d33; }
+      footer.console::after { content: '3DRAFT · 126000'; position: absolute; top: 3px; right: 24px; font: 500 8px/1 var(--font-mono); letter-spacing: 0.22em; color: #55594c; }
+      footer.console .actions { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 18px; padding: 0; }
+      footer.console .grp { position: relative; display: inline-flex; align-items: center; gap: 6px; padding-top: 11px; }
+      footer.console .grp::before { content: attr(data-label); position: absolute; top: 0; left: 1px; font: 500 7px/1 var(--font-mono); letter-spacing: 0.24em; text-transform: uppercase; color: #6c7062; }
+      footer.console .grp.rows { flex-direction: column; align-items: flex-start; row-gap: 5px; }
+      footer.console .grp.rows .row { display: flex; align-items: center; gap: 6px; }
+      footer.console #sceneName { width: 92px; box-sizing: border-box; background: #14160f; color: var(--cream); border: 1px solid #2a2d26; border-radius: 8px; padding: 6px 8px; font: 500 10px/1 var(--font-mono); }
+      /* the view switches sit on a grid: five equal columns, so a longer label does not push its neighbours */
+      footer.console .grp[data-label="view"] .row { display: grid; grid-template-columns: repeat(5, 86px); gap: 6px 4px; }
+      footer.console .grp + .grp { padding-left: 14px; border-left: 1px solid #262922; }
+      footer.console .grp:nth-child(3n+1)::after { content: ''; position: absolute; top: 1px; right: 0; width: 3px; height: 3px; border-radius: 50%; background: #2fb8c0; opacity: 0.7; animation: blink 3.4s steps(2) infinite; }
+      @keyframes blink { 50% { opacity: 0.15; } }
+      footer.console button { padding: 7px 10px; border-radius: 7px; font-size: 11px; box-shadow: 0 2px 0 #1a1c17, 0 3px 6px #0008; }
+      footer.console button.chip { padding: 3px 8px; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: #17707a; color: var(--cream); font-size: 9px; letter-spacing: 0.06em; }
+      footer.console button.chip[hidden] { display: none; }
+      footer.console button.ic { width: 34px; height: 30px; padding: 0; display: inline-grid; place-items: center; }
+      footer.console button.ic svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+      #charBtn { font-size: 19px; }
+      footer.console button.red { background: var(--red); color: #1b0803; }
+      footer.console button.teal { background: var(--teal); color: #04181a; }
+      footer.console button.slate { background: #3a382f; color: var(--cream); }
+      footer.console button b { display: block; margin-bottom: 2px; font-size: 12px; }
+      /* VR: red, before the groups, its own size */
+      footer.console #xrBtn { align-self: stretch; min-width: 54px; padding: 0 14px; font: 700 15px/1 var(--font-mono); letter-spacing: 0.08em; border-radius: 9px; }
+      footer.console #xrBtn.on { box-shadow: 0 0 0 3px #ffd2c2, 0 0 18px 4px #ff7b54cc; animation: blink 1.6s steps(2) infinite; }
+      /* the foldable groups (view, fly, scene, sys): the label is a button; folded, the group is only that label, standing on its
+         side, a comfortable strip to click */
+      footer.console .grp > .fold { position: absolute; top: -3px; left: -4px; padding: 3px 6px; background: none; box-shadow: none; border-radius: 4px; font: 500 7px/1 var(--font-mono); letter-spacing: 0.24em; text-transform: uppercase; color: #6c7062; cursor: pointer; }
+      footer.console .grp > .fold:hover { color: var(--cream); background: #ffffff10; }
+      footer.console .grp:has(> .fold)::before { content: none; }
+      footer.console .grp.folded { padding-top: 0; align-self: stretch; flex-direction: row; align-items: stretch; }
+      footer.console .grp.folded > :not(.fold) { display: none !important; }
+      footer.console .grp.folded > .fold { position: static; writing-mode: vertical-rl; transform: rotate(180deg); min-width: 34px; min-height: 64px; padding: 8px 9px; display: flex; align-items: center; justify-content: center; font-size: 10px; letter-spacing: 0.3em; color: var(--muted); background: #1c1e19; border: 1px solid #2c2f27; }
+      footer.console .grp.folded > .fold:hover { color: var(--cream); background: #262922; }
+      footer.console button[data-fly] { min-width: 38px; padding: 4px 6px; font-size: 8px; letter-spacing: 0.12em; text-transform: uppercase; }
+      footer.console button[data-fly].wide { min-width: 82px; }
+      footer.console button[data-fly].held { filter: brightness(1.35); }
+      body.posing #flyGrp, body.car #flyGrp { display: none; }
+      footer.console button[data-key] { min-width: 38px; padding: 4px 6px; font-size: 8px; letter-spacing: 0.12em; text-transform: uppercase; }
+      /* switches: a real toggle, the label next to it */
+      footer.console button.sw { display: inline-flex; align-items: center; gap: 7px; padding: 4px 4px; background: none; box-shadow: none; color: var(--muted); font-size: 9px; letter-spacing: 0.14em; text-transform: uppercase; }
+      footer.console button.sw i { position: relative; flex: none; width: 26px; height: 14px; border-radius: 7px; background: #2a2d26; box-shadow: inset 0 1px 3px #000; transition: background 0.12s; }
+      footer.console button.sw i::after { content: ''; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 50%; background: #8d9183; transition: transform 0.12s, background 0.12s; }
+      footer.console button.sw.on { color: var(--cream); }
+      footer.console button.sw.on i { background: #17707a; }
+      footer.console button.sw.on i::after { transform: translateX(12px); background: var(--teal); }
+      footer.console button.sw.red.on i { background: #8a2a0f; }
+      footer.console button.sw.red.on i::after { background: var(--red); }
+      footer.console select { padding: 6px 8px; font-size: 10px; border-radius: 7px; max-width: 120px; background: #11120f; border-width: 1px; border-color: #3a3d33; }
+      /* two different panels: building and editing */
+      footer.console .only-edit { display: none; }
+      body.editing footer.console .only-edit { display: inline-flex; }
+      body.editing footer.console .only-build { display: none; }
+      /* a third panel: posing a figure */
+      footer.console .only-pose { display: none; }
+      body.posing footer.console .only-pose { display: inline-flex; }
+      body.posing footer.console .only-build, body.posing footer.console .only-edit { display: none; }
+      body.zen footer.console, body.zen header.bar { display: none; }
+      body:not(.pwa) #stage svg text { display: none; }
+      @media (max-width: 1100px) {
+        footer.console .grp::before { display: none; }
+        footer.console .grp { padding-top: 0; }
+        footer.console .grp + .grp { padding-left: 10px; }
+        footer.console .actions { gap: 6px 10px; }
+        footer.console button.sw { font-size: 8px; gap: 4px; letter-spacing: 0.08em; }
+        footer.console .grp[data-label="view"] .row { grid-template-columns: repeat(5, 66px); gap: 4px 2px; }
+        footer.console { padding-top: 12px; }
+      }
+      /* modals and the edit bar sit above the console */
+      #editbar { bottom: auto; top: 40px; }
+    }
+    /* the palette open: the view, the top line and the console get narrower by the width of the panel instead of lying behind it */
+    @media (min-width: 641px) {
+      body.pal { --palR: min(88vw, 320px); }
+      body.pal:not(.pwa) #stage { right: var(--palR); }
+      body.pal:not(.pwa) header.bar { right: calc(var(--palR) + 14px); }
+      body.pal:not(.pwa) footer.console { right: var(--palR); }
+      body.pal:not(.pwa) footer.console .read, body.pal #editbar { left: calc(50% - var(--palR) / 2); }
+      body.split.pal:not(.pwa) footer.console .read, body.split.pal #editbar { left: calc(50% + (var(--splitW) - var(--palR)) / 2); }
+    }
+    #cmdToast { position: fixed; left: 50%; bottom: 150px; transform: translateX(-50%); z-index: 40; max-width: min(640px, 92vw); padding: 8px 14px; border-radius: 6px; font: inherit; font-size: 0.9em; box-shadow: 0 4px 18px rgba(0, 0, 0, 0.5); pointer-events: none; }
+    #cmdToast.busy { background: #24303a; color: #cfe6f0; }
+    #cmdToast.ok { background: #1d3a26; color: #c9f2d4; }
+    #cmdToast.info { background: #33332c; color: #e6e2d0; }
+    #cmdToast.err { background: #5a1c10; color: #ffd9cc; }
+
+    /* the car's touch buttons: only while driving, only on a touch screen */
+    #carPad { display: none; position: fixed; left: 0; right: 0; bottom: calc(170px + env(safe-area-inset-bottom)); padding: 0 14px; justify-content: space-between; pointer-events: none; z-index: 30; }
+    body.car #carPad { display: flex; }
+    @media (pointer: fine) { body.car #carPad { display: none; } }
+    #carPad .cp-side { display: flex; gap: 12px; pointer-events: auto; }
+    #carPad button { width: 76px; height: 76px; border-radius: 50%; border: 2px solid rgba(255,255,255,.35); background: rgba(10,14,20,.45); color: #fff; font-size: 28px; touch-action: none; user-select: none; -webkit-user-select: none; }
+    #carPad button.on { background: rgba(255,123,84,.7); border-color: #ff7b54; }
+
+    #bgPick { position: absolute; right: -18px; top: 50%; transform: translateY(-50%); width: 18px; height: 18px; padding: 0; border: 1.5px solid var(--line); border-radius: 50%; background: none; cursor: pointer; }
+    .lightpair { position: relative; display: inline-flex; margin-right: 12px; }
+    #bgPick i { display: block; width: 100%; height: 100%; border-radius: 50%; }
+    #bgPick.fog i { box-shadow: inset 0 -6px 0 rgba(255,255,255,.35); }
+    #bgPop { position: fixed; z-index: 60; display: grid; gap: 8px; padding: 10px 12px; min-width: 230px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); box-shadow: 0 8px 30px #0008; font: 500 11px var(--font-mono); color: var(--muted); }
+    #bgPop[hidden] { display: none; }
+    #bgPop label { display: flex; align-items: center; gap: 8px; }
+    #bgPop input[type=color] { width: 34px; height: 22px; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: none; }
+    #bgPop input[type=range] { flex: 1; }
+    #bgPop b { min-width: 56px; text-align: right; color: var(--fg); }
+
+    /* the readouts over the view (the title and build, the target, the speed, the edit bar, the captions): no shadow. Their
+       ink follows the sky (showBackdrop): light (as the theme has it) over a dark or a strong colour, dark over a pale sky */
+    body:not(.pwa) header.bar .build, #hud, #flight { color: #e6e6e6; }
+    body.pale-sky:not(.pwa) header.bar h1, body.pale-sky #hud, body.pale-sky #flight, body.pale-sky #editbar, body.pale-sky #storyCaption { color: #15171a; }
+    body.pale-sky:not(.pwa) header.bar h1 span, body.pale-sky:not(.pwa) header.bar .build { color: #3a3d42; }
+    body.pale-sky #fps { color: #1f6b1c; }
+    body.pale-sky #flight b, body.pale-sky #hud b { color: #15171a; }
+    body.vivid-sky:not(.pwa) header.bar h1, body.vivid-sky #hud, body.vivid-sky #flight, body.vivid-sky #flight b, body.vivid-sky #hud b, body.vivid-sky #editbar { color: #fff; }
+    body.vivid-sky:not(.pwa) header.bar h1 span, body.vivid-sky:not(.pwa) header.bar .build, body.vivid-sky #fps { color: #ffec9e; }
+</style>
+</head>
+<body>
+  <script src="host.js"></script>
+  <script src="inline-1.js"></script>
+  <header class="bar">
+    <h1>spider-paint<span>3Draft</span></h1>
+    <p class="build"><span id="fps" title="Frames drawn in the last second (– while nothing moves: a still picture is not redrawn)">–</span> <span id="build" title="Build, YY.MM.DD.NNN">–</span></p>
+  </header>
+
+  <main id="stage" tabindex="0" role="img" aria-label="Empty space for prisms. 9 switches between the SVG and the WebGPU view, L turns the light, C switches the filmic look, N smooth shading, K the studio light. Drag, or use the arrow keys, to rotate the view. The cross follows the surface under the pointer. M puts a prism down there, or shoots one into empty space; Space stops the movement. B drags a box round objects to select them (B twice: a lasso), then G, R, S move, turn and size them together; the bool button asks for a boolean operation on two selected objects (union, A minus B, B minus A, intersect). V joins two surface points with a thin bar (P over empty space forgets a pending first point), X deletes the object under the cross, W A S D R F fly, / shows only the model under the cross (/ again: the whole scene), P shows the material palette (Ctrl+click (Cmd on a Mac) paints a face, Ctrl+double click the whole model), T flies the camera to the object under the cross, H puts the move gizmo (helper) on the object under the cross with the world axes, the next H switches to the object's own axes, the third takes it off; drag an arrow to move the object; E toggles edges and points, U or Backspace takes the last one back."><div id="frame"><canvas id="gpu" hidden></canvas><canvas id="bridge" hidden></canvas><div id="layer"></div><div id="screens"></div><svg id="selArea" aria-hidden="true"></svg></div><div id="hud" aria-hidden="true"></div><button id="gameBtn" type="button" class="teal" hidden title="Switch between flying the ship (at the helm) and walking on the bridge (C)">helm ⇄ walk · C</button><div id="loader" hidden role="status"><div class="orb" aria-hidden="true"><i></i><b></b><b></b><b></b></div><span>loading…</span><em id="loaderStep"></em><s id="loaderBar"><u></u></s></div><div id="workNote" hidden aria-live="polite"></div></main>
+
+  <div id="findBox" hidden><div id="findRow"><button id="findSlash" type="button" class="teal" title="Start a command (/)" aria-label="Start a command">/</button><input id="findInput" type="text" placeholder="find a target · / for commands (/l /s /svg /add /help …) · Esc: close" maxlength="60" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Find a target by name"></div><div id="findList" tabindex="-1" role="listbox" aria-label="Found targets and commands"></div></div>
+  <input id="textBox" type="text" placeholder="text (Enter: make it, Esc: cancel)" maxlength="80" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="The words to put on the face" hidden>
+  <div id="editbar" hidden><b id="editText"></b><button id="editHelp" type="button" title="Show / hide the edit help" aria-pressed="false" hidden>?</button><span id="editHelpText" hidden>V or a drag: sketch lines (a press on the object, let go at the end; nothing happens yet) · 6: the lathe (select a face first; V draws a contour on it above its bottom line, the axis; Enter, then the number of segments, Enter again = 7) · 1 / 2 / 3: select points / lines / faces (click; Shift+click adds or takes away; A selects all, A A clears) · G: grab the selection (X / Y / Z lock the axis, type metres, click or Enter confirms, Esc cancels) · S: scale (same keys) · E: extrude the selected faces · 4: the saw: V puts 2 points on one face = a cut square to the face, or 3 points = a cut through the triangle; Enter cuts · Shift+W A S D R F fly · Ctrl/Cmd+click paints · Shift+X deletes the object under the cross · U undo · Esc back, then leave · Q leave</span></div>
+
+  <aside id="boolq" hidden aria-label="Boolean operation">
+    <span id="boolText"></span>
+    <div class="row">
+      <button type="button" data-op="union">1 union</button>
+      <button type="button" data-op="subtract">2 A − B</button>
+      <button type="button" data-op="subtract" data-swap="1">3 B − A</button>
+      <button type="button" data-op="intersect">4 intersect</button>
+      <button type="button" data-op="cancel">5 cancel</button>
+    </div>
+    <i id="boolNote"></i>
+  </aside>
+
+  <div id="scrim" hidden></div>
+
+  <aside id="helpPanel" class="side wide" hidden aria-label="Help">
+    <div class="sidehead"><b>help</b><button id="helpClose" type="button" class="slate" aria-label="Close">✕</button></div>
+    <article id="helpDoc">loading…</article>
+  </aside>
+
+  <aside id="storyPanel" class="side wide" hidden aria-label="Story">
+    <div class="sidehead"><b>story</b><button id="storyClose" type="button" class="slate" aria-label="Close">✕</button></div>
+    <div id="stTitle" class="st-title">–</div>
+    <div id="stMeta" class="st-meta"></div>
+    <select id="stChapter" aria-label="Jump to a chapter" title="Jump to a chapter"></select>
+    <div id="stChapterText" class="st-chapter"></div>
+    <div id="stAction" class="st-action"></div>
+    <div id="stViews" class="st-views"></div>
+    <details id="stDetailsBox"><summary>step details</summary><pre id="stDetails"></pre></details>
+  </aside>
+  <div id="storyCaption" hidden><b id="stCapTitle"></b><span id="stCapText"></span></div>
+
+  <aside id="charPanel" class="side wide" hidden aria-label="Characters">
+    <div class="sidehead"><b>characters</b><button id="charClose" type="button" class="slate" aria-label="Close">✕</button></div>
+    <!-- the actions first: place, take back, apply (the preview and the choices follow) -->
+    <div class="crow"><button id="charPlace" type="button" class="red" title="Put the character down at the cross, facing you (one undo step): a group of instances of the library's modules">place</button><button id="charPick" type="button" class="slate" title="Take the placed character under the cross (or the target) back into the panel">edit selected</button><button id="charApply" type="button" class="cream" disabled>apply to selected</button></div>
+    <div id="charView" title="Drag: turn the figure round"></div>
+    <div class="crow"><button type="button" id="charRandom" class="teal" title="Another character: every part and colour chosen at random (humans stay human, robots robot)">random</button><button type="button" id="charDesigner" class="slate" title="The modular character designer page (src/modular-characters/): every module, the line-up, the face and exploded views">designer ↗</button></div>
+    <div id="charControls"></div>
+    <div class="crow"><input id="charName" type="text" placeholder="name" maxlength="40" spellcheck="false" autocapitalize="off" aria-label="Character name"><button id="charSave" type="button" class="cream" title="Save this selection under the name (this browser)">save</button><select id="charLib" aria-label="Saved characters"></select><button id="charForget" type="button" class="slate" title="Forget the saved character of this name">forget</button></div>
+    <p id="charNote" class="note"></p>
+  </aside>
+  <aside id="svgPanel" class="side" hidden aria-label="SVG export">
+    <div class="sidehead"><b>svg export</b><button id="svgClose" type="button" class="slate" aria-label="Close">✕</button></div>
+    <p class="note">The view as you see it, drawn as vectors: flat-coloured faces in the palette's colours, far to near.</p>
+    <div class="cgroup"><b>picture</b>
+      <span class="lab">size (px)</span><input id="svgSize" type="number" min="128" max="2400" step="16" value="800">
+      <span class="lab">background</span><select id="svgBg"><option value="none" selected>none (transparent)</option><option value="dark">dark</option><option value="light">light</option></select>
+      <span class="lab">edges</span><select id="svgEdges"><option value="off" selected>no lines</option><option value="on">lines</option></select>
+      <span class="lab">colours</span><select id="svgColors" title="lit: every face gets its colour from a GPU frame of the same view (the light, the studio rig); flat: the palette's colours"><option value="lit" selected>lit (GPU)</option><option value="flat">flat (palette)</option></select>
+    </div>
+    <div class="crow"><button id="svgSave" type="button" class="red" title="Save the view as one SVG picture">save svg</button></div>
+    <div class="cgroup"><b>animated</b>
+      <span class="lab">motion</span><select id="svgKind"><option value="turntable">turntable: round the middle</option><option value="story">the story's timeline</option></select>
+      <span class="lab" id="svgFromLab">from (°)</span><input id="svgFrom" type="number" step="any" value="0">
+      <span class="lab" id="svgToLab">to (°)</span><input id="svgTo" type="number" step="any" value="360">
+      <span class="lab">frames</span><input id="svgFrames" type="number" min="2" max="240" step="1" value="36">
+      <span class="lab">seconds</span><input id="svgSeconds" type="number" min="0.1" max="600" step="0.1" value="4">
+      <span class="lab">repeat</span><select id="svgLoop"><option value="1">loop</option><option value="0">once, stop at the end</option></select>
+    </div>
+    <div class="crow" id="svgStoryRow" hidden><button id="svgFromNow" type="button" class="slate" title="from = the story's time now (the Stories slider)">from ← now</button><button id="svgToNow" type="button" class="slate" title="to = the story's time now (the Stories slider)">to ← now</button><button id="svgWhole" type="button" class="slate" title="The whole story, in its own time">whole</button></div>
+    <div class="crow"><button id="svgAnim" type="button" class="red" title="Save the frames as one animated SVG (SMIL: it plays in any browser, without script)">save animated svg</button><button id="svgGif" type="button" class="cream" title="The same motion as an animated GIF: GPU frames, a see-through background, cut to the model with a little room">save gif</button></div>
+    <p id="svgNote" class="note"></p>
+  </aside>
+  <aside id="palette" class="side" hidden aria-label="Material palette">
+    <div class="sidehead"><b>materials</b><button id="palClose" type="button" class="slate" aria-label="Close">✕</button></div>
+    <span id="palHint">ctrl+click (cmd on a Mac): paint a face · ctrl+double click: the whole object · i: pick the material under the cross</span>
+    <div class="grid" id="swatches"></div>
+    <b id="current">–</b>
+    <label>metal <input type="range" id="p-metal" min="0" max="1" step="0.05" /><span id="v-metal"></span></label>
+    <label>rough <input type="range" id="p-rough" min="0" max="1" step="0.05" /><span id="v-rough"></span></label>
+    <label>alpha <input type="range" id="p-alpha" min="0" max="1" step="0.05" /><span id="v-alpha"></span></label>
+    <label>emit <input type="range" id="p-emit" min="0" max="5" step="0.1" /><span id="v-emit"></span></label>
+    <label class="url" title="A screen: this page is shown on every four-cornered face of the material (an iframe over the picture; sites that forbid framing stay blank). A 3Draft scene file (.json) is played there instead, turning round its middle. An image (.png .jpg .webp .gif .avif .svg) is laid on the face as a texture (in VR too; its server must allow it: CORS).">url <input type="text" id="p-url" placeholder="https://… a page, an image (.png .jpg…) or a scene .json (empty: no screen)" spellcheck="false" autocapitalize="off" style="grid-column:2 / 4;width:100%;box-sizing:border-box;min-width:0;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:4px;padding:2px 6px;font:inherit" /></label>
+    <label title="Soft, skin-like light: it wraps round the form, with a warm scattered band at the shade edge">soft <input type="range" id="p-soft" min="0" max="1" step="0.05" /><span id="v-soft"></span></label>
+    <label title="A procedural surface, computed per pixel (-- : the plain material); /proc sets its seed, scale and amount">shader <select id="p-proc"></select><span></span></label>
+    <div class="picker" id="picker">
+      <div class="sv" id="pickSV" aria-label="Saturation and brightness"><i id="pickDot"></i></div>
+      <input type="range" id="pickHue" min="0" max="359" step="1" aria-label="Hue" />
+    </div>
+    <div class="row"><input type="text" id="custom" value="#c0392b" maxlength="7" spellcheck="false" autocapitalize="off" aria-label="Colour of the material (hex)" /><button id="addColor" type="button">+ new</button><button id="pickMat" type="button" title="Take the material of a surface (I: from under the cross; the button: then click a surface)">pick</button></div>
+  </aside>
+
+  <button id="zenOff" type="button" class="slate" aria-label="Leave zen mode (Z or Esc)" title="Leave zen (Z or Esc)">⤢ zen off</button>
+
+  <svg id="vec" viewBox="-70 -70 140 140" aria-hidden="true">
+    <defs><marker id="vecHead" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" fill="#2fb8c0"/></marker></defs>
+    <g stroke="#cfc9a0" stroke-opacity=".35" stroke-width="1" fill="none">
+      <path d="M-46 0H46M0 -46V46M-27 24 27 -24"/>
+    </g>
+    <g id="vecDrop" stroke="#2fb8c0" stroke-opacity=".55" stroke-width="1" stroke-dasharray="3 3" fill="none"></g>
+    <line id="vecMain" x1="0" y1="0" x2="0" y2="0" stroke="#2fb8c0" stroke-width="2.5" stroke-linecap="round" marker-end="url(#vecHead)"/>
+    <circle r="2.5" fill="#d9d3a7"/>
+  </svg>
+  <div id="vr" aria-hidden="true"><div class="eye"><canvas></canvas><b></b></div><div class="eye"><canvas></canvas><b></b></div></div>
+  <div id="flight" aria-hidden="true"></div>
+  <div id="pad" aria-label="Keys"></div>
+
+  <aside id="keypanel" hidden aria-label="Key explainer">
+    <div class="head"><b>KEYS</b><span class="ctx" id="keyctx"></span><span class="legend" id="keylegend"></span><button id="keyclose" type="button" class="slate" aria-label="Close the key explainer">✕</button></div>
+    <div class="kb" id="kb"></div>
+    <div id="keyinfo" aria-live="polite"></div>
+  </aside>
+
+  <footer class="bar console">
+    <p class="read">
+      <span>yaw <b id="yaw">–</b></span>
+      <span>pitch <b id="pitch">–</b></span>
+      <span>speed <b id="speed">0·0·0</b></span>
+      <span>pick <b id="pick" title="who answers picking: js or the HEXAW kernel">js</b></span>
+      <span>objects <b id="count">0</b></span>
+      <span>view <b id="mode">svg</b></span>
+      <span>live <b id="live" title="MCP link">off</b></span>
+      <span class="surface" id="surface">surface <b>–</b></span>
+    </p>
+    <textarea id="gpuerr" readonly hidden rows="4" aria-label="WebGPU error text (select and copy)" style="width:100%;box-sizing:border-box;font:12px/1.4 var(--font-mono);background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:4px;padding:6px"></textarea>
+    <span class="actions">
+      <button id="xrBtn" type="button" class="red" title="VR: show the scene in a headset, one picture per eye (immersive-vr; on a Mac: the Meta Immersive Web Emulator). While on it glows; press again to leave (or X on the left controller)">VR</button>
+      <span class="grp rows" data-label="view">
+        <span class="row">
+          <button id="freeze" type="button" class="sw red" title="Freeze: everything that moves stands still (; — é on a Hungarian keyboard)"><i></i>freeze</button>
+          <button id="gpuBtn" type="button" class="sw" title="The view now: SVG, WebGPU or WebGL2 (9 switches)"><i></i><span>SVG</span></button>
+          <button id="lines" type="button" class="sw" title="Edges and points (E)"><i></i>edges</button>
+          <span class="lightpair"><button id="light" type="button" class="sw on" title="Light (L): on lights the scene, off leaves no light at all: only emitting surfaces (lamps, windows) and the edge lines show"><i></i>light</button><button id="bgPick" type="button" title="Air: the background colour and the fog (right click: the theme's colour, no fog)" aria-label="Background and fog"><i id="bgDot"></i></button><span id="bgPop" hidden><label title="The background colour behind the scene (saved with the scene; black with the light off)">sky <input type="color" id="bgColor" aria-label="Background colour"></label><label title="Fog: far things fade into the background colour (saved with the scene). Leftmost: no fog">fog <input type="range" id="fogRange" min="0" max="100" step="1" value="0" aria-label="Fog distance"><b id="fogText">off</b></label></span></span>
+          <button id="paletteBtn" type="button" class="sw" title="The material palette: paint with Ctrl+click (P)"><i></i>palette</button>
+        </span>
+        <span class="row">
+          <button id="sceneBtn" type="button" class="sw" title="Open or close the store, a second 3D view beside the build (7)"><i></i><span>store</span></button>
+          <button id="smooth" type="button" class="sw" title="Smooth shading: faces that meet at a shallow angle share their normals (N)"><i></i>smooth</button>
+          <button id="studio" type="button" class="sw" title="Studio light: key, fill and rim light that follow the camera (K)"><i></i>studio</button>
+          <button id="filmic" type="button" class="sw" title="Glow: emitting materials light their surroundings as local lights, without shadows (C)"><i></i>glow</button>
+          <button id="editSw" type="button" class="sw red" title="Edit mode on the object under the cross or the target (Q); red while editing"><i></i>edit</button>
+        </span>
+      </span>
+      <span class="grp rows folded" data-label="fly" id="flyGrp" title="The flying keys as buttons. While editing, W A S D R F fly here too (as Shift+key does)">
+        <span class="row">
+          <button type="button" class="slate" data-fly="Escape" title="Esc: lets go of the target (while editing: cancels, then leaves edit mode)"><b>Esc</b>free</button>
+          <button type="button" class="cream" data-fly="w" title="W: forward, one speed step (with a target: closer)"><b>W</b>fwd</button>
+          <button type="button" class="cream" data-fly="r" title="R: up, one speed step (with a target: swing up)"><b>R</b>up</button>
+          <button type="button" class="cream" data-fly="[" data-code="BracketLeft" data-hold="1" title="[: roll left while held (the starship)"><b>[</b>roll</button>
+          <button type="button" class="cream" data-fly="]" data-code="BracketRight" data-hold="1" title="]: roll right while held (the starship)"><b>]</b>roll</button>
+          <button type="button" class="teal" data-fly="t" title="T: target the object under the cross"><b>T</b>target</button>
+          <button type="button" class="teal" data-fly="Tab" title="Tab: the next target (Shift+Tab: the previous one)"><b>Tab</b>next</button>
+        </span>
+        <span class="row">
+          <button type="button" class="cream" data-fly="a" title="A: left, one speed step (with a target: swing left)"><b>A</b>left</button>
+          <button type="button" class="cream" data-fly="s" title="S: back, one speed step (with a target: farther)"><b>S</b>back</button>
+          <button type="button" class="cream" data-fly="d" title="D: right, one speed step (with a target: swing right)"><b>D</b>right</button>
+          <button type="button" class="cream" data-fly="f" title="F: down, one speed step (with a target: swing down)"><b>F</b>down</button>
+          <button type="button" class="slate wide" data-fly=" " data-code="Space" title="Space: speed zero"><b>Space</b>stop</button>
+          <button type="button" class="teal" data-fly="0" data-code="Digit0" title="0: orbit the target"><b>0</b>orbit</button>
+        </span>
+      </span>
+      <span class="grp only-build" data-label="make" style="display:none">
+        <button id="place" type="button" class="red ic" title="Place a prism (M)" aria-label="Place a prism"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12L4 7.5M12 12v9"/></svg></button>
+        <button id="brush" type="button" class="chip" hidden title="The model M puts down; click to go back to the prism"></button>
+        <button id="delete" type="button" class="slate ic" title="Delete the object under the cross (Shift+X)" aria-label="Delete"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg></button>
+        <button id="travel" type="button" class="teal ic" title="Target the object under the cross (T)" aria-label="Target"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg></button>
+      </span>
+      <span class="grp only-edit rows" data-label="edit">
+        <span class="row">
+          <button type="button" class="red" data-key="1" title="Select points (1)"><b>1</b>pt</button>
+          <button type="button" class="red" data-key="2" title="Select lines (2)"><b>2</b>ln</button>
+          <button type="button" class="red" data-key="3" title="Select faces (3)"><b>3</b>fc</button>
+          <button type="button" class="red" data-key="4" title="Saw (4, then V)"><b>4</b>saw</button>
+          <button type="button" class="red" data-key="5" title="Sketch (5): V draws on the surface, Enter makes faces and lines of it"><b>5</b>sketch</button>
+          <button type="button" class="red" data-key="6" title="Lathe (6): select a face first; V draws the contour on its plane, the face's bottom line is the axis, Enter turns it into a new model"><b>6</b>lathe</button>
+          <button type="button" class="teal" data-key="q" title="Leave edit mode (Q)"><b>Q</b>done</button>
+        </span>
+        <span class="row">
+          <button type="button" class="cream" data-key="g" title="Move the selection (G)"><b>G</b>mv</button>
+          <button type="button" class="cream" data-key="s" title="Scale the selection (S)"><b>S</b>sc</button>
+          <button type="button" class="cream" data-key="r" title="Rotate the selection (R)"><b>R</b>rot</button>
+          <button type="button" class="cream" data-key="e" title="Extrude the selected faces (E)"><b>E</b>ex</button>
+          <button type="button" class="cream" data-key="f" title="Fill: make a face of the selected points (F)"><b>F</b>fill</button>
+          <button type="button" class="cream" data-key="m" title="Mirror the selection (M, then - for the minus side, then X Y or Z; move the plane, Enter welds)"><b>M</b>mir</button>
+          <button type="button" class="slate" data-key="x" data-shift="1" title="Delete the object under the cross (Shift+X)"><b>⇧X</b>del</button>
+        </span>
+      </span>
+      <span class="grp only-pose rows" data-label="pose">
+        <span class="row">
+          <button type="button" class="cream" data-key="1" title="The figure as it was made (1)"><b>1</b>rest</button>
+          <button type="button" class="cream" data-key="2" title="Arms out (2)"><b>2</b>T</button>
+          <button type="button" class="cream" data-key="3" title="Wave (3)"><b>3</b>wave</button>
+          <button type="button" class="cream" data-key="4" title="Sit (4)"><b>4</b>sit</button>
+          <button type="button" class="cream" data-key="5" title="Look at a phone (5)"><b>5</b>phone</button>
+        </span>
+        <span class="row">
+          <button type="button" class="red" data-key="6" title="Walk on the spot; again: stand still in that step (6)"><b>6</b>walk</button>
+          <button type="button" class="red" data-key="7" title="Run on the spot; again: stand still in that step (7)"><b>7</b>run</button>
+          <button type="button" class="teal" data-key="Enter" title="Keep the pose: the figure becomes this shape, one U takes it back (Enter)"><b>⏎</b>keep</button>
+          <button type="button" class="slate" data-key="j" title="Leave pose mode; the figure goes back as it was (J or Esc)"><b>J</b>done</button>
+        </span>
+      </span>
+      <span class="grp only-build rows" data-label="scene">
+        <span class="row">
+          <select id="examples" aria-label="Add an example or a saved scene to the scene" title="Add an example or a saved scene to the scene">
+          <option value="">+ scene</option>
+        <optgroup id="savedGroup" label="saved here" hidden></optgroup></select>
+          <button id="mergeSw" type="button" class="sw on" title="Loading a scene (the list, f↑): on adds it to what is there, off clears the scene first and loads it alone"><i></i>merge</button>
+          <select id="vehicle" aria-label="Vehicle: how the camera moves" title="Vehicle: how the camera moves in this scene. starship: T / Tab only turn the ship, it keeps its speed, brakes to the target's surface, 0 orbit / gravity. car: drives on the ground (← → steer, ↑ gas, ↓ brake / reverse, Space handbrake; or two fingers on a trackpad). A scene file may set it (vehicle)">
+          <option value="">– vehicle</option>
+          <option value="starship">starship</option>
+          <option value="car">car</option>
+          </select>
+          <button id="clear" type="button" class="slate ic" title="Remove every object (U brings them back)" aria-label="Clear"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M8 7V5h8v2M7 7l1 12h8l1-12"/></svg></button>
+        </span>
+        <span class="row">
+          <input id="sceneName" type="text" placeholder="name" maxlength="40" spellcheck="false" autocapitalize="off" aria-label="Name of the scene to save" title="The name a scene is saved under here (empty: a dated name)">
+          <button id="sceneSave" type="button" class="cream ic" title="Save the scene on this computer (this browser) under that name; it then shows in the list" aria-label="Save scene"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3h14l3 3v15H3V3h1M7 3v7h10V3M7 21v-8h10v8M9 6h6"/></svg></button>
+          <button id="sceneDown" type="button" class="cream" title="Download the scene as a .3draft file (3Draft scene JSON)">f↓</button>
+          <button id="sceneOpen" type="button" class="cream" title="Add a scene from a .json file">f↑</button>
+          <button id="svgBtn" type="button" class="cream" title="SVG export: the view as an SVG picture, or an animated SVG (a turntable, or a part of the story's timeline)">svg</button>
+          <button id="sceneForget" type="button" class="slate" title="Forget the saved scene with the name in the box">✕</button>
+          <button id="boolBtn" type="button" class="slate" title="Boolean: select two objects (B), then this; the first taken is A, the second B">bool</button>
+          <button id="charBtn" type="button" class="teal ic" title="Characters: modular low-poly humans and robots (src/modular-characters/): 20 ready ones, or every part and colour chosen; placed as a group of instances of the library's modules" aria-label="Character builder">🧍</button>
+          <input id="sceneFile" type="file" accept=".3draft,.json,application/json" hidden>
+        </span>
+      </span>
+      <span class="grp rows" data-label="sys">
+        <span class="row">
+          <button id="undo" type="button" class="slate ic" title="Undo (U)" aria-label="Undo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7L4 12l5 5"/><path d="M4 12h10a6 6 0 0 1 0 12" transform="translate(0 -5)"/></svg></button>
+          <button id="reset" type="button" class="slate ic" title="Reset the view" aria-label="Reset view"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><circle cx="12" cy="12" r="2.5"/></svg></button>
+          <button id="zen" type="button" class="slate ic" title="Zen: only the model (Z)" aria-label="Zen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+          <button id="keys" type="button" class="teal ic" title="Help: every mode and key (?)" aria-label="Help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.6 2.2c-.7.4-1.1 1-1.1 1.8M12 17h.01"/></svg></button><button id="tutorialKeyToggle" type="button" class="slate ic" title="Tutorial keycast: show keyboard shortcuts at the top of the scene (click-through)" aria-label="Toggle tutorial key display" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="2"/><path d="M6 9h1M10 9h1M14 9h1M18 9h1M6 12h1M10 12h1M14 12h1M18 12h1M7 15h10"/></svg></button>
+        </span>
+        <span class="row">
+          <button id="rec" type="button" class="red" title="Record: starts from an empty scene and writes every move and key into a JSON file when you press it again">rec</button>
+          <button id="play" type="button" class="slate" title="Play: pick a recording (JSON) and watch it build the scene again from an empty one; press again to stop">play</button>
+          <input id="playFile" type="file" accept=".json,application/json" hidden>
+        </span>
+      </span>
+      <span class="grp" data-label="drive" id="driveGrp" title="The car (vehicle: car): ← → (A D) steer, ↑ (W) gas, ↓ (S) brake and, from a stop, reverse, Space the handbrake; on a touch screen the same as buttons at the bottom corners. Two fingers sideways turn the wheel (it stays while you hold it, and turns back to the middle when you let go); two fingers up give gas, down take it back and then brake; the throttle stays where you leave it">
+        <svg id="wheelGauge" viewBox="-20 -20 40 40" width="38" height="38" aria-hidden="true"><g id="wheelRot"><circle r="15" fill="none" stroke="currentColor" stroke-width="3"/><circle r="3" fill="currentColor"/><path d="M-15 0H-3M3 0H15M0 3V15" stroke="currentColor" stroke-width="2.5"/><path d="M0 -18V-12" stroke="#ff7b54" stroke-width="3"/></g></svg>
+        <span id="gasGauge" aria-hidden="true"><i></i></span>
+        <span id="driveText">0°<br>0%</span>
+        <span id="driveTune">
+          <label title="Steering: trackpad pixels for full lock (half of it below 10 km/h)">wheel <input type="range" id="tSteer" min="50" max="550" step="10"><b>px</b></label>
+          <label title="Throttle: trackpad pixels from zero to full gas (and from zero to full brake)">gas <input type="range" id="tGas" min="100" max="1400" step="10"><b>px</b></label>
+          <label title="How long the let-go steering wheel takes to turn back to the middle">↺ wheel <input type="range" id="tSteerBack" min="0.05" max="2" step="0.05"><b>s</b></label>
+          <label title="How long the let-go gas and brake take to come back to zero">↺ gas <input type="range" id="tBrakeBack" min="0.05" max="2" step="0.05"><b>s</b></label>
+        </span>
+      </span>
+      <span class="grp rows" data-label="sky" id="skyGrp" title="The star map's lines (vehicle: starship)">
+        <span class="row"><button id="skyMine" type="button" class="sw" title="Your star lines: V on a star, then V on another one joins their centres with a light yellow glowing bar. This switch shows or hides all of them"><i></i>lines</button><a id="skyGuide" href="sky.html" target="_blank" rel="noopener" title="The sky guide (a new tab): flying, how stars, planets, black holes and galaxies are handled, and how to make your own space scene (a sky catalogue, or with an AI through MCP)">guide ↗</a></span>
+        <span class="row"><button id="skyOrbit" type="button" class="sw" title="The planets' orbits (and the Moon's): show or hide them"><i></i>orbits</button></span>
+        <span class="row"><button id="skyIau" type="button" class="sw" title="The constellations as seen from Earth (88 IAU figures, lines between the stars' centres): show or hide all of them"><i></i>figures</button></span>
+      </span>
+      <span class="grp rows" data-label="xr" id="xrGrp">
+        <span class="row" id="xrNoteRow"><span id="xrNote">–</span></span>
+        <span class="row story-only">
+          <button id="stStart" type="button" class="slate ic" title="Story: the beginning, an empty scene (Home)" aria-label="To the beginning"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5v14M18 6l-8 6 8 6z"/></svg></button>
+          <button id="stPrev" type="button" class="slate ic" title="Story: one construction step back (←)" aria-label="Step back"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button>
+          <button id="stPlay" type="button" class="teal ic" title="Story: play / pause (Space)" aria-label="Play"><svg viewBox="0 0 24 24" aria-hidden="true"><path id="stPlayIcon" d="M8 5l11 7-11 7z"/></svg></button>
+          <button id="stNext" type="button" class="slate ic" title="Story: one construction step forward (→)" aria-label="Step forward"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
+          <button id="stEnd" type="button" class="slate ic" title="Story: the end, the finished model (End)" aria-label="To the end"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 5v14M6 6l8 6-8 6z"/></svg></button>
+          <select id="stSpeed" aria-label="Playback speed" title="Playback speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
+          <button id="stHelp" type="button" class="teal ic" title="Help: every mode and key (?)" aria-label="Help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.6 2.2c-.7.4-1.1 1-1.1 1.8M12 17h.01"/></svg></button>
+          <button id="stSvg" type="button" class="cream" title="SVG export of the story: a picture of this moment, or an animated SVG of a part of its timeline">svg</button>
+          <button id="stExit" type="button" class="slate" title="Leave the story: the scene and the system controls come back (the scene is cleared)">✕</button>
+        </span>
+        <span class="row story-only">
+          <input id="stTime" type="range" min="0" max="1" step="1" value="0" aria-label="Story time" title="Story time: drag to any moment of the build">
+          <span id="stClock">0:00</span>
+          <button id="stInfo" type="button" class="sw" title="The story panel: the chapter, what is being built, the views, the step's details"><i></i>info</button>
+          <button id="stCam" type="button" class="sw on" title="Recorded camera: the story moves the eye; off: look round freely while it plays"><i></i>cam</button>
+          <button id="stText" type="button" class="sw on" title="Narration: the captions (and the voice, when the story has one)"><i></i>text</button>
+        </span>
+      </span>
+      <span class="grp rows" data-label="network" id="netGrp" hidden>
+        <span class="row">
+          <button id="netExit" type="button" class="slate" title="Give the control back to the 3D view (a click outside the page does the same)">exit</button>
+          <button id="netOff" type="button" class="sw red on" title="This screen: on shows its page, off blanks it (turn off)"><i></i>on</button>
+        </span>
+        <span class="row"><a id="netUrl" href="#" target="_blank" rel="noopener noreferrer" title="Open this page in a new tab"></a></span>
+      </span>
+    </span>
+  </footer>
+
+  <script src="boot.js"></script>
+  <script src="inline-2.js"></script>
+  <script defer src="./src/tutorial-keycast.js"></script>
+</body>
+</html>

@@ -1,0 +1,14932 @@
+    import { PROCEDURALS, EDGE_PROCEDURALS, VOLUME_PROCEDURALS, PROCEDURAL_DEFAULTS, createTsh, readHands, TSH_BONES, TSH_JOINTS, boolean, health, validate, mergeFlat, saw, planeThroughLine, planeThroughTriangle, sectionSegments, moveVertexSet, reshape, outlineOf, faceNormal, project, initKernel, createGpu, createGl, buildInstances, bounds, orbit as orbitView, makeCamera, ray, pick, pickParts, crosshair, standOn, instantiate, lodLevel, box, merge, textMesh, faceFrame, lathe, bevel, renderView, version, displayVersion, humanoidRig, posed, posedJoints, walkPose, HUMANOID_POSES, boneMatrices, poseLift, galaxyPoints, mul4, skyScene, jointNow, hingeTo, pivotTurn, railNear, springStep, springMesh, carried as carriedBy, holderOf, moveMesh } from './engine/42d8bbd1bf71/index.js';
+    import * as storyFormat from './src/spider-build/spider-build-v2.mjs'; // Spider Build v2 story files (.build.json)
+    import { animatedSvg, spread, storyView, svgBackground, titledSvg } from './src/svg-anim.js';
+    import { cropSvg, litSvg } from './src/svg-lit.js';
+    import { encodeGif, visibleBox } from './src/gif.js';
+    import { SHAPES } from './src/shapes.js';
+    import { createSkyGpu } from './src/sky-gpu.js'; // the sky layers (hole, cloud, glows) on the 3D view's WebGPU device
+    import { toHtml, codeCss } from './src/md/markdown.js';
+    document.head.append(Object.assign(document.createElement('style'), { textContent: codeCss('#helpDoc pre') })); // (the code colours: one palette with the terminal)
+    import { helpSections, helpBlocks } from './src/md/help.js';
+    import { vvFill, sphereOf as vvSphereOf, meshRaycast as vvRaycast } from './src/vv/vv.mjs';
+    import { zignal, batch, plain } from './src/state.js'; // the UI state: zignal (from flogon-galaxy), seen in batches
+
+    // ---- the UI state: one object for what the switches say. Every write to it is seen (zignal), and the page follows it once
+    // per task (batch -> uiRender). Only small values live here; meshes, the scene and the render loop stay outside it.
+    // view: the look switches; render: which renderer draws (mode 'svg' | 'gpu', kind 'webgpu' | 'webgl2', note and why: what
+    // the label says when the asked one is missing); edit: the edit mode (1-5, L) and the gizmo's axes; paint: the chosen material.
+    const ui = zignal(batch((root, changes) => uiRender(root, changes)))({
+      view: { frozen: false, smooth: true, studio: true, glow: false, light: true, edges: false, merge: true },
+      render: { mode: 'svg', kind: 'webgpu', note: '', why: '' },
+      edit: { mode: 'idle', gizmoLocal: false },
+      paint: { current: 0 },
+    });
+    window.__booted = true; // (the engine and the module loaded: the check at the end of the page waits for the scene, not for this)
+    // (the camera orbit helper; `orbit` is the space orbit state). The starship's roll ([ / ő, ] / ú) rides along on every camera.
+    const orbit_ = (o = {}) => orbitView({ roll, ...o });
+    const LEG = { base: 0.15 }; // the base of a placed prism
+
+    const WORKSHOP_EMBED = window.parent !== window && new URLSearchParams(location.search).has('workshop');
+    // Diagnostic-only bridge from the existing editor. No duplicate UI or command map.
+    const workshopNotice = (phase, data = {}) => {
+      if (WORKSHOP_EMBED) window.parent.postMessage({ source: 'spider-paint-native', phase, ...data }, '*');
+    };
+    const workshopSessionId = WORKSHOP_EMBED ? new URLSearchParams(location.hash.slice(1)).get('session') : null;
+    let workshopSceneReady = false;
+    let workshopDirtyTimer = 0;
+    // The native editor remains authoritative for human edits and all original key bindings.
+    const workshopChanged = () => {
+      if (!WORKSHOP_EMBED || !workshopSessionId || !workshopSceneReady) return;
+      clearTimeout(workshopDirtyTimer);
+      workshopDirtyTimer = setTimeout(() => {
+        if (workshopSceneReady) workshopNotice('native_scene_changed', { scene: sceneFile('workshop', { plain: true }) });
+      }, 350);
+    };
+    if (WORKSHOP_EMBED) window.addEventListener('message', async (e) => {
+      const d = e.data;
+      if (e.source !== window.parent || d?.source !== 'spider-paint-workshop' || !workshopSessionId || d.session_id !== workshopSessionId) return;
+      if (d.phase !== 'apply_scene') return;
+      if (d.scene?.format !== '3draft-scene' || !Array.isArray(d.scene.objects) || d.scene.objects.length > 3000) {
+        workshopNotice('native_scene_error');
+        return;
+      }
+      workshopSceneReady = false;
+      clearTimeout(workshopDirtyTimer);
+      try {
+        await loadScene(d.scene, true);
+      } catch (_) {
+        workshopNotice('native_scene_error');
+      }
+    });
+    // While the Enter box (find a target, / commands) is open the scene is not sensitive: its keys go to the box (typing, or the
+    // list's arrows and Enter when the list has the focus, also the pad's buttons), a tap or a wheel outside it only closes it.
+    // Registered before every other listener, so it is the first capture listener of the window (findHooks: set with the box).
+    const findHooks = { open: () => false, key: null, outside: null };
+    // VV (the vector sketch, below): what the frame asks of it: a sample of the stroke being drawn, its marks
+    const vvHooks = { sample: null, marks: null, v: null };
+    window.addEventListener('keydown', (e) => findHooks.open() && findHooks.key?.(e), true);
+    for (const type of ['pointerdown', 'wheel', 'contextmenu'])
+      window.addEventListener(type, (e) => findHooks.open() && findHooks.outside?.(e), { capture: true, passive: false });
+    let workshopKeySeen = false;
+    if (WORKSHOP_EMBED) window.addEventListener('keydown', (e) => {
+      if (workshopKeySeen || e.repeat || e.target?.closest?.('input, textarea, select, [contenteditable]')) return;
+      workshopKeySeen = true;
+      workshopNotice('native_key_seen'); // never transmit actual key values
+    }, true);
+    const stage = document.getElementById('stage');
+    const frame = document.getElementById('frame');
+    let canvas = document.getElementById('gpu');
+    const layer = document.getElementById('layer');
+    const modeEl = document.getElementById('mode');
+    const hudEl = document.getElementById('hud');
+    const flightEl = document.getElementById('flight');
+    const hudText = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+    const liveEl = document.getElementById('live');
+    const yawEl = document.getElementById('yaw');
+    const speedEl = document.getElementById('speed');
+    const pickEl = document.getElementById('pick');
+    const pitchEl = document.getElementById('pitch');
+    const countEl = document.getElementById('count');
+    const surfaceEl = document.getElementById('surface');
+    // The header displays *spider-paint's deployed package version*, never 3Draft's engine version.
+    // /api/version answers from the deployed package.json: Cloud Run (bin/cloud-run.mjs), the local server (bin/) or Vercel (api/version.mjs).
+    const buildEl = document.getElementById('build');
+    buildEl.title = 'spider-paint application version (deployed package.json)';
+    fetch('/api/version', { cache: 'no-store' })
+      .then((response) => {
+        if (!response.ok) throw new Error('Version endpoint: HTTP ' + response.status);
+        return response.json();
+      })
+      .then(({ name, version: appVersion, display, gitHash }) => {
+        if (name !== 'spider-paint' || !/^\d+\.\d+\.\d+$/.test(appVersion)) throw new Error('Invalid spider-paint version');
+        const [yy, mm, packed] = appVersion.split('.').map(Number);
+        const readable = [yy, String(mm).padStart(2, '0'),
+          String(Math.floor(packed / 1000)).padStart(2, '0'),
+          String(packed % 1000).padStart(3, '0')].join('.');
+        if (display && display !== readable) throw new Error('Inconsistent spider-paint version');
+        const hash = typeof gitHash === 'string' && /^[a-f0-9]{7,40}$/i.test(gitHash)
+          ? gitHash.toLowerCase() : null;
+        buildEl.textContent = readable + ' · ' + (hash ? hash.slice(0, 8) : 'git ?');
+        buildEl.title = 'spider-paint ' + readable + '\nGit commit: ' + (hash || 'not included in this deployment');
+      })
+      .catch((error) => {
+        buildEl.textContent = 'spider-paint ?';
+        buildEl.title = 'Unable to verify deployed spider-paint version: ' + error.message;
+        console.warn('[spider-paint] Cannot verify application version', error);
+      });
+
+    const HOME = { center: [0, 0.5, 0], radius: 1.6 }; // framing of an empty scene
+    const fit = { ...HOME }; // follows the scene the MCP server sends
+    const nothing = { positions: [], faces: [] };
+    const START = { yaw: -0.6, pitch: 0.45 };
+    const LIMIT = Math.PI / 2;
+    // the pitch has no end stop: the view can roll over the poles and keep turning (the orbit maths has no singularity there)
+    const wrapPitch = (a) => a - 2 * Math.PI * Math.round(a / (2 * Math.PI));
+    const STEP = 0.12;
+
+    let yaw = START.yaw;
+    let pitch = START.pitch;
+    let roll = 0; // the starship's bank round the view axis (radians; positive: right); 0 outside the starship
+    const rollKeys = new Set(); // -1 ([ / ő), +1 (] / ú) while held
+    let rollStick = 0; // -1 .. 1: the HUD's right stick (or a game controller) sideways
+    const ROLL_RATE = Math.PI / 3; // rad/s while a roll key is held
+    let pointer = null; // last pointer position, client pixels
+    let hit = null; // the surface under the pointer in the last drawn frame
+    // A far space object (a star, a black hole, a galaxy) is not aimed at by its surface but by how near its middle is to the pointer
+    // on screen: { obj, point (its middle), normal (to the eye), face: -1, px (the aim circle's radius) }. Stars and black holes have a
+    // circle of PICK_MIN px when far, growing with them up to PICK_MAX; once the solid is PICK_SOLID px on screen its surface is aimed at
+    // as any model's (a black hole's disc never). A galaxy's circle is its own size on screen, until it is a quarter of the screen:
+    // after that it is not aimed at at all (the pointer sees through it, onto what is inside, its black hole). An object with
+    // pickable: false is never aimed at (O): you can work inside a clear block like inside water.
+    let aim = null;
+    const PICK_MIN = 5;
+    const PICK_MAX = 16;
+    const PICK_SOLID = 14;
+    const PICK_GALAXY_SHARE = 0.25;
+    const isGalaxy = (i) => i?.mats?.core === 'gal-ghost';
+    const hitObj = () => (aim ? aim.obj : hit ? owner(hit.face) : null);
+    const aimAt = (cam, x, y) => {
+      if (cam.ortho) return null;
+      let bestDot = null;
+      let bestGal = null;
+      for (const o of allObjects()) {
+        const i = o.inst;
+        if (!i?.glow || o.pickable === false) continue;
+        const sc = instSize(i, 'core') || 1;
+        const q = project(cam, i.at);
+        if (q.depth <= sc * 0.5) continue;
+        const px = (sc * cam.k) / q.depth;
+        let R;
+        let rank;
+        if (isGalaxy(i)) {
+          if (px > cam.size * PICK_GALAXY_SHARE) continue; // too big: see through it
+          R = Math.max(PICK_MIN, px);
+          rank = 1;
+        } else {
+          if (px >= PICK_SOLID) continue; // big enough: its surface is aimed at
+          R = Math.min(PICK_MAX, Math.max(PICK_MIN, px * 2));
+          rank = 0;
+        }
+        const d = Math.hypot(q.x - x, q.y - y);
+        if (d > R) continue;
+        // among stars and black holes the nearest to the pointer, among galaxies the smallest
+        const score = rank ? R : d;
+        if (score < ((rank ? bestGal?.score : bestDot?.score) ?? Infinity)) {
+          const c = { obj: o, depth: q.depth, px: R, score, reach: sc };
+          if (rank) bestGal = c;
+          else bestDot = c;
+        }
+      }
+      // a star or a black hole in front of a galaxy wins; one inside the galaxy (its own black hole) does not, while the galaxy is
+      // small enough to be aimed at as a whole
+      const best = bestDot && bestGal && bestDot.depth > bestGal.depth - bestGal.reach ? bestGal : bestDot ?? bestGal;
+      if (!best) return null;
+      const n = vsub(cam.eye, best.obj.inst.at);
+      const l = Math.hypot(n[0], n[1], n[2]) || 1;
+      return { obj: best.obj, point: [...best.obj.inst.at], normal: n.map((c) => c / l), face: -1, px: best.px, depth: best.depth, distance: l };
+    };
+    // the scene the pointer's surface hits are looked for in: without the objects that are not to be aimed at (pickable: false) and
+    // without the galaxies' stand-ins; while editing (Q) only the edited object, everything else is numb until Q ends;
+    // map: a face of it -> the face of the scene
+    let pickCache = { scene: null, editing: null, mesh: null, map: null }; // (scene: null forces a new one: pickable changed)
+    const pickTarget = () => {
+      if (pickCache.scene === scene && pickCache.editing === editing) return pickCache;
+      const out = (o) => (editing ? o.id !== editing.id : o.pickable === false) || isGalaxy(o.inst); // Q: only the edited object is felt
+      let mesh = scene;
+      let map = null;
+      if (owners.some((w) => w.end > w.start && out(w.obj))) {
+        const parts = [];
+        const m = [];
+        for (const w of owners) {
+          if (out(w.obj)) continue;
+          parts.push(w.obj.mesh);
+          for (let f = w.start; f < w.end; f++) m.push(f);
+        }
+        mesh = merge(nothing, ...parts);
+        map = Int32Array.from(m);
+      }
+      return (pickCache = { scene, editing, mesh, map });
+    };
+    let lastHitId = null; // the object the cross was last on (a click on a panel button takes the pointer off the view)
+    let queued = false;
+    // (WebXR, see toggleXr: declared up here because redraw and the renderer read them from the start)
+    let xrArgs = null; // { scene, view, opts } of the last desktop frame
+    const xrState = { session: null, space: null, prevMode: null, last: 0, flashUntil: 0, pressed: '', mono: false, log: [], frames: 0 };
+
+    // Prisms still flying: { mesh, inst, from, start }; once landed they become ordinary objects.
+    // (was: Prisms put down so far) `inst` is the prism as an instance
+    // ({ at, axes, color } of the shared prototype) for the GPU. `from` is the start offset of a
+    // flight that ends at its own position; null once it has landed.
+    const placed = [];
+    let placedVer = 0; // bumped on every change of the set of prisms
+    const PROTO = box({ size: [LEG.base, 3 * LEG.base, LEG.base], color: '#ffffff' }); // one prism around the origin
+    const FLIGHT_MS = 650;
+    const SHOT_MAX = 6.4; // farthest shot, in eye-to-center distances
+    const UP = [0, 1, 0];
+
+    // A random wood brown, as #rrggbb.
+    const brown = (dark = false) => {
+      const h = 18 + Math.random() * 16;
+      const sat = (30 + Math.random() * 25) / 100;
+      const l = (dark ? 14 + Math.random() * 14 : 24 + Math.random() * 24) / 100;
+      const a = sat * Math.min(l, 1 - l);
+      const f = (n) => {
+        const k = (n + h / 30) % 12;
+        const c = l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+        return Math.round(c * 255).toString(16).padStart(2, '0');
+      };
+      return `#${f(0)}${f(8)}${f(4)}`;
+    };
+    // ONE scene model. Every object, whoever made it (a person here, Claude through the db or the MCP server),
+    // is the same thing: { id, name, mesh }. `host` objects come from outside (db / MCP), `mine` are made here
+    // while no db is connected; with a db every object is a document, so the AI sees what a person makes.
+    let hostObjects = [];
+    let mine = [];
+    const allObjects = () => [...hostObjects, ...mine];
+    // the star map's lines (sky group): 'mine' are the ones drawn with V, 'iau' the constellation figures; each switch hides its kind
+    const skyShow = { mine: false, iau: false, orbit: false }; // off at the start (a new V line turns its kind on)
+    // objects are told apart by id: a db snapshot (also the echo of our own write) hands out new instances
+    const live = (o) => allObjects().find((x) => x.id === o.id);
+    const has = (o) => Boolean(live(o));
+    let sceneParts = []; // the meshes `scene` is the merge of, for the GPU cache
+    let scene = nothing; // what is on screen and what picking sees: all objects (or the isolated one)
+    let owners = []; // [{ obj, start, end }]: which object owns which faces of `scene`
+    let cam = null; // camera of the last drawn frame
+    let joints = []; // the joints of the scene (src/joints.ts; a / b are object ids here, names in a scene file), see Mechanics
+    let game = null; // a running game (3draft-game: a universe scene and a ship drawn over it), see loadGame
+    let gcam = null; // the camera of every frame (cam only exists while the pointer is over the view)
+    let svgCam = null; // the view of the last frame: { yaw, pitch, fit } (the svg export draws it)
+    let drawing = { left: 0, top: 0 }; // where the square drawing starts, in client pixels
+    let solo = null; // `/` isolates one object: its id, null shows everything
+    const benchRadius = () => Math.max(editing && has(editing) ? bounds(editing.mesh).radius * 1.4 : 0, 1e-3);
+    // the edit camera looks at the middle of the whole model (the bench grid stays at its base), so all of it is in view
+    const benchLook = () => (editing && has(editing) && editing.mesh.positions.length ? [...bounds(editing.mesh).center] : [...bench.origin]);
+    // The workbench (edit mode): every object stays where it is and stays visible. The object being edited is the active one: its
+    // local origin (the middle of its base) carries the grid (the plane under it) and the camera looks at that point.
+    let bench = null; // { origin: [x, y, z], base: history length at the start, cam: the view to return to }
+    let rebuilds = 0; // how many times the scene was merged (debug: __3draft.sky())
+    let storyBackdrop = null; // a playing story's presentation.background: null | 'transparent' | [r, g, b] (applyStoryBackground)
+    let storySkin = null; // stable bind geometry; only animation matrices change during a cinematic story
+    let holdRebuild = 0; // inside asOneStep the scene is merged once at the end, not after every object
+    let rebuildWanted = false;
+    const rebuild = () => {
+      if (holdRebuild) return void (rebuildWanted = true);
+      rebuilds++;
+      let objs = allObjects();
+      if (solo && !objs.some((o) => o.id === solo)) solo = null;
+      if (solo) objs = objs.filter((o) => o.id === solo);
+      if (skinned()) objs = objs.filter((o) => !posing.ids.has(o.id)); // the posed figure is drawn as a GPU skin, not from the scene
+      if (storySkin && ui.render.mode === 'gpu' && gpu) objs = objs.filter((o) => !storySkin.names.has(o.name) && !isHole(o.inst));
+      if (!skyShow.mine || !skyShow.iau) objs = objs.filter((o) => !o.skyLine || skyShow[o.skyLine]); // the sky switches
+      let n = 0;
+      owners = objs.map((o) => ({ obj: o, start: n, end: (n += o.mesh.faces.length) }));
+      sceneParts = objs.map((o) => o.mesh);
+      scene = merge(nothing, ...sceneParts);
+      placedVer++;
+      workshopChanged();
+    };
+    const shifted = (mesh, d) => ({ ...mesh, positions: mesh.positions.map((q) => [q[0] + d[0], q[1] + d[1], q[2] + d[2]]) });
+    // how far a flying prism still is from where it lands, as a fraction of its flight
+    const remaining = (p, now) => {
+      const t = Math.min(1, (now - p.start) / (p.dur ?? FLIGHT_MS));
+      return t >= 1 ? 0 : p.shot ? 1 - t : (1 - t) ** 3; // ease out: fast at the start, settles softly (a shot flies at a steady speed)
+    };
+    // lands the flights that are over: a landed prism is an ordinary object like any other
+    const land = (now) => {
+      let any = false;
+      for (const p of [...placed]) {
+        if (now - p.start < (p.dur ?? FLIGHT_MS)) continue;
+        placed.splice(placed.indexOf(p), 1);
+        placedVer++; // the GPU instances are rebuilt without it (a bullet that missed would hang where it was last drawn)
+        if (p.shot) carve(p); // a shot that hit carves, one that missed just vanishes
+        else create(`prism-${shortId()}`, p.mesh);
+        any = true;
+      }
+      return any;
+    };
+    // instances for the GPU: landed prisms as they are, flying ones shifted back along their flight
+    let instCache = { ver: -1, data: null };
+    const instances = (now, flying) => {
+      if (flying || instCache.ver !== placedVer) {
+        instCache = {
+          ver: placedVer,
+          data: buildInstances(
+            placed.map((p) => {
+              const k = remaining(p, now);
+              return { ...p.inst, at: p.inst.at.map((c, i) => c + p.from[i] * k) };
+            }),
+          ),
+        };
+      }
+      return instCache.data;
+    };
+
+    // The health check of the object under the cross: which of its parts are closed solids (booleans and bullets only
+    // calculate with those; open parts, such as a surface or a box without a bottom, are ignored).
+    const healthCache = new WeakMap();
+    const healthText = (o) => {
+      if (!o) return '';
+      let h = healthCache.get(o.mesh);
+      if (!h) healthCache.set(o.mesh, (h = health(o.mesh)));
+      const closed = h.parts.filter((p) => p.closed && !p.insideOut).length;
+      if (h.allSolid) return `<b class="ok" title="every part is a closed solid">${closed === 1 ? 'solid' : `${closed} solids`}</b>`;
+      if (!h.hasSolid) return `<b class="bad" title="no closed part: a boolean or a bullet cannot work with it">no closed part · ${h.skippedFaces} faces open</b>`;
+      return `<b class="warn" title="booleans and bullets work with the closed parts only">${closed} of ${h.parts.length} parts closed · ${h.skippedFaces} faces open</b>`;
+    };
+    const deg = (r) => `${Math.round((r * 180) / Math.PI)}°`;
+    const signed = (n) => {
+      const v = Math.round(n * 100) / 100 + 0;
+      return `${v < 0 ? '−' : '+'}${Math.abs(v).toFixed(2)}`;
+    };
+
+    // Travel: the camera glides to a target (what to look at, how close, from which side).
+    // The view is an orbit around fit.center, so travelling means easing center, radius, yaw and pitch.
+    // The eye-to-center distance a normal (orbit) framing of this radius has.
+    const orbitDist = (radius) => Math.hypot(...makeCamera(orbit_({}), nothing, 100, { center: [0, 0, 0], radius }).eye);
+    let travel = null;
+    const SHOW_SPIN = 0.25; // radians per second of a scene screen's turntable
+    let focused = false; // true while the camera sits on one object; scene updates then leave it alone
+    const TRAVEL_MS = 900;
+    const ease = (t) => (t < 0.5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2);
+    const turnBy = (a, b) => a + ((((b - a) % (2 * Math.PI)) + 3 * Math.PI) % (2 * Math.PI)) - Math.PI; // a -> b the short way round
+    // the same pose without the glide (switching scenes is a cut, not a flight)
+    const jumpTo = (to) => {
+      travel = null;
+      fit.center = [...to.center];
+      fit.radius = to.radius;
+      if (to.dist !== undefined) fit.dist = to.dist;
+      else delete fit.dist;
+      yaw = to.yaw ?? yaw;
+      pitch = to.pitch ?? pitch;
+      fly = false;
+      stop();
+      redraw();
+    };
+    const goTo = (to) => {
+      travel = {
+        start: performance.now(),
+        from: { center: [...fit.center], radius: fit.radius, dist: fit.dist ?? orbitDist(fit.radius), yaw, pitch },
+        pin: to.pin ? [...to.pin] : null, // the eye stays here for the whole turn (T / Tab: the camera only turns)
+        to: { ...to, dist: to.dist ?? orbitDist(to.radius), keepDist: to.dist !== undefined, yaw: turnBy(yaw, to.yaw ?? yaw), pitch: to.pitch ?? pitch },
+      };
+      fly = false;
+      stop();
+      redraw();
+    };
+    const stepTravel = (now) => {
+      if (!travel) return;
+      const t = Math.min(1, (now - travel.start) / TRAVEL_MS);
+      const k = ease(t);
+      const { from, to } = travel;
+      const mix = (a, b) => a + (b - a) * k;
+      fit.center = from.center.map((c, i) => mix(c, to.center[i]));
+      fit.radius = mix(from.radius, to.radius);
+      fit.dist = mix(from.dist, to.dist);
+      yaw = mix(from.yaw, to.yaw);
+      pitch = mix(from.pitch, to.pitch);
+      if (travel.pin) {
+        // keep the eye on the spot: the orbit centre is placed so that this yaw/pitch/dist puts the eye there
+        const off = makeCamera(orbit_({ yaw, pitch }), nothing, 100, { ...fit, center: [0, 0, 0] }).eye;
+        fit.center = travel.pin.map((e, i) => e - off[i]);
+      }
+      if (t >= 1) {
+        travel = null;
+        if (!to.keepDist) delete fit.dist; // back to the normal orbit framing (a flown pose keeps its own)
+      } else redraw();
+    };
+
+    // Flying around. W/S, D/A and R/F are speed vectors, not moves: every press changes the speed
+    // along that axis by one level, so w w w is 3 forward, and s s s slows down again to a stop.
+    // The eye then sits (almost) on the orbit center and the center moves.
+    let fly = false;
+    // Space scale (a star map: a point cloud or 50+ glowing instances, not while editing): the camera is a starship. Nothing but its
+    // own speed moves it: T / Tab only turn it onto the target (it keeps flying at the speed it had, the speed levels stay), it does
+    // not slow down at the target either, it flies on past it; the lens stays the same (SPACE_FOV). While locked it keeps turning
+    // towards the target as long as the target is ahead (within STEER_AHEAD); the first turn after T always goes all the way round.
+    // A drag (the hand) stops the steering; T again starts it.
+    // The vehicle (the select under the scene list, or a scene file's `vehicle`): 'starship', 'car' (not yet doing anything), or
+    // null (the ordinary camera). A scene without the field gets a guess: a point cloud or 50+ glowing instances is a star map.
+    let vehicle = null;
+    const vehicleEl = document.getElementById('vehicle');
+    const setVehicle = (v) => {
+      vehicle = v === 'starship' || v === 'car' ? v : null;
+      if (vehicleEl) vehicleEl.value = vehicle ?? '';
+      car = null; // (started at the next frame from where the eye is)
+      if (vehicle !== 'starship') {
+        orbit = null;
+        gravity = null;
+        steer = null;
+        cruise = { f: 0, r: 0, u: 0 };
+        throttle = 1;
+        braking = false;
+      }
+      redraw();
+    };
+    vehicleEl?.addEventListener('change', () => {
+      setVehicle(vehicleEl.value);
+      vehicleEl.blur(); // so the keys work right away
+    });
+    const space = () => vehicle === 'starship' && !editing && !bench;
+    // ---- The car (vehicle 'car'): it keeps to the ground (the highest surface under it, looked for with a ray straight down from a
+    // little above the car, so it climbs slopes and kerbs but does not jump onto roofs; houses are not hit). 1 unit = 1 metre.
+    // Two fingers (a trackpad's two-finger swipe, or two fingers on a touch screen): sideways turn the steering wheel, which stays
+    // where it is while you hold it and turns back to the middle when you let go (CAR_RETURN); up adds throttle, down takes it back
+    // and below zero brakes. The speed: gas accelerates up to CAR_ACCEL m/s² (less and less towards CAR_TOP); braking CAR_BRAKE m/s²;
+    // at zero throttle the car keeps its speed; no reverse yet. The turn: a bicycle model (wheelbase CAR_BASE, wheel angle up to
+    // CAR_STEER). The eye sits CAR_EYE above the ground, looking ahead; a drag looks round (it does not steer).
+    const CAR_EYE = 1.3;
+    const CAR_BASE = 2.7;
+    const CAR_STEER = 0.6; // rad, the front wheels at full lock
+    const CAR_ACCEL = 3.5;
+    const CAR_TOP = 50; // m/s at full throttle (180 km/h)
+    const CAR_BRAKE = 9;
+    const CAR_HOLD_MS = 200; // a wheel input this recent still holds the wheel (a trackpad sends no events while the fingers rest)
+    const CAR_STEP = 1.5; // m: the ground is looked for from this high above the car
+    const CAR_GRIP = 6; // m/s²: the most sideways acceleration a turn may ask for (the wheels turn less at speed)
+    const CAR_LOOK_PITCH = -0.05; // rad: straight ahead, a little down at the road
+    const CAR_LOOK_BACK = 0.4; // s: a let-go look aside turns back
+    // how much a swipe moves the wheel (full lock = 1) and the throttle (full = 1): per trackpad pixel, per finger pixel. Full lock
+    // takes 300 trackpad pixels, below CAR_SLOW (10 km/h, parking) 150; full throttle 750
+    // The four sliders of the drive group set them (kept in this browser): trackpad pixels for full lock and for full gas, and the
+    // seconds the let-go wheel and the let-go brake take to come back (to ~5 %). A finger on a touch screen counts 1.67 trackpad pixels.
+    const carTune = { steer: 280, gas: 750, steerBack: 0.45, brakeBack: 0.05 }; // (what felt right on a Mac trackpad)
+    try {
+      Object.assign(carTune, JSON.parse(localStorage.getItem('3draft.carTune') ?? '{}'));
+    } catch {}
+    const CAR_TOUCH = 1.67;
+    const CAR_SLOW = 10 / 3.6; // m/s
+    const steerGain = () => (car && car.v < CAR_SLOW ? 2 : 1);
+    let car = null; // { p, heading, v, steer, throttle, steerAt, touchHold, lookYaw, lookPitch }
+    // The keyboard, as racing games do it (a key is all or nothing, so the car smooths it): ← → (A D) turn the wheel towards
+    // full lock in CAR_KEY_STEER s and let it come back to the middle in CAR_KEY_RETURN s when let go (a counter-steer, the other
+    // key while turned, goes twice as fast); ↑ (W) is the gas; ↓ (S) brakes, and from a stop it reverses (up to CAR_REV_TOP);
+    // Space is the handbrake. Let go of the gas and the car rolls out slowly (rolling and air drag). How much the wheels may turn
+    // at speed is the bicycle model's grip limit below, so a full key at 100 km/h is a gentle bend, not a spin.
+    const CAR_KEYS = { ArrowUp: 'gas', KeyW: 'gas', ArrowDown: 'back', KeyS: 'back', ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right', Space: 'hand' };
+    const carKeys = new Set();
+    const CAR_KEY_STEER = 0.35; // s from the middle to full lock
+    const CAR_KEY_RETURN = 0.22; // s from full lock back to the middle
+    const CAR_KEY_GAS = 0.25; // s to full gas (or full brake)
+    const CAR_REV_TOP = 7; // m/s backwards (25 km/h)
+    const CAR_REV_ACCEL = 2.5;
+    const CAR_HANDBRAKE = 12; // m/s²
+    const CAR_ROLL = 0.35; // m/s²: rolling out with no gas
+    const CAR_AIR = 0.0009; // per metre: air drag, v² times this
+    const drive = () => vehicle === 'car' && !editing && !bench;
+    // The ground under a point: the scene's not-steep triangles (what may be aimed at) in a grid over x-z, built once per scene;
+    // a query looks only at the triangles of one cell (no kernel: a big map does not fit in its memory, and this is far cheaper).
+    let groundGrid = { mesh: null };
+    const buildGround = (mesh) => {
+      const P = mesh.positions;
+      const tri = []; // a, b, c vertex indices, 3 per triangle
+      let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+      for (const f of mesh.faces) {
+        for (let k = 1; k + 1 < f.v.length; k++) {
+          const a = P[f.v[0]], b = P[f.v[k]], c = P[f.v[k + 1]];
+          const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2], vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+          const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+          if (Math.abs(ny) < 0.1 * Math.hypot(nx, ny, nz)) continue; // a wall: not ground
+          tri.push(f.v[0], f.v[k], f.v[k + 1]);
+          for (const q of [a, b, c]) ((x0 = Math.min(x0, q[0])), (x1 = Math.max(x1, q[0])), (z0 = Math.min(z0, q[2])), (z1 = Math.max(z1, q[2])));
+        }
+      }
+      const n = tri.length / 3;
+      const cell = Math.max(0.5, Math.sqrt(((x1 - x0) * (z1 - z0)) / Math.max(1, n)) * 2);
+      const cells = new Map();
+      const big = []; // triangles over very many cells: always looked at
+      for (let t = 0; t < n; t++) {
+        const a = P[tri[3 * t]], b = P[tri[3 * t + 1]], c = P[tri[3 * t + 2]];
+        const ia = Math.floor((Math.min(a[0], b[0], c[0]) - x0) / cell), ib = Math.floor((Math.max(a[0], b[0], c[0]) - x0) / cell);
+        const ja = Math.floor((Math.min(a[2], b[2], c[2]) - z0) / cell), jb = Math.floor((Math.max(a[2], b[2], c[2]) - z0) / cell);
+        if ((ib - ia + 1) * (jb - ja + 1) > 1024) { big.push(t); continue; }
+        for (let i = ia; i <= ib; i++) for (let j = ja; j <= jb; j++) {
+          const key = i * 1048576 + j;
+          const list = cells.get(key);
+          if (list) list.push(t);
+          else cells.set(key, [t]);
+        }
+      }
+      return { mesh, P, tri, x0, z0, cell, cells, big };
+    };
+    const groundAt = (x, y, z) => {
+      const mesh = pickTarget().mesh;
+      if (!mesh.faces.length) return null;
+      if (groundGrid.mesh !== mesh) groundGrid = buildGround(mesh);
+      const g = groundGrid;
+      const list = g.cells.get(Math.floor((x - g.x0) / g.cell) * 1048576 + Math.floor((z - g.z0) / g.cell)) ?? [];
+      let best = null;
+      for (const t of list.length ? [...list, ...g.big] : g.big) {
+        const a = g.P[g.tri[3 * t]], b = g.P[g.tri[3 * t + 1]], c = g.P[g.tri[3 * t + 2]];
+        // barycentric in x-z
+        const d = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2]);
+        if (!d) continue;
+        const l1 = ((b[2] - c[2]) * (x - c[0]) + (c[0] - b[0]) * (z - c[2])) / d;
+        const l2 = ((c[2] - a[2]) * (x - c[0]) + (a[0] - c[0]) * (z - c[2])) / d;
+        const l3 = 1 - l1 - l2;
+        if (l1 < -1e-9 || l2 < -1e-9 || l3 < -1e-9) continue;
+        const h = l1 * a[1] + l2 * b[1] + l3 * c[1];
+        if (h <= y && (best === null || h > best)) best = h; // the highest surface below the probe
+      }
+      return best;
+    };
+    const startCar = () => {
+      const eye = eyeNow();
+      const g = groundAt(eye[0], eye[1], eye[2]) ?? groundAt(eye[0], eye[1] + 1e4, eye[2]);
+      car = { p: [eye[0], g ?? eye[1] - CAR_EYE, eye[2]], heading: yaw, v: 0, steer: 0, throttle: 0, steerAt: 0, touchHold: false, lookYaw: 0, lookPitch: CAR_LOOK_PITCH };
+      fly = true;
+      travel = null;
+      locked = null;
+      level.f = level.r = level.u = 0;
+      placeCarCamera();
+    };
+    // the gauges under the console (after sys): the wheel turned as the steering wheel would be (the wheels' angle × 3), the throttle bar
+    const driveGrp = document.getElementById('driveGrp');
+    const wheelRot = document.getElementById('wheelRot');
+    const gasBar = document.querySelector('#gasGauge i');
+    const driveText = document.getElementById('driveText');
+    let driveShown = '';
+    const showDrive = () => {
+      if (!driveGrp) return;
+      const on = vehicle === 'car';
+      const st = car?.steer ?? 0, th = car?.throttle ?? 0;
+      const key = `${vehicle}|${drive()}|${st.toFixed(3)}|${th.toFixed(3)}`;
+      if (key === driveShown) return;
+      driveShown = key;
+      document.body.classList.toggle('car', drive()); // driving: the sys group steps aside
+      driveGrp.classList.toggle('on', on);
+      document.getElementById('skyGrp')?.classList.toggle('on', vehicle === 'starship');
+      wheelRot.setAttribute('transform', `rotate(${(st * CAR_STEER * 57.3 * 3).toFixed(1)})`); // a steering wheel turns ~3x the wheels
+      gasBar.classList.toggle('brake', th < 0);
+      gasBar.style.height = `${Math.abs(th) * 50}%`;
+      const rev = th < 0 && (car?.v ?? 0) <= 0.05;
+      driveText.innerHTML = `${Math.round(st * CAR_STEER * 57.3)}°<br>${th < 0 ? `<span class="brake">${rev ? 'reverse' : 'brake'} ${Math.round(-th * 100)}%</span>` : `${Math.round(th * 100)}%`}`;
+    };
+    const placeCarCamera = () => {
+      yaw = car.heading + car.lookYaw;
+      pitch = car.lookPitch;
+      const f = makeCamera(orbit_({ yaw, pitch }), nothing, 100, { center: [0, 0, 0], radius: 1, dist: FLY_DIST }).f;
+      const eye = [car.p[0], car.p[1] + CAR_EYE, car.p[2]];
+      fit.center = eye.map((c, i) => c + f[i] * FLY_DIST);
+      fit.dist = FLY_DIST;
+      backoff = 1;
+    };
+    const steerInput = (d) => {
+      if (!car) return;
+      car.steer = Math.max(-1, Math.min(1, car.steer + d));
+      car.steerAt = performance.now();
+      redraw();
+    };
+    const gasInput = (d) => {
+      if (!car) return;
+      car.throttle = Math.max(-1, Math.min(1, car.throttle + d));
+      car.gasAt = performance.now();
+      car.gasLatch = false; // (the trackpad's gas springs back; the VR stick's stays: xrDrive)
+      redraw();
+    };
+    const towards = (x, target, step) => (x < target ? Math.min(target, x + step) : Math.max(target, x - step));
+    const stepCar = (dt, now) => {
+      if (!car) startCar();
+      // the keyboard (see CAR_KEYS): it takes the wheel and the pedals while any of its keys is held, and a little after
+      const keyed = carKeys.size > 0 || now - (car.keyAt ?? -1e9) < 600;
+      if (carKeys.size) car.keyAt = now;
+      if (keyed) {
+        const sx = (carKeys.has('right') ? 1 : 0) - (carKeys.has('left') ? 1 : 0);
+        if (sx) {
+          const counter = car.steer && Math.sign(car.steer) !== sx;
+          car.steer = towards(car.steer, sx, (dt / CAR_KEY_STEER) * (counter ? 2 : 1));
+        } else car.steer = towards(car.steer, 0, dt / CAR_KEY_RETURN);
+        car.steerAt = now;
+        // the pedals: ↑ gas (a brake while rolling backwards), ↓ brake (reverse once stopped)
+        const up = carKeys.has('gas'), down = carKeys.has('back');
+        const want = up && !down ? 1 : down && !up ? -1 : 0;
+        car.throttle = towards(car.throttle, want, dt / CAR_KEY_GAS);
+        car.gasAt = now;
+        car.gasLatch = false;
+      }
+      // the wheel: held while the fingers are on it, back to the middle after
+      if (!keyed && !car.touchHold && now - car.steerAt > CAR_HOLD_MS && car.steer) {
+        car.steer *= Math.exp((-dt * 3) / carTune.steerBack); // (3 / time: down to ~5 % in that time)
+        if (Math.abs(car.steer) < 0.002) car.steer = 0;
+      }
+      // the gas and the brake come back to zero when let go
+      if (!keyed && !car.touchHold && !car.gasLatch && now - (car.gasAt ?? 0) > CAR_HOLD_MS && car.throttle) {
+        car.throttle *= Math.exp((-dt * 3) / carTune.brakeBack);
+        if (Math.abs(car.throttle) < 0.002) car.throttle = 0;
+      }
+      // a look aside (a drag) comes back to straight ahead when the button is let go
+      if (!carLookHeld && (car.lookYaw || car.lookPitch !== CAR_LOOK_PITCH)) {
+        const k = Math.exp((-dt * 3) / CAR_LOOK_BACK);
+        car.lookYaw *= k;
+        car.lookPitch = CAR_LOOK_PITCH + (car.lookPitch - CAR_LOOK_PITCH) * k;
+        if (Math.abs(car.lookYaw) < 1e-3 && Math.abs(car.lookPitch - CAR_LOOK_PITCH) < 1e-3) ((car.lookYaw = 0), (car.lookPitch = CAR_LOOK_PITCH));
+      }
+      // the speed
+      const t = car.throttle;
+      if (keyed) {
+        // the keyboard's car: forward and backward, the brake works against the way it rolls, the handbrake stops it, with no gas
+        // it rolls out
+        const v = car.v;
+        let a;
+        if (carKeys.has('hand')) a = -Math.sign(v) * CAR_HANDBRAKE;
+        else if (t > 0) a = v < -0.05 ? t * CAR_BRAKE : t * CAR_ACCEL * Math.max(0, 1 - v / CAR_TOP);
+        else if (t < 0) a = v > 0.05 ? t * CAR_BRAKE : t * CAR_REV_ACCEL * Math.max(0, 1 + v / CAR_REV_TOP);
+        else a = -Math.sign(v) * (CAR_ROLL + CAR_AIR * v * v);
+        const nv = v + a * dt;
+        // braking (or rolling out) stops at zero, it does not push the car the other way; only the pedal of that way does
+        car.v = (t === 0 || carKeys.has('hand') || (t > 0 && v < 0) || (t < 0 && v > 0)) && Math.sign(nv) !== Math.sign(v) && v !== 0 ? 0 : nv;
+      } else {
+        // gas speeds up (less and less towards CAR_TOP), the brake slows down, at zero the car keeps its speed (no drag)
+        const a = t > 0 ? t * CAR_ACCEL * Math.max(0, 1 - car.v / CAR_TOP) : t * CAR_BRAKE;
+        car.v = Math.max(0, car.v + a * dt);
+      }
+      // the turn (bicycle model) and the move
+      // the faster, the less the wheels turn for the same wheel position: never more than CAR_GRIP sideways (v² / R), so a fast car
+      // does not spin round; slow, the full CAR_STEER
+      const lock = Math.min(CAR_STEER, Math.atan((CAR_GRIP * CAR_BASE) / Math.max(1e-6, car.v * car.v)));
+      car.heading += (car.v / CAR_BASE) * Math.tan(car.steer * lock) * dt;
+      const fwd = [Math.sin(car.heading), 0, -Math.cos(car.heading)];
+      const nx = car.p[0] + fwd[0] * car.v * dt, nz = car.p[2] + fwd[2] * car.v * dt;
+      const g = groundAt(nx, car.p[1] + CAR_STEP, nz);
+      car.p = [nx, g ?? car.p[1], nz];
+      placeCarCamera();
+      if (car.v || car.steer || t || carKeys.size || car.lookYaw || car.lookPitch !== CAR_LOOK_PITCH) redraw();
+    };
+    // the keys (capture phase: while driving they are the car's, not the scene's)
+    const carKey = (down) => (e) => {
+      if (!drive() || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) return;
+      const k = CAR_KEYS[e.code];
+      if (!k) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (down) carKeys.add(k);
+      else carKeys.delete(k);
+      redraw();
+    };
+    window.addEventListener('keydown', carKey(true), true);
+    window.addEventListener('keyup', carKey(false), true);
+    window.addEventListener('blur', () => carKeys.clear());
+    // on a touch screen the same keys as buttons, where the thumbs are: the wheel bottom left (◀ ▶), the pedals bottom right
+    // (▲ gas, ▼ brake / reverse); each button holds its key while a finger is on it, so steering and gas go together
+    {
+      const pad = document.createElement('div');
+      pad.id = 'carPad';
+      pad.innerHTML = `<div class="cp-side"><button data-k="left" aria-label="Steer left">◀</button><button data-k="right" aria-label="Steer right">▶</button></div><div class="cp-side"><button data-k="back" aria-label="Brake, reverse">▼</button><button data-k="gas" aria-label="Gas">▲</button></div>`;
+      document.body.append(pad);
+      for (const b of pad.querySelectorAll('button')) {
+        const k = b.dataset.k;
+        const on = (e) => {
+          e.preventDefault();
+          b.setPointerCapture?.(e.pointerId);
+          carKeys.add(k);
+          b.classList.add('on');
+          redraw();
+        };
+        const off = () => {
+          carKeys.delete(k);
+          b.classList.remove('on');
+          redraw();
+        };
+        b.addEventListener('pointerdown', on);
+        b.addEventListener('pointerup', off);
+        b.addEventListener('pointercancel', off);
+        b.addEventListener('lostpointercapture', off);
+        b.addEventListener('contextmenu', (e) => e.preventDefault());
+      }
+    }
+    // the drag that looks aside: held while a mouse button (or a finger, one) is down on the view
+    let carLookHeld = false;
+    stage.addEventListener('pointerdown', (e) => {
+      if (drive() && (e.pointerType !== 'touch' || !fingers?.size)) carLookHeld = true;
+    });
+    window.addEventListener('pointerup', () => ((carLookHeld = false), drive() && redraw()));
+    window.addEventListener('pointercancel', () => (carLookHeld = false));
+    // the four sliders
+    // (beside a slider only its unit; the value is in its tooltip)
+    const tuneEls = { steer: ['tSteer', (v) => `${v} px`], gas: ['tGas', (v) => `${v} px`], steerBack: ['tSteerBack', (v) => `${(+v).toFixed(2)} s`], brakeBack: ['tBrakeBack', (v) => `${(+v).toFixed(2)} s`] };
+    for (const [key, [inId, fmt]] of Object.entries(tuneEls)) {
+      const input = document.getElementById(inId);
+      if (!input) continue;
+      input.value = carTune[key];
+      input.title = fmt(carTune[key]);
+      input.addEventListener('input', () => {
+        carTune[key] = +input.value;
+        input.title = fmt(input.value);
+        try {
+          localStorage.setItem('3draft.carTune', JSON.stringify(carTune));
+        } catch {}
+      });
+      input.addEventListener('change', () => input.blur()); // (the keys work again right away)
+    }
+    const SPACE_FOV = (60 * Math.PI) / 180;
+    const STEER_RATE = 3; // 1/s: how quickly the heading follows the target
+    const STEER_AHEAD = (80 * Math.PI) / 180;
+    let steer = null; // { all: true } until the first turn is done, then {} ; null: no steering
+    // The braking program: while there is a target (T, Tab, a double click) and the ship closes in on it, it slows down by itself
+    // (never nearer than BRAKE_S seconds to its stop at its speed) and stops at the target's surface. It lowers `throttle` (a factor
+    // on the speed the levels give); it eases in (BRAKE_RATE), so a T at full speed does not jolt. A speed key sets throttle 1 again
+    // and the program brakes from there: with a target you cannot fly into it (Esc lets the target go, then you fly on freely).
+    const BRAKE_S = 2;
+    const BRAKE_MIN = 0.5;
+    const BRAKE_RATE = 4; // 1/s
+    const BRAKE_HARD = 0.6; // s
+    const GALAXY_BRAKE_SPEED = 1e5; // ly/s: a galaxy stops the ship only when it comes faster than this
+    let brakeEngaged = false;
+    const BRAKE_HOLD = 1.05; // radii from the middle: the ship comes right up to the target's surface (as the old target approach, STOP)
+    let throttle = 1;
+    let braking = false;
+    // Orbit in space (0 / ö). With a target: the ship brakes hard to a stop (`orbit.phase` 'brake'), ORBIT blinks for ORBIT_ARM_MS
+    // ('arm'), then the old target orbit works ('on': stepTarget, W/S distance, A/D R/F swing round it). 0 again leaves it: a swing
+    // speed is kept as `cruise` (a speed of the ship in its own frame, ly/s, beside the levels) and the ship goes into gravity mode
+    // round the target's middle. Without a target there is no braking: the nearest object in view becomes the gravity origin and
+    // the ship's own speed swings it round there. Gravity mode (`gravity`: origin, orbit normal n): the heading (and with it the
+    // speed, which is in the ship's frame) turns round n at omega = (velocity along the orbit) / (distance to the origin), so the
+    // ship keeps circling at the same speed; only the part of the velocity along the orbit (perpendicular to the radius) feeds it:
+    // slowing that part down (S, the opposite A/D, or turning onto a target: the turn may feed it too) slows the spin, and at zero
+    // the ship leaves gravity mode and flies on straight. Space ends both and stops.
+    const ORBIT_ARM_MS = 1000;
+    const ORBIT_BRAKE = 6; // 1/s: the hard braking into the orbit
+    const ORBIT_GREEN = '#39ff14';
+    let orbit = null; // { phase: 'brake' | 'arm' | 'on', t0, armAt }
+    let gravity = null; // { origin, n, name }
+    let cruise = { f: 0, r: 0, u: 0 }; // ly/s in the ship's frame (forward, right, up)
+    const orbitOn = () => orbit?.phase === 'on';
+    const shipBasis = () => {
+      const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+      // (up square to forward and right: right × forward. It was the world's up, which leans against forward as the nose pitches
+      // and at ±90° coincides with it: the VR rig then squashed the whole universe flat, the debug report of 18 Nov, 16:07)
+      const forward = [sy * cp, -sp, -cy * cp], right = [cy, 0, sy], up = [sy * sp, cp, -cy * sp];
+      if (!roll) return { forward, right, up };
+      const c = Math.cos(roll), s = Math.sin(roll); // banked: the ship's right and up turn round the forward axis
+      return { forward, right: right.map((v, i) => v * c - up[i] * s), up: up.map((v, i) => v * c + right[i] * s) };
+    };
+    // the ship's velocity in the world, ly/s: the levels (with the braking program's throttle) and the cruise
+    // In a star system the speed levels scale down with the distance to the nearest star or planet (its surface): level 1 is
+    // then 5 % of that distance per second (`SYSTEM_PACE`), so 10 000 km over the Earth it is ~500 km/s, among the planets a
+    // tenth of an AU per second or less, and from 5 ly out the levels are the usual light years per second (between stars a bit
+    // slower). The cruise, the braking program and the orbit work on the scaled speed.
+    const SYSTEM_PACE = 0.2; // the scale per light year of distance (level 1 = 0.25 ly/s · scale)
+    let spaceScale = 1;
+    let nearCache = { key: '', d: 0 };
+    const nearSurface = (withTarget = true) => {
+      const e0 = eyeNow();
+      const key = `${e0[0]}|${e0[1]}|${e0[2]}|${withTarget}|${locked}|${scene === nearCache.scene}`;
+      if (key === nearCache.key && nearCache.scene === scene) return nearCache.d;
+      const d = nearSurfaceNow(withTarget);
+      nearCache = { key, d, scene };
+      return d;
+    };
+    const nearSurfaceNow = (withTarget = true) => {
+      const e = eyeNow();
+      let d = Infinity;
+      for (const o of allObjects()) {
+        const i = o.inst;
+        if (!i || i.far) continue;
+        d = Math.min(d, Math.hypot(i.at[0] - e[0], i.at[1] - e[1], i.at[2] - e[2]) - (instSize(i, 'core') || 0));
+      }
+      // flying to a target, its surface sets the pace too (the larger wins): leaving one planet for another the speed is not held
+      // down by the planet behind, and near the target the braking program stops the ship at its surface
+      const t = withTarget && locked && lockedObject();
+      // (measured to its middle, so the pace does not fade to nothing at the surface: the braking program does the stopping)
+      if (t?.inst && !t.inst.far) d = Math.max(d, Math.hypot(t.inst.at[0] - e[0], t.inst.at[1] - e[1], t.inst.at[2] - e[2]));
+      return d;
+    };
+    const updateSpaceScale = () => (spaceScale = space() && !drive() ? Math.min(1, Math.max(1e-14, nearSurface() * SYSTEM_PACE)) : 1);
+    // The fly view turns round a pivot FLY_DIST ahead of the eye. Between galaxies 0.05 ly is nothing, but inside a star system it
+    // is thousands of AU: a drag swung the eye out of the system. So in a star map the pivot sits FLY_DIST x spaceScale ahead
+    // (~0.1 % of the distance to the nearest surface), and is brought back to that when it drifts.
+    // (by the nearest surface only: a far target sets the speed, not where the view turns)
+    const flyDist = () => (space() && !drive() ? FLY_DIST * 0.1 * Math.min(1, Math.max(1e-14, nearSurface(false) * SYSTEM_PACE)) : FLY_DIST);
+    const pivotNear = () => {
+      if (!fly || !space() || drive()) return;
+      updateSpaceScale();
+      const d = flyDist(), now = fit.dist ?? FLY_DIST;
+      if (Math.abs(now - d) <= d * 0.2) return;
+      const eye = eyeNow();
+      const f = makeCamera(orbit_({ yaw, pitch }), nothing, 100, { center: [0, 0, 0], radius: 1, dist: 1 }).f;
+      fit.center = eye.map((c, i) => c + f[i] * d);
+      fit.dist = d;
+    };
+    const unitNow = () => UNIT * (space() ? spaceScale : 1);
+    const shipVelocity = () => {
+      const { forward, right, up } = shipBasis();
+      const U = unitNow();
+      const a = pace(level.f) * U * throttle + cruise.f, b = pace(level.r) * U * throttle + cruise.r, c = pace(level.u) * U * throttle + cruise.u;
+      return forward.map((x, i) => x * a + right[i] * b + up[i] * c);
+    };
+    // turns the heading by `angle` round the unit axis n, the eye staying where it is
+    const turnHeading = (n, angle) => {
+      const eye = eyeNow();
+      const { forward: f } = shipBasis();
+      const c = Math.cos(angle), sn = Math.sin(angle), d = n[0] * f[0] + n[1] * f[1] + n[2] * f[2];
+      const x = [n[1] * f[2] - n[2] * f[1], n[2] * f[0] - n[0] * f[2], n[0] * f[1] - n[1] * f[0]];
+      const g = f.map((v, i) => v * c + x[i] * sn + n[i] * d * (1 - c)); // Rodrigues
+      yaw = Math.atan2(g[0], -g[2]);
+      pitch = Math.max(-LIMIT, Math.min(LIMIT, -Math.asin(Math.max(-1, Math.min(1, g[1])))));
+      const f2 = makeCamera(orbit_({ yaw, pitch }), nothing, 100, { center: [0, 0, 0], radius: 1, dist: FLY_DIST }).f;
+      fit.center = eye.map((v, i) => v + f2[i] * (fit.dist ?? flyDist()));
+    };
+    const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const unit3 = (a) => { const l = Math.hypot(...a) || 1; return a.map((v) => v / l); };
+    const startGravity = (origin, name) => {
+      const rv = eyeNow().map((v, i) => v - origin[i]);
+      const V = shipVelocity();
+      const n = cross3(rv, V);
+      if (Math.hypot(...n) <= 1e-9 * Math.hypot(...rv) * Math.hypot(...V)) return false; // no speed across the radius: nothing to swing (relative: a planet's orbit is ~1e-9 ly)
+      gravity = { origin: [...origin], n: unit3(n), name };
+      return true;
+    };
+    const stepGravity = (dt) => {
+      if (!gravity) return;
+      const rv = eyeNow().map((v, i) => v - gravity.origin[i]);
+      const r = Math.hypot(...rv);
+      const t = unit3(cross3(gravity.n, rv)); // along the orbit
+      const vt = shipVelocity().reduce((a, v, i) => a + v * t[i], 0);
+      if (r < 1e-18 || vt <= 1e-4 * unitNow()) return void ((gravity = null), redraw()); // the spin is used up: on straight (relative to the local pace)
+      turnHeading(gravity.n, (vt / r) * dt);
+      redraw();
+    };
+    // 0 / ö
+    const toggleOrbit = () => {
+      if (ui.view.frozen) return;
+      if (!space()) return void (clearPin() || setPin(frontBall(), 'key')); // outside the stars: the orbit mode (0)
+      const o = lockedObject();
+      if (orbit) {
+        // leaving: a swing round the target is kept as cruise, and gravity mode takes it on
+        const was = orbit;
+        orbit = null;
+        if (was.phase === 'on' && o) {
+          const dist = fit.dist ?? orbitDist(fit.radius);
+          const swingR = pace(level.r) * SWING * dist, swingU = pace(level.u) * SWING * dist;
+          level.f = level.r = level.u = 0;
+          enterFly();
+          if (swingR || swingU) {
+            cruise = { f: 0, r: swingR, u: swingU };
+            startGravity(ballOf(o).center, o.name ?? o.id);
+          }
+        }
+        return redraw();
+      }
+      if (o) {
+        orbit = { phase: 'brake', t0: performance.now() };
+        braking = false;
+        steer = steer ?? { all: true };
+        return redraw();
+      }
+      if (gravity) return void ((gravity = null), redraw()); // no target: 0 lets the gravity go
+      // no target: the nearest object in view is the origin; the ship's own speed swings it round there
+      const eye = eyeNow();
+      const near = tabOrder().filter((x) => {
+        const q = gcam && project(gcam, ballOf(x).center);
+        return q && q.depth > 0 && Math.abs(q.x - gcam.size / 2) <= gcam.size / 2 && Math.abs(q.y - gcam.size / 2) <= gcam.size / 2;
+      });
+      near.sort((a, b) => Math.hypot(...vsub(ballOf(a).center, eye)) - Math.hypot(...vsub(ballOf(b).center, eye)));
+      if (!near.length || !startGravity(ballOf(near[0]).center, near[0].name ?? near[0].id)) sceneNote('orbit: nothing in view to swing round, or no speed');
+      redraw();
+    };
+    // the hard braking into the orbit, then the blinking second, then the orbit itself
+    const stepOrbit = (dt, now) => {
+      if (!orbit) return;
+      const o = lockedObject();
+      if (!o) return void (orbit = null);
+      if (orbit.phase === 'brake') {
+        const k = Math.exp(-dt * ORBIT_BRAKE);
+        throttle *= k;
+        cruise = { f: cruise.f * k, r: cruise.r * k, u: cruise.u * k };
+        gravity = null;
+        if (Math.hypot(...shipVelocity()) < 0.005) {
+          level.f = level.r = level.u = 0;
+          throttle = 1;
+          cruise = { f: 0, r: 0, u: 0 };
+          orbit = { ...orbit, phase: 'arm', armAt: now };
+        }
+        redraw();
+      } else if (orbit.phase === 'arm') {
+        if (now - orbit.armAt >= ORBIT_ARM_MS) {
+          // the orbit proper: the target's sphere through the eye, the eye where it is
+          const eye = eyeNow();
+          const { center, radius } = ballOf(o);
+          const d = center.map((c, i) => c - eye[i]);
+          const len = Math.hypot(...d) || 1;
+          yaw = Math.atan2(d[0], -d[2]);
+          pitch = Math.max(-LIMIT, Math.min(LIMIT, -Math.asin(d[1] / len)));
+          fit.center = [...center];
+          fit.radius = space() ? radius * 1.15 : Math.max(radius * 1.15, 0.12); // (no 0.12 floor in a star map: a planet is ~1e-9 ly)
+          fit.dist = len;
+          fly = false;
+          steer = null;
+          orbit = { ...orbit, phase: 'on' };
+        }
+        redraw();
+      }
+    };
+    // lowers the throttle while the ship closes in on the target (v: the velocity of the levels, in UNITs)
+    const brake = (v, dt) => {
+      const o = lockedObject();
+      const full = Math.hypot(...v) * unitNow();
+      if (!o || !full) return;
+      const b = ballOf(o);
+      const eye = eyeNow();
+      const d = b.center.map((c, i) => c - eye[i]);
+      const len = Math.hypot(...d) || 1;
+      if (d[0] * v[0] + d[1] * v[1] + d[2] * v[2] <= 0) return; // not closing in
+      // A galaxy stops the ship only when it comes fast from far (over GALAXY_BRAKE_SPEED): then it brakes to the galaxy's edge once,
+      // and from there (or coming slower, or from inside) you fly into it freely
+      const galaxy = isGalaxy(o.inst);
+      if (galaxy) {
+        if (len <= b.radius * BRAKE_HOLD) return;
+        if (!brakeEngaged) {
+          if (full * throttle < GALAXY_BRAKE_SPEED) return;
+          brakeEngaged = true;
+        }
+      }
+      // the ship stops at the target's surface (BRAKE_HOLD radii from its middle): a star's ball, a galaxy's bounding sphere
+      const rest = len - Math.max(b.radius * BRAKE_HOLD, 1e-13); // (no bigger floor: a real planet is ~1e-9 ly)
+      if (rest <= Math.max(b.radius * 0.02, 1e-14)) {
+        if (galaxy) braking = false; // (once: then the galaxy lets you in)
+        return void arrive();
+      }
+      const floor = Math.min(BRAKE_MIN, rest * 4); // the last stretch: no slower than this, but it shrinks with the distance left
+      const want = Math.min(1, Math.max(floor, rest / BRAKE_S) / full);
+      if (want < throttle) throttle += (want - throttle) * (1 - Math.exp(-dt * BRAKE_RATE));
+      throttle = Math.min(throttle, (rest / BRAKE_HARD) / full); // never closer than BRAKE_HARD seconds at this speed: no flying through
+    };
+    // at the target: the ship stands (the levels, the throttle and the cruise go to rest)
+    const arrive = () => {
+      level.f = level.r = level.u = 0;
+      throttle = 1;
+      cruise = { f: 0, r: 0, u: 0 };
+      gravity = null;
+      redraw();
+    };
+    const steerTo = (dt) => {
+      const o = lockedObject();
+      if (!o) return;
+      const eye = eyeNow();
+      const d = ballOf(o).center.map((c, i) => c - eye[i]);
+      const len = Math.hypot(...d) || 1;
+      if (!steer?.all && level.f > 0) {
+        // flown past it (the target is behind, the ship goes forward): the target is let go, the flight goes on
+        const fw = [Math.sin(yaw) * Math.cos(pitch), -Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)];
+        if (d[0] * fw[0] + d[1] * fw[1] + d[2] * fw[2] < 0) return void letGo();
+      }
+      if (!steer) return;
+      const wantYaw = Math.atan2(d[0], -d[2]);
+      const wantPitch = Math.max(-LIMIT, Math.min(LIMIT, -Math.asin(d[1] / len)));
+      const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+      const off = Math.acos(Math.max(-1, Math.min(1, (d[0] * sy * cp - d[1] * sp - d[2] * cy * cp) / len)));
+      if (!steer.all && off > STEER_AHEAD) return; // behind us now (flown past): fly on straight
+      const k = 1 - Math.exp(-dt * STEER_RATE);
+      // the eye stays where it is: the pivot (FLY_DIST ahead) turns round it
+      const eyeBefore = eye;
+      yaw += (turnBy(yaw, wantYaw) - yaw) * k;
+      pitch += (wantPitch - pitch) * k;
+      const f = makeCamera(orbit_({ yaw, pitch }), nothing, 100, { center: [0, 0, 0], radius: 1, dist: FLY_DIST }).f;
+      fit.dist = flyDist();
+      fit.center = eyeBefore.map((c, i) => c + f[i] * fit.dist);
+      if (off < 0.01) steer.all = false;
+      redraw();
+    };
+    const level = { f: 0, r: 0, u: 0 }; // forward, right, up
+    const UNIT = 0.25; // world units per second per level
+    const FLY_DIST = 0.05;
+    // The speed grows faster than the level: 1, 2.7, 5.6, 9.9, 16, ... (times UNIT), forwards or backwards.
+    const pace = (l) => Math.sign(l) * (1.7 ** Math.abs(l) - 1) / 0.7;
+    let lastFrame = performance.now();
+    // Freeze (touch pad): everything that moves stands still, so the cursor can work. The speed vector is kept as it was
+    // and carries on when the freeze is lifted.
+    // ui.view.frozen (;): everything that moves stands still
+    // VR (a phone in a headset holder): the view is split into two eyes side by side, the head (the phone's sensors) turns the
+    // view, a tap speeds up, a double tap stops, a long press leaves. Both eyes are the same camera shifted by half the
+    // eye distance along its right vector (parallel axes). WebGL2 draws it (its canvas can be copied right after the draw).
+    let vr = false;
+    let vrBase = null; // yaw of the view minus the heading of the phone when the VR started
+    let vrBack = null; // the view to return to
+    const vrEl = document.getElementById('vr');
+    const eyes = [...vrEl.querySelectorAll('canvas')];
+    const eyeNotes = [...vrEl.querySelectorAll('b')];
+    const RAD = Math.PI / 180;
+    const onOrient = (e) => {
+      if (!vr || e.alpha == null || e.beta == null || e.gamma == null) return;
+      const a = e.alpha * RAD, b = e.beta * RAD, g = e.gamma * RAD;
+      // where the phone looks through its screen (device -z) in the earth frame (x east, y north, z up): Rz(alpha) Rx(beta) Ry(gamma)
+      const fx = Math.cos(a) * -Math.sin(g) - Math.sin(a) * Math.sin(b) * Math.cos(g);
+      const fy = Math.sin(a) * -Math.sin(g) + Math.cos(a) * Math.sin(b) * Math.cos(g);
+      const fz = -Math.cos(b) * Math.cos(g);
+      const heading = Math.atan2(fx, fy); // clockwise from north: the viewer's yaw grows the same way
+      if (vrBase === null) vrBase = yaw - heading;
+      if (ui.view.frozen) return;
+      yaw = heading + vrBase;
+      pitch = -Math.asin(Math.max(-1, Math.min(1, fz))); // the viewer's pitch is positive looking down
+      redraw();
+    };
+    let tapAt = 0;
+    let pressTimer = 0;
+    let longPress = false;
+    vrEl.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      longPress = false;
+      clearTimeout(pressTimer);
+      pressTimer = setTimeout(() => ((longPress = true), toggleVr(false)), 700);
+    });
+    vrEl.addEventListener('pointerup', () => {
+      clearTimeout(pressTimer);
+      if (longPress || !vr) return;
+      const now = performance.now();
+      if (now - tapAt < 350) {
+        level.f = level.r = level.u = 0; // double tap: stop
+        tapAt = 0;
+      } else {
+        tapAt = now;
+        level.f += 1; // tap: faster forward
+      }
+      redraw();
+    });
+    vrEl.addEventListener('pointercancel', () => clearTimeout(pressTimer));
+    const toggleVr = async (on = !vr) => {
+      if (on === vr) return;
+      if (on) {
+        vrBack = { ...ui.render };
+        await setMode('gl');
+        if (ui.render.mode !== 'gpu' || ui.render.kind !== 'webgl2') return; // no WebGL2: no VR
+        try {
+          if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') await DeviceOrientationEvent.requestPermission();
+        } catch {}
+        locked = null; // free look: the head decides where the view points
+        if (!fly) enterFly();
+        vrBase = null;
+        vr = true;
+        vrEl.classList.add('on');
+        window.addEventListener('deviceorientation', onOrient);
+        try {
+          await document.documentElement.requestFullscreen?.();
+          await screen.orientation?.lock?.('landscape');
+        } catch {}
+      } else {
+        vr = false;
+        vrEl.classList.remove('on');
+        window.removeEventListener('deviceorientation', onOrient);
+        try {
+          screen.orientation?.unlock?.();
+          if (document.fullscreenElement && !matchMedia('(display-mode: standalone)').matches) await document.exitFullscreen();
+        } catch {}
+        await setMode(vrBack?.mode === 'gpu' ? (vrBack.kind === 'webgl2' ? 'gl' : 'gpu') : 'svg');
+      }
+      redraw();
+    };
+    const toggleFreeze = () => (ui.view.frozen = !ui.view.frozen); // (the buttons, the stage and the picture follow: uiRender)
+    const stop = () => {
+      if (!ui.view.frozen) ((level.f = level.r = level.u = 0), (throttle = 1), (cruise = { f: 0, r: 0, u: 0 }), (gravity = null), (orbit = null));
+    };
+    let backoff = 1; // how far the eye is backed off for a wide stage right now (eases to its goal, so nothing jumps)
+    let fovNow = (35 * Math.PI) / 180; // the lens: wide while flying inside the scene, eased both ways
+    // the zoom (the wheel): the lens narrows or widens, the eye stays where it is; = (ó on a Hungarian keyboard) back to 1
+    let zoomGoal = 1;
+    let zoomNow = 1;
+    const enterFly = () => {
+      if (fly && !travel) return;
+      travel = null;
+      // where the eye is now: the one drawn (the view backs off on a wide stage; the plain fit would put the eye closer and the picture would jump)
+      const eye = gcam?.eye ? [...gcam.eye] : makeCamera(orbit_({ yaw, pitch }), nothing, 100, fit).eye;
+      const away = eye.map((e, i) => e - fit.center[i]);
+      const len = Math.hypot(...away) || 1;
+      fly = true;
+      updateSpaceScale();
+      const d = flyDist();
+      fit.center = eye.map((e, i) => e - (away[i] / len) * d); // the eye stays, the pivot comes to it
+      fit.dist = d;
+      backoff = 1; // the eye is already where it is drawn
+      focused = true;
+    };
+    const speed = (axis, d) => {
+      if (ui.view.frozen || drive()) return; // (the car: the two-finger wheel and throttle)
+      throttle = 1; // a new speed: the braking program (still on while there is a target) brakes again from here
+      if (!orbiting()) enterFly();
+      level[axis] += d;
+      redraw();
+    };
+    const stepFly = (now) => {
+      const dt = Math.min(0.05, (now - lastFrame) / 1000);
+      lastFrame = now;
+      if (ui.view.frozen) return;
+      if (!findBox.hidden) return; // searching (Enter): everything holds still until a target is taken or the box closes
+      if (drive()) return stepCar(dt, now);
+      if (!space()) roll = 0;
+      else if (rollKeys.size || rollStick) {
+        let d = rollStick; // (the HUD's right stick sideways: as much roll as it is pushed)
+        for (const k of rollKeys) d += k;
+        roll = wrapPitch(roll + d * ROLL_RATE * (xrState.session ? XR_ROLL_SOFT : 1) * dt); // (in the headset gentler: a turning horizon sickens)
+        redraw();
+      }
+      if (orbiting()) return stepTarget(dt);
+      if (locked) steerTo(dt);
+      stepOrbit(dt, now);
+      if (!fly) return;
+      stepGravity(dt);
+      const cy = Math.cos(yaw);
+      const sy = Math.sin(yaw);
+      const cp = Math.cos(pitch);
+      const sp = Math.sin(pitch);
+      const { forward, right, up: upS } = shipBasis();
+      pivotNear(); // (updates spaceScale too)
+      const velocity = () => forward.map((c, i) => c * pace(level.f) + right[i] * pace(level.r) + upS[i] * pace(level.u));
+      if (locked && space() && braking) brake(velocity(), dt);
+      const v = velocity(); // (after the brake: arriving it set the levels to rest and the throttle back to 1)
+      const { forward: F, right: Rt } = shipBasis();
+      const { up: Up } = shipBasis();
+      const cw = F.map((c, i) => c * cruise.f + Rt[i] * cruise.r + Up[i] * cruise.u); // the cruise, ly/s
+      fit.center = fit.center.map((c, i) => c + v[i] * unitNow() * throttle * dt + cw[i] * dt);
+      if (level.f || level.r || level.u || cruise.f || cruise.r || cruise.u) redraw();
+    };
+
+    // Target mode (T): the camera locks onto one object and moves on an imaginary sphere around it, always looking at
+    // the centre. A / D swing it sideways, R / F up and down (they are speed levels like everywhere else), W / S change
+    // the distance, and a mouse drag turns it over the same sphere. Only Space or Esc let go, and then the camera stays
+    // exactly where it is.
+    let locked = null; // the id of the targeted object
+    let lockedSeen = null; // the target the fade below was last started for
+    let fadeTimer = 0;
+    let targetSince = 0; // when it was seen first (performance.now())
+    const lockedObject = () => (locked ? allObjects().find((o) => o.id === locked) ?? null : null);
+    // The orbit mode (0, outside a star map): the target mode without a target. The camera turns round the middle of the objects in
+    // front of it (their common bounding ball, taken when it starts) and keeps turning round it even when T or Tab takes a target
+    // (the target is marked, the orbit stays). Q (edit) starts it round the edited object, an empty VV round what is in front.
+    // Esc ends it (with the target). pin: { center, radius, by: 'key' | 'edit' | 'vv' } or null.
+    let pin = null;
+    const orbiting = () => Boolean((pin && !space()) || (locked && (!space() || orbitOn())));
+    const frontBall = () => {
+      const cam = gcam;
+      const list = allObjects().filter((o) => {
+        if (!o.mesh.positions.length || o.inst?.sky || !owners.some((w) => w.obj.id === o.id)) return false;
+        if (!cam) return true;
+        const q = project(cam, ballOf(o).center);
+        return q.depth > 0 && Math.abs(q.x - cam.size / 2) <= cam.size / 2 && Math.abs(q.y - cam.size / 2) <= cam.size / 2;
+      });
+      if (!list.length) return { center: [...fit.center], radius: Math.max(fit.radius * 0.6, 1e-3) };
+      const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+      for (const o of list) {
+        const b = ballOf(o);
+        for (let i = 0; i < 3; i++) ((lo[i] = Math.min(lo[i], b.center[i] - b.radius)), (hi[i] = Math.max(hi[i], b.center[i] + b.radius)));
+      }
+      return { center: lo.map((v, i) => (v + hi[i]) / 2), radius: Math.max(Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / 2, 1e-3) };
+    };
+    // (the camera: the eye stays, it turns onto the centre, then it goes round it; with `turn` false the caller has framed it)
+    const setPin = (ball, by = 'key', turnTo = true) => {
+      if (space() || !ball) return false;
+      pin = { center: [...ball.center], radius: ball.radius, by };
+      if (turnTo) lookAtBall(pin);
+      redraw();
+      return true;
+    };
+    const clearPin = () => {
+      if (!pin) return false;
+      pin = null;
+      redraw();
+      return true;
+    };
+    const ballCache = new WeakMap();
+    const ballOf = (o) => {
+      if (o.inst && !o.mesh.faces.length) return { center: [...o.inst.at], radius: instSize(o.inst, 'core') || 1 }; // left out (too small to see)
+      let b = ballCache.get(o.mesh);
+      if (!b) ballCache.set(o.mesh, (b = bounds(o.mesh)));
+      return b;
+    };
+    // Q (edit): every other object that comes nearer to the eye than the edited object's nearest point is not drawn as a solid, only
+    // as its lines (thin, pale marks), so nothing covers the edited object, not even a neighbour beside it; what lies wholly beyond
+    // that depth is drawn as usual. The edited object itself is drawn as it is. Drawing only: picking already sees nothing but the
+    // edited object (pickTarget), and owners / scene are left untouched.
+    const FORE_LINES_MAX = 60000; // (more line segments than this: the farthest of the near objects keep only their solid hidden)
+    let foreMemo = { key: '', scene: null, parts: null, lines: null };
+    const edgesOf = (mesh) => {
+      const seen = new Set();
+      const out = [];
+      for (const fc of mesh.faces) {
+        const v = fc.v;
+        for (let k = 0; k < v.length; k++) {
+          const a = v[k], b = v[(k + 1) % v.length];
+          const key = a < b ? a * 1e7 + b : b * 1e7 + a;
+          if (a === b || seen.has(key)) continue;
+          seen.add(key);
+          out.push([mesh.positions[a], mesh.positions[b]]);
+        }
+      }
+      return out;
+    };
+    const foreEdges = new WeakMap(); // mesh -> its edges (an object's lines are made once)
+    const foreCut = (cam) => {
+      const none = { scene, parts: sceneParts, lines: null };
+      if (!editing || !cam?.eye || !has(editing) || !editing.mesh.positions.length) return none;
+      const { eye, f } = cam;
+      const depth = (q) => (q[0] - eye[0]) * f[0] + (q[1] - eye[1]) * f[1] + (q[2] - eye[2]) * f[2];
+      let near = Infinity;
+      for (const q of editing.mesh.positions) near = Math.min(near, depth(q));
+      const r = ballOf(editing).radius;
+      const clip = near + r * 1e-3; // (a neighbour level with the edited object's front counts as nearer too)
+      const step = Math.max(r * 0.01, 1e-6);
+      const key = [Math.round(clip / step), ...eye.map((c) => Math.round(c / step)), ...f.map((c) => Math.round(c * 400))].join(','); // (a small move keeps the split)
+      if (key === foreMemo.key && scene === foreMemo.scene0 && editing.mesh === foreMemo.mesh) return foreMemo;
+      const parts = [];
+      const front = [];
+      for (const w of owners) {
+        const o = w.obj;
+        if (o.id === editing.id || !o.mesh.positions.length) { parts.push(o.mesh); continue; }
+        const ball = ballOf(o);
+        const d = depth(ball.center);
+        let nearest = d - ball.radius;
+        if (nearest < clip) {
+          nearest = Infinity;
+          for (const q of o.mesh.positions) nearest = Math.min(nearest, depth(q));
+        }
+        if (nearest < clip) front.push({ o, d });
+        else parts.push(o.mesh);
+      }
+      if (!front.length) return (foreMemo = { key, scene0: scene, mesh: editing.mesh, ...none });
+      front.sort((a, b) => a.d - b.d); // the nearest first: if the lines are too many, the far ones go without
+      const lines = [];
+      for (const { o } of front) {
+        let e = foreEdges.get(o.mesh);
+        if (!e) foreEdges.set(o.mesh, (e = edgesOf(o.mesh)));
+        if (lines.length + e.length > FORE_LINES_MAX) continue;
+        for (const l of e) lines.push(l);
+      }
+      return (foreMemo = { key, scene0: scene, mesh: editing.mesh, scene: merge(nothing, ...parts), parts, lines });
+    };
+    const eyeNow = () => makeCamera(orbit_({ yaw, pitch }), nothing, 100, fit).eye;
+    const INSIDE_FOV = (80 * Math.PI) / 180;
+    let inMemo = { scene: null, c: [0, 0, 0], r: 0 };
+    const eyeInScene = () => {
+      if (!gcam?.eye) return false;
+      if (inMemo.scene !== scene) {
+        const o = overview();
+        inMemo = { scene, c: o.center, r: o.radius };
+      }
+      return Math.hypot(...gcam.eye.map((e, i) => e - inMemo.c[i])) < inMemo.r * 1.2;
+    };
+    const STOP = 1.05; // the closest the camera comes: this many radii from the centre
+    const SWING = 0.175; // rad/s per speed unit round the target
+    const ZOOM = 0.09; // relative distance change per second per speed unit
+    const stepTarget = (dt) => {
+      const o = lockedObject();
+      if ((!o && !pin) || travel) return;
+      const { center, radius } = pin && !space() ? pin : ballOf(o); // (the orbit mode, 0, before the target)
+      fit.center = [...center]; // the sphere follows the object when it moves
+      if (!level.f && !level.r && !level.u) return;
+      const near = radius * STOP;
+      fit.dist = Math.max(near, fit.dist ?? orbitDist(fit.radius));
+      fit.dist = Math.max(near, fit.dist * Math.exp(-pace(level.f) * ZOOM * dt));
+      if (fit.dist <= near && level.f > 0) level.f = 0; // reached the surface
+      yaw -= pace(level.r) * SWING * dt; // D: the camera goes to the right
+      pitch = wrapPitch(pitch + pace(level.u) * SWING * dt);
+      redraw();
+    };
+    const letGo = () => {
+      if (!locked) return false;
+      locked = null;
+      steer = null;
+      if (orbit) ((orbit = null), enterFly());
+      redraw();
+      return true;
+    };
+
+    // The framing that shows the whole remote scene (or the empty-scene home).
+    const overview = () => {
+      if (!scene.positions.length) return { ...HOME, center: [...HOME.center] };
+      const b = bounds(scene);
+      return { center: b.center, radius: Math.max(b.radius * 1.05, 0.25) };
+    };
+
+    // T targets the object under the cross (the camera turns onto it and stays on a sphere round it; W flies there).
+    // T over empty space, or on the target, while targeting just brings the camera back onto the target; on another
+    // object it re-targets. Tab: the next object. Esc lets go. With no target, T over empty space targets the nearest.
+    const lookAt = (o, near = Infinity) => {
+      if (space() && near === Infinity) {
+        // a starship: it only turns onto the target, its place and speed stay
+        orbit = null;
+        enterFly();
+        travel = null;
+        steer = { all: true };
+        braking = true;
+        brakeEngaged = false;
+        focused = true;
+        return redraw();
+      }
+      // (the orbit mode, 0: the target is marked, the camera keeps going round the orbit's centre)
+      return lookAtBall(pin && !space() ? pin : ballOf(o), pin && !space() ? Infinity : near);
+    };
+    const lookAtBall = ({ center, radius }, near = Infinity) => {
+      // the camera stays where it is and turns to the object: from here on it moves on a sphere round it
+      const eye = gcam?.eye ? [...gcam.eye] : eyeNow(); // the eye as drawn now, so the first target does not jump either
+      const d = center.map((c, i) => c - eye[i]);
+      const len = Math.hypot(...d) || 1;
+      focused = true;
+      goTo({
+        pin: eye,
+        center,
+        radius: space() ? radius * 1.15 : Math.max(radius * 1.15, 0.12),
+        dist: Math.max(Math.min(len, radius * near), radius * STOP), // `near`: come at least this close (in radii)
+        yaw: Math.atan2(d[0], -d[2]),
+        pitch: Math.max(-LIMIT, Math.min(LIMIT, -Math.asin(d[1] / len))),
+      });
+    };
+    // Tab: the objects in the field of view come first, nearest to the middle of the screen first, then all the others (nearest to
+    // the eye first). The order is taken when a Tab round starts (no target, or a target that is not in the round) and kept while
+    // Tab goes on, so turning onto one target does not shuffle the rest.
+    let tabRound = null; // { ids: [...] }
+    const tabOrder = () => {
+      const all = allObjects().filter((o) => o.mesh.positions.length && owners.some((w) => w.obj.id === o.id));
+      const cam = gcam;
+      if (!cam) return all;
+      const seen = [];
+      const rest = [];
+      for (const o of all) {
+        const c = ballOf(o).center;
+        const q = project(cam, c);
+        const off = Math.hypot(q.x - cam.size / 2, q.y - cam.size / 2);
+        const inView = q.depth > 0 && Math.abs(q.x - cam.size / 2) <= cam.size / 2 && Math.abs(q.y - cam.size / 2) <= cam.size / 2;
+        (inView ? seen : rest).push([inView ? off : Math.hypot(...vsub(c, cam.eye)), o]);
+      }
+      seen.sort((a, b) => a[0] - b[0]);
+      rest.sort((a, b) => a[0] - b[0]);
+      return [...seen, ...rest].map(([, o]) => o);
+    };
+    const nextTarget = (back) => {
+      if (!tabRound || !locked || !tabRound.ids.includes(locked)) tabRound = { ids: tabOrder().map((o) => o.id), fresh: true };
+      const byId = new Map(allObjects().map((o) => [o.id, o]));
+      const list = tabRound.ids.map((id) => byId.get(id)).filter(Boolean);
+      if (!list.length) return;
+      // the first Tab of a round takes the first of the list (the one nearest the middle), not the one after the current target
+      const at = tabRound.fresh ? (back ? 1 : -1) : list.findIndex((o) => o.id === locked);
+      tabRound.fresh = false;
+      const step = back ? -1 : 1;
+      let o = list[(at + step + list.length) % list.length];
+      if (o.id === locked && list.length > 1) o = list[(at + 2 * step + list.length) % list.length]; // (already the target: the next)
+      locked = o.id;
+      lookAt(o); // Tab turns the camera onto the object; it does not move (W flies there)
+    };
+    // Find (Enter): a box in the middle of the screen; the typed text picks a target by name. Matching ignores case and accents;
+    // a name that is the text ranks first, then one that starts with it, then one with a word starting with it, then any part
+    // (and the letters in order, as a last resort); nearer objects first within a rank. ↑↓ choose, Enter targets (as Tab: lookAt), Esc closes.
+    const findBox = document.getElementById('findBox');
+    const findInput = document.getElementById('findInput');
+    const findList = document.getElementById('findList');
+    const FIND_SHOW = 8;
+    const fold = (t) => String(t).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    let found = [];
+    let foundAt = 0;
+    const findRank = (name, q) => {
+      if (name === q) return 0;
+      if (name.startsWith(q)) return 1;
+      const at = name.indexOf(q);
+      if (at > 0 && /[^a-z0-9]/.test(name[at - 1])) return 2;
+      if (at > 0) return 3;
+      let i = 0;
+      for (const ch of name) if (ch === q[i]) i++;
+      return i === q.length ? 4 : -1;
+    };
+    // what a sky object is: its own `category`, else from its fields (a black hole, a galaxy by its recipe's kind, an exoplanet by its
+    // class, a star by its spectral class); shown beside the name in the box and searched like the name
+    const STAR_CAT = { O: 'blue O-type star', B: 'blue-white B-type star', A: 'white A-type star', F: 'yellow-white F-type star', G: 'yellow G-type star', K: 'orange K-type star', M: 'red M-type star', D: 'white dwarf star', L: 'brown dwarf', X: 'star' };
+    const GAL_CAT = { S: 'spiral galaxy', E: 'elliptical galaxy', I: 'irregular galaxy', D: 'dwarf galaxy', P: 'interacting galaxies', H: 'early universe galaxy' };
+    const EXO_SIZE = { rock: 'rocky', sub: 'sub-Neptune', nep: 'Neptune-like', jup: 'gas giant' };
+    const EXO_HEAT = { lava: 'lava', hot: 'hot', warm: 'warm', temp: 'temperate', cold: 'cold', froz: 'frozen' };
+    const categoryOf = (o) => {
+      const i = o.inst;
+      if (o.category ?? i?.category) return o.category ?? i.category;
+      if (!i) return '';
+      const core = i.mats?.core ?? '';
+      if (core === 'bh-core') return 'black hole';
+      if (i.galaxy) return GAL_CAT[i.galaxy.kind] ?? 'galaxy';
+      if (i.exo) {
+        const [size, heat] = String(i.exo.class).split('-');
+        return `${EXO_HEAT[heat] ?? ''} ${EXO_SIZE[size] ?? ''} exoplanet`.replace(/\s+/g, ' ').trim();
+      }
+      if (i.planet) return 'planet';
+      if (core.startsWith('star-')) return STAR_CAT[core.slice(5)] ?? 'star';
+      return '';
+    };
+    const findDist = (o) => {
+      const s = (gcam?.eye ? [...gcam.eye] : eyeNow());
+      return Math.hypot(...vsub(o.figure ? o.figure.centre : ballOf(o).center, s));
+    };
+    // Commands in the same box (the UI-less way): a text starting with / is a command, its rest is searched in the command's own
+    // list. "/" alone lists the commands. /l or /load: the scenes of the + scene list (examples, stories, saved here, online),
+    // Enter opens the chosen one as the list does (merge on: added to the scene, off: alone).
+    let findRows = null; // the rows of a command (null: the objects of the scene)
+    const sceneRows = (q, how) => {
+      const rows = [...exampleEl.querySelectorAll('option')].filter((o) => o.value).map((o, k) => {
+        const group = o.parentElement?.tagName === 'OPTGROUP' ? o.parentElement.label.replace(/\s*\(.*\)$/, '') : '';
+        return { k, label: o.textContent.trim(), cat: group, value: o.value };
+      });
+      const ranked = rows.map((r) => {
+        if (!q) return [0, r];
+        const a = findRank(fold(r.label), q), b = findRank(fold(r.value.replace(/^[a-z]+:/, '')), q), c = findRank(fold(r.cat), q);
+        const all = [a, b, c >= 0 && c <= 1 ? 2 : -1].filter((x) => x >= 0 && x <= 3); // (no loose letters-in-order hits: a list of scenes is short)
+        return [all.length ? Math.min(...all) : -1, r];
+      });
+      return ranked.filter(([x]) => x >= 0).sort((p, q2) => p[0] - q2[0] || p[1].k - q2[1].k).map(([, r]) => ({
+        ...r,
+        right: how === 'merge' ? 'add' : 'open alone',
+        take: () => {
+          if (r.value.startsWith('saved:')) nameEl.value = r.value.slice(6);
+          addExample(r.value, how).catch((e) => sceneNote(`scene: ${e.message}`));
+        },
+      }));
+    };
+    // A command is { names, hint, rows(q) } (its own list) or { names, hint, run(arg), choices?, free?, bare? }: `choices()` lists
+    // what the argument can be ({ label, value, cat, right, sw }), `free` takes any typed text too, `bare` is what Enter does with
+    // no argument (a toggle flips). run's answer (or error) shows as a toast. The table grows further down (FIND_CMDS.push).
+    const FIND_CMDS = [
+      { names: ['load', 'l'], hint: 'open a scene alone (the scene before goes; U brings it back)', rows: (q) => sceneRows(q, 'replace') },
+      { names: ['merge'], hint: 'add a scene to this one', rows: (q) => sceneRows(q, 'merge') },
+    ];
+    let cmdToastEl = null, cmdToastTimer = 0;
+    const cmdToast = (state, text) => {
+      cmdToastEl ??= Object.assign(document.createElement('div'), { id: 'cmdToast', role: 'status' });
+      if (!cmdToastEl.isConnected) document.body.append(cmdToastEl);
+      clearTimeout(cmdToastTimer);
+      cmdToastEl.className = state; // busy | ok | info | err
+      cmdToastEl.textContent = text;
+      if (state !== 'busy') cmdToastTimer = setTimeout(() => cmdToastEl.remove(), state === 'err' ? 8000 : 4000);
+    };
+    const runCmd = async (c, arg) => {
+      try {
+        const said = await c.run(arg);
+        if (said) cmdToast('ok', said);
+      } catch (e) {
+        cmdToast('err', `/${c.names[0]}: ${e.message}`);
+      }
+    };
+    const cmdRows = (c, argText) => {
+      const arg = argText.trim(), q = fold(arg);
+      const list = c.choices ? c.choices() : [];
+      const rank = (t) => {
+        const r = findRank(fold(t), q);
+        return r < 0 || r > 3 ? 99 : r;
+      };
+      const rows = list
+        .map((x, k) => [q ? Math.min(rank(x.label), rank(String(x.value))) : 0, k, x])
+        .filter((h) => h[0] < 99)
+        .sort((a, b) => a[0] - b[0] || a[1] - b[1])
+        .map(([, , x]) => ({ label: x.label, cat: x.cat ?? '', right: x.right ?? '', sw: x.sw, take: () => runCmd(c, x.value) }));
+      const own = `/${c.names[0]}${arg ? ` ${arg}` : ''}`;
+      const free = typeof c.free === 'function' ? c.free(arg, rows.length) : c.free; // (a function: whether the typed text comes first)
+      if (!c.choices || (free && arg && !list.some((x) => fold(String(x.value)) === q))) rows.unshift({ label: own, cat: c.hint, right: '↵', take: () => runCmd(c, arg) });
+      else if (!arg && c.bare) rows.unshift({ label: own, cat: c.bare, right: '↵', take: () => runCmd(c, '') });
+      return rows;
+    };
+    const commandRows = (text) => {
+      const m = /^\/(\S*)(\s+(.*))?$/.exec(text);
+      const word = fold(m[1]);
+      const cmd = FIND_CMDS.find((c) => c.names.includes(word));
+      if (cmd) return cmd.rows ? cmd.rows(fold((m[3] ?? '').trim())) : cmdRows(cmd, m[3] ?? '');
+      return FIND_CMDS.filter((c) => c.names.some((n) => n.startsWith(word))).map((c) => ({
+        label: `/${c.names[0]}`,
+        cat: `${c.hint} · /${c.names.slice(1).join(' /')}`,
+        right: '',
+        keep: true,
+        take: () => {
+          findInput.value = `/${c.names[0]} `;
+          foundAt = 0;
+          findShow();
+        },
+      }));
+    };
+    const findShow = () => {
+      const text = findInput.value.trimStart();
+      if (text.startsWith('/')) {
+        findRows = commandRows(text);
+        foundAt = Math.min(foundAt, Math.max(0, findRows.length - 1));
+        const q = fold((/^\/\S*\s+(.*)$/.exec(text)?.[1] ?? '').trim());
+        const mark = (name) => {
+          const at = q ? fold(name).indexOf(q) : -1;
+          return at < 0 ? hudText(name) : `${hudText(name.slice(0, at))}<b>${hudText(name.slice(at, at + q.length))}</b>${hudText(name.slice(at + q.length))}`;
+        };
+        const first = Math.max(0, Math.min(foundAt - FIND_SHOW + 2, findRows.length - FIND_SHOW - 4)); // (a longer list scrolls with the choice)
+        findList.innerHTML = findRows.length
+          ? findRows.slice(first, first + FIND_SHOW + 4).map((r, j) => `<div class="${first + j === foundAt ? 'sel' : ''}" data-i="${first + j}"><span>${r.sw ? `<em class="sw" style="background:${hudText(r.sw)}"></em>` : ''}${mark(r.label)}${r.cat ? ` <i>${hudText(r.cat)}</i>` : ''}</span><span>${hudText(r.right)}</span></div>`).join('')
+          : '<div><span>no such command or scene</span><span></span></div>';
+        return;
+      }
+      findRows = null;
+      const q = fold(findInput.value.trim());
+      found = [];
+      if (q) {
+        const hits = [];
+        const shown = new Set(owners.map((w) => w.obj.id));
+        for (const o of allObjects()) {
+          if (!o.mesh.positions.length || !shown.has(o.id)) continue;
+          let r = findRank(fold(o.name ?? o.id), q);
+          // the category: a word of it (or all of it) counts as a word start of the name, so "planet" lists the nearest planets
+          const c = categoryOf(o);
+          if (c && (r < 0 || r > 2)) {
+            const rc = findRank(fold(c), q);
+            if (rc >= 0 && rc <= 3) r = r < 0 ? Math.max(2, rc) : Math.min(r, Math.max(2, rc));
+          }
+          if (r >= 0) hits.push([r, o]);
+        }
+        // the constellation figures, by their Latin and English names: taking one turns the view to its middle
+        if (skyShow.iau)
+          for (const f of skyFigures) {
+            const rc = findRank('constellation', q);
+            const r = Math.min(...[f.name, f.en].filter(Boolean).map((n) => findRank(fold(n), q)).map((x) => (x < 0 ? 99 : x)), rc >= 0 && rc <= 3 ? Math.max(2, rc) : 99);
+            if (r < 99) hits.push([r, { id: `figure:${f.id}:${f.name}`, name: `${f.name} (constellation)`, figure: f }]);
+          }
+        const best = hits.length > 400 ? hits.filter((h) => h[0] <= 2).concat(hits.filter((h) => h[0] > 2).slice(0, 400)) : hits;
+        found = best.map(([r, o]) => [r, findDist(o), o]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).slice(0, FIND_SHOW).map(([, d, o]) => ({ o, d }));
+      }
+      foundAt = Math.min(foundAt, Math.max(0, found.length - 1));
+      const star = space() || (allObjects().length >= 100 && allObjects().some((o) => o.name === 'Sun')); // (a star map: light years)
+      const fmt = (d) => (star ? (d >= 1e6 ? `${(d / 1e6).toFixed(1)} Mly` : d >= 1e3 ? `${(d / 1e3).toFixed(1)} kly` : d >= 0.05 ? `${d.toFixed(1)} ly` : lyText(d)) : d.toFixed(1)); // (inside a star system: AU or km)
+      const mark = (name) => {
+        const at = fold(name).indexOf(q);
+        return at < 0 ? hudText(name) : `${hudText(name.slice(0, at))}<b>${hudText(name.slice(at, at + q.length))}</b>${hudText(name.slice(at + q.length))}`;
+      };
+      findList.innerHTML = found.map((f, i) => `<div class="${i === foundAt ? 'sel' : ''}" data-i="${i}"><span>${mark(String(f.o.name ?? f.o.id))}${f.o.figure ? '' : (() => { const c = categoryOf(f.o); return c ? ` <i>${mark(c)}</i>` : ''; })()}</span><span>${fmt(f.d)}</span></div>`).join('');
+    };
+    // inEdit: Shift+Enter, the Enter box in the edit mode too (there Enter itself builds / cuts / turns)
+    const openFind = (inEdit = false) => {
+      if ((editing && !inEdit) || posing || xf || vr) return;
+      findBox.hidden = false;
+      findInput.value = '';
+      foundAt = 0;
+      findShow();
+      findInput.focus();
+    };
+    const closeFind = () => {
+      findBox.hidden = true;
+      findInput.blur();
+      findList.blur();
+      lastFrame = performance.now(); // (the held-still time is not flown afterwards)
+      redraw();
+    };
+    // a found object becomes the target (as Tab); a found constellation figure: the view turns to its middle, nothing is targeted
+    const takeFound = (o) => {
+      if (o.figure) {
+        letGo();
+        const e = eyeNow(), d = vsub(o.figure.centre, e);
+        return lookFrom(e, (Math.atan2(d[0], -d[2]) * 180) / Math.PI, (-Math.asin(d[1] / Math.hypot(...d)) * 180) / Math.PI); // (pitch > 0 looks down)
+      }
+      locked = o.id;
+      tabRound = null;
+      lookAt(o);
+    };
+    const findTake = (i = foundAt) => {
+      if (findRows) {
+        const r = findRows[i];
+        if (!r) return;
+        if (r.keep) return r.take(); // (a command name: the box stays, its list opens)
+        closeFind();
+        return r.take();
+      }
+      const f = found[i];
+      closeFind();
+      if (f) takeFound(f.o);
+    };
+    findInput.addEventListener('input', () => ((foundAt = 0), findShow()));
+    // The box's keys (findHooks.key, the window's first capture listener while the box is open): from the input, from the list
+    // when it has the focus, and from the pad (keys sent to the document). Arrows / Tab move the choice, Enter takes it, Esc
+    // closes; in the list a typed letter or Backspace goes back into the input. Everything else stops here: the scene feels nothing.
+    const findStep = (d) => {
+      const n = Math.max(1, (findRows ?? found).length);
+      foundAt = (foundAt + d + n) % n;
+      findShow();
+      findList.querySelector('.sel')?.scrollIntoView?.({ block: 'nearest' });
+    };
+    const findType = (edit) => {
+      findInput.focus();
+      findInput.value = edit(findInput.value);
+      findInput.setSelectionRange(findInput.value.length, findInput.value.length);
+      foundAt = 0;
+      findShow();
+    };
+    findHooks.open = () => !findBox.hidden;
+    findHooks.key = (e) => {
+      const t = e.target;
+      if (t !== findInput && t !== findList && t !== document && t !== document.body && !(t instanceof HTMLButtonElement)) return; // (another field)
+      e.stopImmediatePropagation(); // nothing behind the box hears it
+      if (e.ctrlKey || e.metaKey || e.altKey) return; // (copy, paste… in the input)
+      const k = e.key;
+      if (t === findSlashEl) {
+        // the / button has the focus: Enter / Space put the /, → (or a letter, Backspace) back to the input, Esc closes
+        e.preventDefault();
+        if (k === 'Enter' || k === ' ') return findSlashPut();
+        if (k === 'Escape') return closeFind();
+        if (k === 'ArrowRight' || k === 'Tab') return void (findInput.focus(), findInput.setSelectionRange(0, 0));
+        if (k === 'Backspace') return findType((v) => v.slice(0, -1));
+        if (k.length === 1) return findType((v) => v + k);
+        return;
+      }
+      if (t === findInput && k === 'ArrowLeft' && !e.shiftKey && findInput.selectionStart === 0 && findInput.selectionEnd === 0)
+        return void (e.preventDefault(), findSlashEl.focus()); // ← at the start of the input: the / button
+      if (k === 'Escape') return void (e.preventDefault(), closeFind());
+      if (k === 'Enter') return void (e.preventDefault(), findTake());
+      if (k === 'ArrowDown' || (k === 'Tab' && !e.shiftKey)) return void (e.preventDefault(), findStep(1));
+      if (k === 'ArrowUp' || (k === 'Tab' && e.shiftKey)) return void (e.preventDefault(), findStep(-1));
+      if (t === findInput) return; // typing: the letter goes into the input
+      e.preventDefault();
+      if (t !== findList) return; // a pad button (W, M, Q…): nothing while the box is open
+      if (k === 'Home' || k === 'End') return void ((foundAt = k === 'Home' ? 0 : Math.max(0, (findRows ?? found).length - 1)), findStep(0));
+      if (k === 'Backspace') return findType((v) => v.slice(0, -1));
+      if (k.length === 1) return findType((v) => v + k);
+    };
+    // a tap (or wheel) outside the box: the scene does not get it, the box closes; the pad's buttons still work (they send keys)
+    findHooks.outside = (e) => {
+      const t = e.target;
+      if (t instanceof Node && (findBox.contains(t) || t.closest?.('#pad, #enterBtn, #gameHud'))) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (e.type === 'pointerdown') closeFind();
+    };
+    findInput.addEventListener('keyup', (e) => e.stopPropagation());
+    // the focus may go from the input to the list and back; it leaving the box closes it
+    const findBlur = () => setTimeout(() => !findBox.hidden && !findBox.contains(document.activeElement) && closeFind(), 150);
+    findInput.addEventListener('blur', findBlur);
+    findList.addEventListener('blur', findBlur);
+    findList.addEventListener('keyup', (e) => e.stopPropagation());
+    // a row: a click takes it; on the phone (the app) the first tap chooses it and gives the list the focus (the keyboard goes
+    // away, the arrows and Enter of the list work), a tap on the chosen row takes it
+    findList.addEventListener('pointerdown', (e) => {
+      const row = e.target.closest('[data-i]');
+      if (!row) return; // (the list itself: it takes the focus)
+      e.preventDefault();
+      const i = Number(row.dataset.i);
+      if (document.body.classList.contains('pwa') && i !== foundAt) {
+        foundAt = i;
+        findShow();
+        return findList.focus({ preventScroll: true });
+      }
+      findTake(i);
+    });
+    // the / button inside the input: a command from the start (again: the commands from the start); the input keeps (gets) the focus
+    const findSlashEl = document.getElementById('findSlash');
+    const findSlashPut = () => findType((v) => (v.trimStart().startsWith('/') ? '/' : `/${v.trimStart()}`));
+    findSlashEl.addEventListener('pointerdown', (e) => (e.preventDefault(), findSlashPut()));
+    findSlashEl.addEventListener('blur', findBlur);
+
+    const travelTo = () => {
+      const under = hitObj();
+      const current = lockedObject();
+      if (current) {
+        if (under) locked = under.id; // another object: target that one instead
+        return lookAt(lockedObject() ?? current); // the same object or empty space: back onto the target
+      }
+      let o = under;
+      if (!o) {
+        // nothing under the cross (too close to a model, or inside one): target the nearest object
+        const eye = eyeNow();
+        let best = null;
+        for (const { obj } of owners) {
+          if (!obj.mesh.positions.length) continue;
+          const b = ballOf(obj);
+          const gap = Math.hypot(...b.center.map((c, i) => c - eye[i])) - b.radius;
+          if (!best || gap < best.gap) best = { gap, obj };
+        }
+        o = best?.obj;
+      }
+      if (!o) return;
+      locked = o.id;
+      lookAt(o);
+    };
+
+    // The HEXAW kernel (WebAssembly written in HEXAW) does the picking once it has started;
+    // until then, and without WebAssembly, the plain JavaScript pick() answers.
+    let kernel = null;
+    initKernel().then(
+      (k) => {
+        kernel = k;
+        pickEl.textContent = 'hexaw';
+        redraw();
+      },
+      () => (pickEl.textContent = 'js'),
+    );
+
+    // ---- The picking of a big scene (PICK_ASYNC_FACES faces and up, not while editing or placing) runs in a Web Worker, so a new
+    // scene (copied into the kernel there, triangulated) never stalls a frame: the main thread sends the merged scene when it changes
+    // and the pointer's ray every frame (only one question in flight, the newest wins), and uses the latest answer. An answer made for
+    // an older scene still counts for an object whose mesh has not changed since (its face is moved to where it is now). Every error
+    // of the worker is caught and kept (__3draft.picker(), the pick label shows ⚠ and the count; the console has the details); a
+    // worker that dies or hangs is restarted (three times), and without a worker the picking stays on the main thread as before.
+    const PICK_ASYNC_FACES = 4000;
+    let kernelFull = false;
+    const PICK_HANG_MS = 5000;
+    const ENGINE_URL = new URL('./engine/42d8bbd1bf71/index.js', import.meta.url).href;
+    const PICK_WORKER_SRC = `
+      let api = null, kernel = null, mesh = null, ver = -1;
+      const ready = import(ENGINE_URL).then(async (m) => {
+        api = m;
+        try { kernel = await m.initKernel(); } catch (err) { postMessage({ type: 'error', where: 'kernel', message: String(err && err.message || err) }); }
+        postMessage({ type: 'ready', kernel: Boolean(kernel) });
+      });
+      const ask = (cam, x, y, cull) => (kernel ? kernel.pick(mesh, cam, x, y, { cull }) : api.pick(mesh, cam, x, y, { cull }));
+      onmessage = async (e) => {
+        const d = e.data;
+        try {
+          await ready;
+          if (d.type === 'scene') {
+            const positions = new Array(d.pos.length / 3);
+            for (let i = 0; i < positions.length; i++) positions[i] = [d.pos[3 * i], d.pos[3 * i + 1], d.pos[3 * i + 2]];
+            const faces = new Array(d.start.length - 1);
+            for (let f = 0; f < faces.length; f++) faces[f] = { v: Array.from(d.verts.subarray(d.start[f], d.start[f + 1])) };
+            mesh = { positions, faces };
+            ver = d.ver;
+            const t = performance.now();
+            if (d.cam) ask(d.cam, 0, 0, true); // copies the scene into the kernel now, not at the first question
+            postMessage({ type: 'scene', ver, ms: performance.now() - t });
+          } else if (d.type === 'pick') {
+            const t = performance.now();
+            const hit = mesh && d.ver === ver ? ask(d.cam, d.x, d.y, d.cull) : null;
+            postMessage({ type: 'hit', ver, key: d.key, hit, ms: performance.now() - t });
+          }
+        } catch (err) {
+          postMessage({ type: 'error', where: d && d.type, key: d && d.key, ver, message: String(err && err.message || err), stack: err && err.stack });
+        }
+      };`;
+    const picker = { worker: null, ready: false, failed: false, busy: 0, sent: null, sentEditing: null, ver: 0, owners: new Map(), want: null, sentKey: '', last: null, errors: [], restarts: 0, ms: 0, sceneMs: 0, picks: 0 };
+    const pickError = (where, message, stack) => {
+      picker.errors.push({ at: new Date().toISOString(), where, message });
+      if (picker.errors.length > 20) picker.errors.shift();
+      console.warn(`[pick worker] ${where}: ${message}`, stack ?? '');
+      pickEl.textContent = `${kernel ? 'hexaw' : 'js'}·worker ⚠${picker.errors.length}`;
+      pickEl.title = `the picking worker: ${where}: ${message}`;
+    };
+    const stopPicker = (why) => {
+      picker.worker?.terminate();
+      Object.assign(picker, { worker: null, ready: false, busy: 0, sent: null, sentEditing: null, sentKey: '', last: null });
+      if (picker.restarts++ < 3) setTimeout(startPicker, 1000 * picker.restarts);
+      else ((picker.failed = true), pickError('stopped', `${why}; picking is back on the main thread`));
+      redraw();
+    };
+    const startPicker = () => {
+      let w;
+      try {
+        const url = URL.createObjectURL(new Blob([`const ENGINE_URL = ${JSON.stringify(ENGINE_URL)};\n${PICK_WORKER_SRC}`], { type: 'text/javascript' }));
+        w = new Worker(url, { type: 'module' });
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        picker.failed = true;
+        return pickError('start', String(err?.message ?? err));
+      }
+      picker.worker = w;
+      w.onerror = (e) => {
+        e.preventDefault();
+        pickError('crash', e.message || 'the worker failed (could not load the engine?)');
+        stopPicker('the worker crashed');
+      };
+      w.onmessageerror = () => pickError('message', 'a message could not be read');
+      w.onmessage = ({ data: d }) => {
+        if (d.type === 'ready') {
+          picker.ready = true;
+          pickEl.textContent = `${d.kernel ? 'hexaw' : 'js'}·worker${picker.errors.length ? ` ⚠${picker.errors.length}` : ''}`;
+          return redraw();
+        }
+        if (d.type === 'scene') return void (picker.sceneMs = d.ms);
+        if (d.type === 'error') {
+          if (d.where === 'pick') picker.busy = 0;
+          pickError(d.where, d.message, d.stack);
+          return d.where === 'pick' && sendPick();
+        }
+        if (d.type !== 'hit') return;
+        picker.busy = 0;
+        picker.ms = d.ms;
+        picker.picks++;
+        const before = picker.last;
+        picker.last = { ver: d.ver, hit: d.hit };
+        const same = before && before.ver === d.ver && (before.hit?.face ?? -1) === (d.hit?.face ?? -1) && String(before.hit?.point) === String(d.hit?.point);
+        if (!same) redraw();
+        sendPick();
+      };
+    };
+    const sendPick = () => {
+      const q = picker.want;
+      if (!q || !picker.worker || picker.busy || q.key === picker.sentKey) return;
+      picker.busy = performance.now();
+      picker.sentKey = q.key;
+      picker.worker.postMessage({ type: 'pick', ...q });
+    };
+    // the hit for the pointer from the worker (null while the first answer is on its way)
+    const asyncPick = (cam, x, y, cull) => {
+      if (picker.busy && performance.now() - picker.busy > PICK_HANG_MS) {
+        pickError('hang', `no answer in ${PICK_HANG_MS} ms`);
+        stopPicker('the worker did not answer');
+        return null;
+      }
+      if (picker.sent !== pickTarget().mesh) {
+        // the merged scene (what may be aimed at), flat, handed over (transferred) to the worker
+        const { mesh: ps, map } = pickTarget();
+        const nv = ps.positions.length;
+        const pos = new Float64Array(nv * 3);
+        ps.positions.forEach((q, i) => ((pos[3 * i] = q[0]), (pos[3 * i + 1] = q[1]), (pos[3 * i + 2] = q[2])));
+        const start = new Int32Array(ps.faces.length + 1);
+        let total = 0;
+        ps.faces.forEach((f, i) => ((start[i] = total), (total += f.v.length)));
+        start[ps.faces.length] = total;
+        const verts = new Int32Array(total);
+        ps.faces.forEach((f, i) => verts.set(f.v, start[i]));
+        picker.ver++;
+        picker.owners.set(picker.ver, { map, list: owners.map((w) => ({ id: w.obj.id, mesh: w.obj.mesh, start: w.start, end: w.end })) });
+        for (const v of picker.owners.keys()) if (v < picker.ver - 4) picker.owners.delete(v);
+        picker.worker.postMessage({ type: 'scene', ver: picker.ver, pos, start, verts, cam: { ...cam } }, [pos.buffer, start.buffer, verts.buffer]);
+        picker.sent = ps;
+      }
+      const c = { name: cam.name, eye: cam.eye, f: cam.f, r: cam.r, u: cam.u, ortho: cam.ortho, k: cam.k, size: cam.size };
+      picker.want = { ver: picker.ver, cam: c, x, y, cull, key: `${picker.ver}|${x}|${y}|${cull}|${c.eye}|${c.f}|${c.k}` };
+      sendPick();
+      const L = picker.last;
+      if (!L?.hit) return null;
+      const then = picker.owners.get(L.ver);
+      if (!then) return null;
+      const face = then.map ? then.map[L.hit.face] : L.hit.face; // a face of that version's scene
+      if (L.ver === picker.ver) return { ...L.hit, face };
+      // an answer for an older scene: still good for an object whose mesh is the same; its faces now start elsewhere
+      const old = then.list.find((w) => face >= w.start && face < w.end);
+      const now = old && owners.find((w) => w.obj.id === old.id && w.obj.mesh === old.mesh);
+      return now ? { ...L.hit, face: now.start + (face - old.start) } : null;
+    };
+    if (typeof Worker !== 'undefined' && !new URLSearchParams(location.search).has('nopickworker')) startPicker();
+
+    let shiftOn = false; // the Shift button of the touch pad (sticky)
+    // ---- Screens: a material with an `url` shows that page on every four-cornered face made of it. The page is an iframe in a DOM layer
+    // over the picture, warped onto the face with a CSS matrix3d (a perspective map of the face's four corners). It is not part of the 3D
+    // picture: no depth against other objects, no light, and not in a VR view. Faces seen from behind or behind the eye are hidden.
+    const screensEl = document.getElementById('screens');
+    const screenFrames = new Map(); // key -> { el, url, poly, info }
+    let screenCtl = null; // a screen the page controls: { key }
+    const netGrp = document.getElementById('netGrp');
+    const netOff = document.getElementById('netOff');
+    const netUrl = document.getElementById('netUrl');
+    const screenOff = new Set(); // screens turned off (their keys)
+    const inPoly = (poly, x, y) => {
+      let inside = false;
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const [xi, yi] = poly[i];
+        const [xj, yj] = poly[j];
+        if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+      }
+      return inside;
+    };
+    const exitScreen = () => {
+      if (!screenCtl) return;
+      screenCtl = null;
+      netGrp.hidden = true;
+      if (document.activeElement instanceof HTMLIFrameElement) document.activeElement.blur();
+      stage.focus();
+      redraw();
+    };
+    const enterScreen = (x, y) => {
+      for (const [key, rec] of screenFrames) {
+        if (!rec.poly || !rec.info || !inPoly(rec.poly, x, y)) continue;
+        screenCtl = { key };
+        showNet(rec);
+        redraw();
+        return true;
+      }
+      return false;
+    };
+    const showNet = (rec) => {
+      netGrp.hidden = false;
+      netUrl.href = rec.url;
+      netUrl.textContent = rec.url;
+      const off = screenOff.has(screenCtl.key);
+      netOff.classList.toggle('on', !off);
+      netOff.lastChild.textContent = off ? 'off' : 'on';
+    };
+    document.getElementById('netExit').addEventListener('click', exitScreen);
+    netOff.addEventListener('click', () => {
+      if (!screenCtl) return;
+      if (screenOff.has(screenCtl.key)) screenOff.delete(screenCtl.key);
+      else screenOff.add(screenCtl.key);
+      showNet(screenFrames.get(screenCtl.key) ?? { url: '' });
+      redraw();
+    });
+    // while a page has the control, a press anywhere outside it hands the control back (and does nothing else)
+    // the car on a trackpad: a two-finger swipe anywhere on the page (not only over the 3D view; not over a list or a text box):
+    // sideways the wheel (fingers to the right: right), up / down the throttle (fingers up: more, with natural scrolling)
+    const MOMENTUM_RUN = 4;
+    const padRun = { x: 0, y: 0, lx: 0, ly: 0 };
+    window.addEventListener('wheel', (e) => {
+      if (!drive() || e.ctrlKey || e.target.closest?.('select, input, textarea, #side, #palette')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+      // A Mac trackpad keeps sending wheel events after the fingers are lifted (the momentum, a smoothly shrinking delta): those
+      // are not the hand, so after a run of MOMENTUM_RUN ever smaller deltas on an axis the axis is taken as let go.
+      const ax = Math.abs(e.deltaX), ay = Math.abs(e.deltaY);
+      padRun.x = ax && ax < padRun.lx ? padRun.x + 1 : 0;
+      padRun.y = ay && ay < padRun.ly ? padRun.y + 1 : 0;
+      padRun.lx = ax;
+      padRun.ly = ay;
+      if (e.deltaX && padRun.x < MOMENTUM_RUN) steerInput((-e.deltaX * unit * steerGain()) / carTune.steer);
+      if (e.deltaY && padRun.y < MOMENTUM_RUN) gasInput((e.deltaY * unit) / carTune.gas);
+      driveGrp?.classList.add('in'); // (a flash on the gauges: the input arrived)
+      clearTimeout(driveGrp?._in);
+      if (driveGrp) driveGrp._in = setTimeout(() => driveGrp.classList.remove('in'), 120);
+    }, { capture: true, passive: false });
+    // the car on a touch screen: two fingers; their mean move sideways turns the wheel, up / down sets the throttle
+    const fingers = new Map();
+    let fingerMid = null;
+    const midOf = () => {
+      const v = [...fingers.values()];
+      return [v.reduce((a, q) => a + q[0], 0) / v.length, v.reduce((a, q) => a + q[1], 0) / v.length];
+    };
+    stage.addEventListener('pointerdown', (e) => {
+      if (e.pointerType !== 'touch' || !drive()) return;
+      fingers.set(e.pointerId, [e.clientX, e.clientY]);
+      if (fingers.size >= 2) {
+        fingerMid = midOf();
+        if (car) car.touchHold = true;
+        e.stopImmediatePropagation();
+        e.preventDefault();
+      }
+    }, true);
+    stage.addEventListener('pointermove', (e) => {
+      if (!fingers.has(e.pointerId)) return;
+      fingers.set(e.pointerId, [e.clientX, e.clientY]);
+      if (fingers.size < 2 || !fingerMid) return;
+      const m = midOf();
+      steerInput(((m[0] - fingerMid[0]) * CAR_TOUCH * steerGain()) / carTune.steer);
+      gasInput((-(m[1] - fingerMid[1]) * CAR_TOUCH) / carTune.gas);
+      fingerMid = m;
+      e.stopImmediatePropagation();
+      e.preventDefault();
+    }, true);
+    const fingerUp = (e) => {
+      if (!fingers.delete(e.pointerId)) return;
+      if (fingers.size < 2) {
+        fingerMid = null;
+        if (car) car.touchHold = false; // the wheel goes back to the middle
+      }
+    };
+    stage.addEventListener('pointerup', fingerUp, true);
+    stage.addEventListener('pointercancel', fingerUp, true);
+    stage.addEventListener('pointerdown', (e) => {
+      if (!screenCtl) return;
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      exitScreen();
+    }, true);
+    window.addEventListener('keydown', (e) => e.key === 'Escape' && screenCtl && exitScreen(), true);
+    stage.addEventListener('dblclick', (e) => {
+      if (screenCtl || !drawing) return;
+      if (enterScreen(e.clientX - drawing.left, e.clientY - drawing.top)) e.stopImmediatePropagation();
+    }, true);
+    // the address of the player of a scene screen: this page with ?show=<the scene file> (and the same backend)
+    const showUrl = (file) => {
+      try {
+        const u = new URL(location.pathname, location.href);
+        u.searchParams.set('show', new URL(file, location.href).href);
+        if (ui.render.mode === 'gpu' && ui.render.kind === 'webgl2') u.searchParams.set('gl', ''); // (the same backend)
+        return u.href;
+      } catch {
+        return undefined;
+      }
+    };
+    // ---- Scene screens on the GPU: a material's `scene` (a 3Draft scene file) is played on its four-cornered faces as a texture.
+    // Each scene file gets a small WebGL2 renderer on a canvas of its own (not in the page); every frame it draws the scene turning
+    // round its middle, and the main renderer copies that canvas onto the faces (`screens`), depth tested, so what stands in front
+    // hides it, and it shows in VR too. A scene used on several faces is drawn once.
+    const SCREEN_PX = 640;
+    const sceneSpots = new Map(); // absolute address -> { canvas, gl, mesh, palette, fit, yaw, ready, error }
+    const sceneSpot = (file) => {
+      let addr;
+      try {
+        addr = new URL(file, location.href).href;
+      } catch {
+        return null;
+      }
+      if (!/^https?:/.test(addr)) return null;
+      let spot = sceneSpots.get(addr);
+      if (spot) return spot;
+      const canvas = document.createElement('canvas');
+      spot = { canvas, gl: null, mesh: null, palette: undefined, fit: null, yaw: 0, ready: false, error: null, used: 0 };
+      sceneSpots.set(addr, spot);
+      Promise.all([createGl(canvas), fetch(addr).then((r) => (r.ok ? r.json() : Promise.reject(new Error(`${r.status} ${r.statusText}`))))])
+        .then(([g, data]) => {
+          const meshes = (data.objects ?? []).filter((o) => o.mesh?.positions).map((o) => o.mesh);
+          spot.gl = g;
+          spot.mesh = merge(...meshes);
+          spot.palette = Object.fromEntries((data.palette ?? []).map(({ name, ...m }) => [name, m]));
+          const b = bounds(spot.mesh);
+          spot.fit = { center: b.center, radius: Math.max(b.radius * 0.7, 1e-3) };
+          spot.ready = true;
+          redraw();
+        })
+        .catch((e) => ((spot.error = e.message), sceneNote(`scene screen ${file}: ${e.message}`)));
+      return spot;
+    };
+    // ---- Image screens: a material's `image` (a .png / .jpg / .webp / .gif / .avif / .svg address) is laid on its four-cornered
+    // faces as a texture, like a scene screen (depth tested, in VR too), filling the face (cut to its shape, not stretched). The
+    // picture is read with fetch, so its server must allow it (CORS: the Spider site's own files and the Blob store do); when it
+    // does not, the desktop shows it as a page screen (an iframe) instead.
+    const imageSpots = new Map(); // absolute address -> { bitmap, ready, error }
+    const imageSpot = (file) => {
+      let addr;
+      try {
+        addr = new URL(file, location.href).href;
+      } catch {
+        return null;
+      }
+      if (!/^https?:/.test(addr)) return null;
+      let spot = imageSpots.get(addr);
+      if (spot) return spot;
+      spot = { bitmap: null, ready: false, error: null };
+      imageSpots.set(addr, spot);
+      fetch(addr, { mode: 'cors' })
+        .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(`${r.status} ${r.statusText}`))))
+        .then((blob) => createImageBitmap(blob))
+        .then((bm) => ((spot.bitmap = bm), (spot.ready = true), redraw()))
+        .catch((e) => ((spot.error = e.message || 'not allowed (CORS)'), sceneNote(`image screen ${file}: ${spot.error}; shown as a page instead`), redraw()));
+      return spot;
+    };
+    const imageFailed = (file) => {
+      try {
+        return Boolean(imageSpots.get(new URL(file, location.href).href)?.error);
+      } catch {
+        return true;
+      }
+    };
+    // the corners of a four-cornered face as the screen wants them: top left, top right, bottom right, bottom left, seen from its
+    // front (the side its winding faces; up is the world up, the face's own up when it lies flat), and that side's normal
+    const screenCorners = (P) => {
+      const c = [0, 1, 2].map((a) => (P[0][a] + P[1][a] + P[2][a] + P[3][a]) / 4);
+      let n = faceNormal(P);
+      const nl = Math.hypot(...n) || 1;
+      n = n.map((x) => x / nl);
+      let up = [0, 1, 0];
+      if (Math.abs(n[1]) > 0.9) up = [0, 0, -1];
+      const rt = [up[1] * n[2] - up[2] * n[1], up[2] * n[0] - up[0] * n[2], up[0] * n[1] - up[1] * n[0]];
+      const uv = P.map((p) => [vdot(vsub(p, c), rt), vdot(vsub(p, c), up)]);
+      const pick4 = (f) => uv.reduce((best, q, i) => (f(q) < f(uv[best]) ? i : best), 0);
+      const idx = [pick4((q) => q[0] - q[1]), pick4((q) => -(q[0] + q[1])), pick4((q) => -(q[0] - q[1])), pick4((q) => q[0] + q[1])];
+      return { order: new Set(idx).size === 4 ? idx : [0, 1, 2, 3], n, c };
+    };
+    // the faces that can be screens (a page, a picture, a scene on a face): found once per scene and palette, not every frame
+    let screenList = { scene: null, sig: '', list: [] };
+    const screenFaceIdx = () => {
+      const pal = paletteMap;
+      const sig = Object.entries(pal ?? {}).filter(([, m]) => m && (m.url || m.image || m.scene)).map(([k, m]) => `${k}:${m.url ?? ''}:${m.image ?? ''}:${m.scene ?? ''}`).join('|');
+      if (screenList.scene === scene && screenList.sig === sig) return screenList.list;
+      const list = [];
+      if (sig)
+        scene.faces.forEach((f, fi) => {
+          const m = f.mat !== undefined ? pal[f.mat] : undefined;
+          if (m && (m.url || m.image || m.scene) && f.v.length === 4) list.push(fi);
+        });
+      screenList = { scene, sig, list };
+      return list;
+    };
+    let screenClock = performance.now();
+    const sceneScreens = () => {
+      if (SHOW || !(ui.render.mode === 'gpu' && gpu) || !gcam) return undefined;
+      const now = performance.now();
+      const dt = Math.min(0.1, (now - screenClock) / 1000);
+      screenClock = now;
+      const out = [];
+      const drawn = new Set();
+      const pal = paletteMap;
+      let pages = 0;
+      screenFaceIdx().forEach((fi) => {
+        const face = scene.faces[fi];
+        const m = face.mat !== undefined ? pal[face.mat] : undefined;
+        if (m?.url && face.v.length === 4) {
+          // a page screen: the same faces drawScreens gives an iframe (the first 6), here a hole for it in the canvas
+          if (++pages > 6) return;
+          const o = owner(fi);
+          if (screenOff.has(screenKey(fi, o))) return;
+          const P = face.v.map((k) => scene.positions[k]);
+          const { order, n, c } = screenCorners(P);
+          if (vdot(n, vsub(gcam.eye, c)) <= 0 || P.some((p) => project(gcam, p).depth <= 0.05)) return;
+          const eps = 0.002 * Math.hypot(...vsub(P[order[0]], P[order[2]]));
+          out.push({ corners: order.map((i) => P[i].map((x, k) => x + n[k] * eps)), hole: true });
+          return;
+        }
+        if (m?.image && face.v.length === 4 && out.length < 8) {
+          const img = imageSpot(m.image);
+          if (!img?.ready) return;
+          const P = face.v.map((k) => scene.positions[k]);
+          const { order, n, c } = screenCorners(P);
+          if (vdot(n, vsub(gcam.eye, c)) <= 0) return; // seen from behind
+          const dist = (a2, b2) => Math.hypot(...vsub(P[a2], P[b2]));
+          const fa = dist(order[0], order[1]) / Math.max(1e-9, dist(order[0], order[3])), ia = img.bitmap.width / Math.max(1, img.bitmap.height);
+          const eps = 0.002 * Math.hypot(...vsub(P[order[0]], P[order[2]]));
+          // (the face's shape cut out of the middle of the picture)
+          const uv = fa >= ia ? [0, 0.5 - (0.5 * ia) / fa, 1, 0.5 + (0.5 * ia) / fa] : [0.5 - (0.5 * fa) / ia, 0, 0.5 + (0.5 * fa) / ia, 1];
+          out.push({ corners: order.map((i) => P[i].map((x, k) => x + n[k] * eps)), source: img.bitmap, uv });
+          return;
+        }
+        const file = m?.scene;
+        if (!file || face.v.length !== 4 || out.length >= 8) return;
+        const spot = sceneSpot(file);
+        if (!spot?.ready) return;
+        const o = owner(fi);
+        const P = face.v.map((k) => scene.positions[k]);
+        const { order, n, c } = screenCorners(P);
+        if (vdot(n, vsub(gcam.eye, c)) <= 0) return; // seen from behind
+        const dist = (a, b) => Math.hypot(...vsub(P[a], P[b]));
+        const aspect = dist(order[0], order[1]) / Math.max(1e-9, dist(order[0], order[3]));
+        const eps = 0.002 * Math.hypot(...vsub(P[order[0]], P[order[2]])); // a hair in front of the face
+        const corners = order.map((i) => P[i].map((x, k) => x + n[k] * eps));
+        if (!drawn.has(spot)) {
+          // the picture is square; a wide face shows its middle band, so the scene is framed for that band
+          drawn.add(spot);
+          if (!ui.view.frozen) spot.yaw += dt * SHOW_SPIN;
+          spot.gl.render(spot.mesh, orbit_({ yaw: spot.yaw, pitch: 0.25 }), {
+            size: SCREEN_PX, dpr: 1, palette: spot.palette, smooth: 40, studio: true, background: [0.02, 0.02, 0.03],
+            fit: { center: spot.fit.center, radius: spot.fit.radius * Math.max(1, aspect) },
+          });
+          spot.aspect = aspect;
+        }
+        const a = spot.aspect;
+        const uv = a >= 1 ? [0, 0.5 - 0.5 / a, 1, 0.5 + 0.5 / a] : [0.5 - 0.5 * a, 0, 0.5 + 0.5 * a, 1];
+        out.push({ corners, source: spot.canvas, uv });
+      });
+      if (out.some((x) => !x.hole)) redraw(); // a scene turns: the next frame comes
+      return out;
+    };
+    const screenKey = (fi, o) => `${o?.id ?? ''}:${fi - (owners.find((w) => w.obj === o)?.start ?? 0)}`;
+    const homography = (q, w, h) => {
+      // maps (0,0) (w,0) (w,h) (0,h) onto the four points q (x, y): the 8 unknowns of a projective map, by Gaussian elimination
+      const src = [[0, 0], [w, 0], [w, h], [0, h]];
+      const M = [];
+      src.forEach(([x, y], i) => {
+        const [u, v] = q[i];
+        M.push([x, y, 1, 0, 0, 0, -u * x, -u * y, u], [0, 0, 0, x, y, 1, -v * x, -v * y, v]);
+      });
+      for (let c = 0; c < 8; c++) {
+        let p = c;
+        for (let r = c + 1; r < 8; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+        [M[c], M[p]] = [M[p], M[c]];
+        if (Math.abs(M[c][c]) < 1e-12) return null;
+        for (let r = 0; r < 8; r++) {
+          if (r === c) continue;
+          const f = M[r][c] / M[c][c];
+          for (let k = c; k < 9; k++) M[r][k] -= f * M[c][k];
+        }
+      }
+      const [a, b, c, d, e, f, g, hh] = M.map((row, i) => row[8] / row[i]);
+      return `matrix3d(${a},${d},0,${g},${b},${e},0,${hh},0,0,1,0,${c},${f},0,1)`;
+    };
+    const drawScreens = (size) => {
+      const wanted = new Set();
+      if (gcam) {
+        const pal = paletteMap;
+        let used = 0;
+        screenFaceIdx().forEach((fi) => {
+          const face = scene.faces[fi];
+          const mat = face.mat !== undefined ? pal[face.mat] : undefined;
+          // a scene screen is drawn by the GPU (sceneScreens); in the SVG view it falls back to this viewer as a player in the iframe
+          const gpuOn = !SHOW && ui.render.mode === 'gpu' && gpu;
+          const url = mat?.url ?? (mat?.image && (!gpuOn || imageFailed(mat.image)) ? mat.image : undefined) ?? (mat?.scene && !gpuOn ? showUrl(mat.scene) : undefined);
+          if (!url || face.v.length !== 4 || used >= 6) return;
+          const o = owner(fi);
+          const P = face.v.map((k) => scene.positions[k]);
+          const c = [0, 1, 2].map((a) => (P[0][a] + P[1][a] + P[2][a] + P[3][a]) / 4);
+          let n = faceNormal(P);
+          const nl = Math.hypot(...n) || 1;
+          n = n.map((x) => x / nl);
+          // the side it faces is its winding's (faces go counterclockwise seen from outside): not the side away from its object's
+          // middle, which is wrong for a picture set back in a deep frame
+          const key = screenKey(fi, o);
+          wanted.add(key);
+          let rec = screenFrames.get(key);
+          if (!rec) {
+            const el = document.createElement('iframe');
+            el.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups');
+            el.setAttribute('referrerpolicy', 'no-referrer');
+            el.setAttribute('title', 'Screen');
+            screensEl.append(el);
+            rec = { el, url: '' };
+            screenFrames.set(key, rec);
+          }
+          const off = screenOff.has(key);
+          const want = off ? 'about:blank' : url;
+          if (rec.url !== url) rec.url = url;
+          if (rec.loaded !== want) ((rec.loaded = want), (rec.el.src = want));
+          used++;
+          rec.info = null;
+          rec.poly = null;
+          const facing = !off && vdot(n, vsub(gcam.eye, c)) > 0;
+          const pr = P.map((p) => project(gcam, p));
+          if (!facing || pr.some((p) => p.depth <= 0.05)) return void (rec.el.style.display = 'none');
+          // which corner is which: up is the world up (the face's own up when it lies flat), right = up x normal, as the viewer sees it
+          let up = [0, 1, 0];
+          if (Math.abs(n[1]) > 0.9) up = [0, 0, -1];
+          const rt = [up[1] * n[2] - up[2] * n[1], up[2] * n[0] - up[0] * n[2], up[0] * n[1] - up[1] * n[0]];
+          const uv = P.map((p) => [vdot(vsub(p, c), rt), vdot(vsub(p, c), up)]);
+          const pick4 = (f) => uv.reduce((best, q, i) => (f(q) < f(uv[best]) ? i : best), 0);
+          const idx = [pick4((q) => q[0] - q[1]), pick4((q) => -(q[0] + q[1])), pick4((q) => -(q[0] - q[1])), pick4((q) => q[0] + q[1])]; // TL TR BR BL
+          const order = new Set(idx).size === 4 ? idx : [0, 1, 2, 3];
+          const dist = (a, b) => Math.hypot(...vsub(P[a], P[b]));
+          const w = 800;
+          const h = Math.max(120, Math.min(2400, Math.round((w * dist(order[0], order[3])) / Math.max(1e-9, dist(order[0], order[1])))));
+          const m = homography(order.map((i) => [pr[i].x, pr[i].y]), w, h);
+          if (!m) return void (rec.el.style.display = 'none');
+          rec.el.style.width = `${w}px`;
+          rec.el.style.height = `${h}px`;
+          rec.el.style.transform = m;
+          rec.el.style.display = '';
+          rec.poly = pr.map((p) => [p.x, p.y]); // for the double click that hands the control to the page
+          const diag = Math.hypot(...vsub(P[order[0]], P[order[2]]));
+          rec.info = { c, n, diag };
+          rec.el.style.pointerEvents = screenCtl?.key === key ? 'auto' : 'none';
+          rec.key = key;
+        });
+      }
+      screensEl.classList.toggle('ctl', Boolean(screenCtl));
+      for (const [key, rec] of screenFrames) {
+        if (wanted.has(key)) continue;
+        rec.el.remove();
+        screenFrames.delete(key);
+      }
+    };
+    let lastDraw = performance.now();
+    let drawMs = 0; // how long the last frame took on the CPU side (debug: __3draft.sky())
+    // the measured motion of the eye for the flight readout: its speed in space (every cause: the levels, the cruise, the orbit
+    // swing, the gravity) and how fast the view turns (degrees per second); smoothed, reset after a pause
+    const motion = { t: 0, eye: null, fwd: null, v: 0, w: 0 };
+    const measureMotion = (now, eye, fwd) => {
+      const dt = (now - motion.t) / 1000;
+      if (dt < 0.004) return; // (a second draw in the same frame)
+      if (motion.eye && dt < 0.5) {
+        const v = Math.hypot(...eye.map((c, i) => c - motion.eye[i])) / dt;
+        const dot = Math.max(-1, Math.min(1, fwd[0] * motion.fwd[0] + fwd[1] * motion.fwd[1] + fwd[2] * motion.fwd[2]));
+        const w = ((Math.acos(dot) * 180) / Math.PI) / dt;
+        const k = 1 - Math.exp(-dt * 6);
+        motion.v += (v - motion.v) * k;
+        motion.w += (w - motion.w) * k;
+        if (motion.v < 1e-9) motion.v = 0;
+        if (motion.w < 1e-4) motion.w = 0;
+      } else if (dt >= 0.5) motion.v = motion.w = 0;
+      motion.t = now;
+      motion.eye = [...eye];
+      motion.fwd = [...fwd];
+    };
+    const draw = () => {
+      const t0 = performance.now();
+      try { drawFrame(); } finally { drawMs = performance.now() - t0; }
+    };
+    // the FPS counter before the version: frames drawn in the last second (the XR loop counts too)
+    let fpsFrames = 0;
+    let fpsShownAt = performance.now();
+    const fpsEl = document.getElementById('fps');
+    setInterval(() => {
+      const t = performance.now();
+      const fps = (fpsFrames * 1000) / (t - fpsShownAt);
+      fpsEl.textContent = fpsFrames ? `${fps >= 10 ? fps.toFixed(0) : fps.toFixed(1)} fps` : '– fps';
+      fpsFrames = 0;
+      fpsShownAt = t;
+    }, 1000);
+    const drawFrame = () => {
+      fpsFrames++;
+      queued = false;
+      stepTravel(performance.now());
+      gameStep(performance.now()); // a game: the walk on the bridge
+      jointTick(performance.now()); // the joints: a held part's drag, the springs
+      asShip(() => {
+        stepFly(performance.now());
+        measureMotion(performance.now(), eyeNow(), shipBasis().forward); // once a frame, after the moves
+      });
+      showDrive();
+      const r = stage.getBoundingClientRect();
+      const touchy = matchMedia('(pointer: coarse), (max-width: 640px)').matches || document.body.classList.contains('pwa');
+      // on a phone the drawing is a little larger than the short side and the rest of the screen is panel color
+      // on a desktop the drawing covers the whole stage (the square's long side), the eye backs off to keep the framing
+      const inApp = document.body.classList.contains('pwa');
+      const cover = touchy && !inApp ? 1.12 : Math.max(r.width, r.height) / Math.max(1, Math.min(r.width, r.height));
+      const size = Math.max(160, Math.min(1800, Math.floor(Math.min(r.width, r.height) * cover)));
+      if (!pointer && touchy) pointer = { x: r.left + r.width / 2, y: r.top + r.height / 2 }; // no mouse: aim at the middle
+      const view = orbit_({ yaw, pitch }); // the camera orbits, the scene stays in object space
+      const base = Math.max(160, Math.min(900, Math.floor(Math.min(r.width, r.height) * (touchy && !inApp ? 1.12 : 1))));
+      const eye0 = makeCamera(view, nothing, 100, fit).eye;
+      const dist = Math.hypot(...eye0.map((e, i) => e - fit.center[i]));
+      // flying = an eye in the scene: a wider lens, like standing in a room; the lens and the backing off ease to their goals
+      const FOV0 = (35 * Math.PI) / 180;
+      const dtDraw = Math.min(0.1, (performance.now() - lastDraw) / 1000);
+      const ease1 = 1 - Math.exp(-dtDraw * 9);
+      lastDraw = performance.now();
+      if (SHOW && !ui.view.frozen && !travel && !fly) ((yaw += dtDraw * SHOW_SPIN), redraw()); // the turntable: round the model's middle, like A / D on a target
+      const storyFov = story?.cameraFov;
+      const fovGoal = storyFov ?? (space() ? SPACE_FOV : fly && eyeInScene() ? INSIDE_FOV : FOV0); // a story's recorded lens is independent of flight controls
+      if (storyFov !== undefined) fovNow = storyFov;
+      fovNow += (fovGoal - fovNow) * (fly ? 1 - Math.exp(-dtDraw * 2.2) : ease1); // the lens opens slowly: a quick zoom-out looks like a jump
+      if (Math.abs(fovGoal - fovNow) < 1e-3) fovNow = fovGoal;
+      else queued || redraw();
+      zoomNow += (zoomGoal - zoomNow) * ease1;
+      if (Math.abs(zoomGoal - zoomNow) < 1e-3 * zoomGoal) zoomNow = zoomGoal;
+      else queued || redraw();
+      const lens = zoomNow === 1 ? fovNow : 2 * Math.atan(Math.tan(fovNow / 2) / zoomNow);
+      const inside = lens !== FOV0 ? { fov: lens } : {};
+      // a targeted or flown view keeps the true eye (the backing off would drift it with the distance to the target)
+      const backGoal = size > base && !focused && !fly ? size / base : 1;
+      backoff += (backGoal - backoff) * ease1;
+      if (Math.abs(backGoal - backoff) < 1e-3) backoff = backGoal;
+      else queued || redraw();
+      const shown_fit = backoff !== 1 ? { ...fit, ...inside, dist: dist * backoff } : { ...fit, ...inside };
+
+      gcam = makeCamera(view, nothing, size, shown_fit);
+      svgCam = { yaw, pitch, fit: shown_fit }; // (the svg export draws this view)
+      applyLod(); // finer or coarser meshes for the instances, by their size on screen (before anything reads `scene`)
+      const now = performance.now();
+      land(now);
+      const flights = placed;
+      if (flights.length) redraw();
+      // SVG draws everything as one mesh: the landed scene plus the prisms still in the air
+      const shown = flights.length ? merge(scene, ...flights.map((p) => shifted(p.mesh, p.from.map((c) => c * remaining(p, now))))) : scene;
+
+      hit = null;
+      aim = null;
+      if (pointer) {
+        // the square panel is centered in the stage
+        const x = pointer.x - r.left - (r.width - size) / 2;
+        const y = pointer.y - r.top - (r.height - size) / 2;
+        cam = makeCamera(view, scene, size, shown_fit);
+        // editing sees the far side of a face too: from inside a hull its walls face away, and they must still be selectable
+        const cull = !editing;
+        const pt = pickTarget();
+        // a scene of many objects (a map in tiles): the engine's pickParts looks only into the objects the ray goes through
+        const byParts = !pt.map && sceneParts.length > 1 && pt.mesh === scene;
+        const async = !byParts && picker.ready && !picker.failed && !editing && !placing && pt.mesh.faces.length >= PICK_ASYNC_FACES;
+        if (async) hit = asyncPick(cam, x, y, cull);
+        else if (byParts) hit = pickParts(sceneParts, cam, x, y, { cull });
+        else {
+          try {
+            hit = kernel && !kernelFull ? kernel.pick(pt.mesh, cam, x, y, { cull }) : pick(pt.mesh, cam, x, y, { cull });
+          } catch (err) {
+            kernelFull = true; // (the scene does not fit in the kernel's memory: the JS pick from here on)
+            console.warn('[pick] the kernel failed, picking in JS:', err?.message ?? err);
+            hit = pick(pt.mesh, cam, x, y, { cull });
+          }
+          if (hit && pt.map) hit = { ...hit, face: pt.map[hit.face] };
+        }
+        if (placing && hit && placing.ids.has(owner(hit.face)?.id)) hit = null; // the pointer sees through the model being placed
+        // a far space object whose middle is near the pointer, in front of the surface hit: it is the one pointed at
+        aim = editing || placing ? null : aimAt(cam, x, y);
+        if (aim && hit && hit.distance < aim.depth && owner(hit.face) !== aim.obj) aim = null;
+        if (aim) hit = null;
+        cam.at = { x, y };
+        panelPointer = { x, y };
+        vvHooks.sample?.(cam);
+        if (hitObj()) lastHitId = hitObj().id;
+        if (scrubWant) ((scrubWant = false), setTimeout(scrub, 0)); // (outside the frame: painting rebuilds the scene)
+      } else panelPointer = null;
+      gcam = makeCamera(view, scene, size, shown_fit);
+      drawing = { left: r.left + (r.width - size) / 2, top: r.top + (r.height - size) / 2 };
+      gcam = makeCamera(view, scene, size, shown_fit);
+      const fore = foreCut(gcam); // Q: the scene as drawn, without what is in front of the edited object
+      snapV = -1;
+      snapE = null;
+      snapF = -1;
+      if (editing && !xf) {
+        if (ui.edit.mode === 'draw' || ui.edit.mode === 'vertex' || ui.edit.mode === 'saw') snapV = findSnap();
+        else if (ui.edit.mode === 'edge') snapE = findEdge();
+        else if (hit && owner(hit.face) === editing) snapF = hit.face - owners.find((o) => o.obj === editing).start;
+      }
+      const handles = gizmoHandles();
+      const lockedObj = lockedObject();
+      if (locked && !lockedObj) locked = null; // the object is gone
+      if (locked !== lockedSeen) ((lockedSeen = locked), (targetSince = now));
+      // The cross is sized for the scene, but never bigger than a few percent of the way to the point it sits on, and never much
+      // bigger than the object under it: a thin bar close to the eye gets a tiny cross, not one the size of the screen.
+      const crossRadius = () => {
+        const away = Math.hypot(...hit.point.map((c, i) => c - eye0[i]));
+        const under = owner(hit.face);
+        const own = under ? ballOf(under).radius : Infinity;
+        return Math.min(fit.radius * 0.07, away * 0.03, Math.max(own * 0.5, away * 0.004)) / zoomNow; // (as big on screen whatever the zoom)
+      };
+      const marks = [...skyMarks(), ...(fore.lines?.length ? [{ name: 'fore', color: '#9aa3ad', width: 1, opacity: 0.45, lines: fore.lines }] : []), ...(hit ? [{ name: 'cursor', lines: crosshair(scene, hit, crossRadius()) }] : [])];
+      vvHooks.marks?.(marks, gcam);
+      // four short 45° ticks in the corners round a middle (R px on screen), drawn with the marks
+      const ticksAt = (point, px, turn = 0) => {
+        const depth = Math.max(vdot(vsub(point, gcam.eye), gcam.f), 1e-9);
+        const w = (depth / gcam.k / zoomNow) * Math.SQRT1_2; // world size of one pixel along the diagonal
+        const len = Math.max(4, Math.min(12, px * 0.7)); // a tick is short, also round a big target
+        return [[1, 1], [-1, 1], [-1, -1], [1, -1]].map(([a, b]) => {
+          // the tick along the diagonal, turned by `turn` (0..1 = 0..90°) round its own middle
+          const m = px + len / 2, ct = Math.cos((turn * Math.PI) / 2), st = Math.sin((turn * Math.PI) / 2);
+          const p = (t) => point.map((c, i) => c + (gcam.r[i] * a + gcam.u[i] * b) * w * m + ((gcam.r[i] * a + gcam.u[i] * b) * ct + (-gcam.r[i] * b + gcam.u[i] * a) * st) * w * t);
+          return [p(-len / 2), p(len / 2)];
+        });
+      };
+      const targetTicks = lockedObj && gcam && space();
+      if (aim && gcam && !(targetTicks && aim.obj === lockedObj)) marks.push({ name: 'cursor', lines: ticksAt(aim.point, aim.px) });
+      if (targetTicks) {
+        // in space the target (T, Tab) gets the same ticks, round its ball as seen on screen (instead of the box bracket)
+        const b = ballOf(lockedObj);
+        const depth = vdot(vsub(b.center, gcam.eye), gcam.f);
+        if (depth > b.radius) {
+          const px = (b.radius * gcam.k) / depth;
+          const turn90 = orbit ? Math.min(1, (now - orbit.t0) / 600) : 0; // turns as the orbit begins
+          if (orbit && turn90 < 1) redraw();
+          marks.push({ name: orbit ? 'orbit' : 'cursor', ...(orbit ? { color: ORBIT_GREEN, width: 2 } : {}), lines: ticksAt(b.center, isGalaxy(lockedObj.inst) ? Math.max(PICK_MIN, px) : Math.max(PICK_MIN, px < PICK_SOLID ? Math.min(PICK_MAX, px * 2) : px * 1.1), turn90) });
+        }
+      }
+      for (const [o, color] of [[boolFrom, '#e8590c'], [boolPair?.b, '#2f9e44'], ...pickedObjs().filter((o) => o !== boolFrom && o !== boolPair?.b).map((o) => [o, '#22b8cf'])]) {
+        if (!o || !has(o)) continue;
+        const lo = [Infinity, Infinity, Infinity];
+        const hi = [-Infinity, -Infinity, -Infinity];
+        for (const p of o.mesh.positions) p.forEach((c, i) => ((lo[i] = Math.min(lo[i], c)), (hi[i] = Math.max(hi[i], c))));
+        const c = (i, j, k) => [[lo, hi][i][0], [lo, hi][j][1], [lo, hi][k][2]];
+        const edges = [];
+        for (const [a, b] of [[0, 0], [0, 1], [1, 0], [1, 1]]) {
+          edges.push([c(a, b, 0), c(a, b, 1)], [c(a, 0, b), c(a, 1, b)], [c(0, a, b), c(1, a, b)]);
+        }
+        marks.push({ name: 'bool', color, width: 3, lines: edges });
+      }
+      if (xf?.kind === 'mirror' && xf.mirror) {
+        // the mirror plane: a square through the plane round the selection
+        const { k, d } = xf.mirror;
+        const lo = [0, 1, 2].map((a) => Math.min(...xf.from.map((q) => q[a])));
+        const hi = [0, 1, 2].map((a) => Math.max(...xf.from.map((q) => q[a])));
+        const mid = lo.map((c, a) => (c + hi[a]) / 2);
+        const half = Math.max(...[0, 1, 2].filter((a) => a !== k).map((a) => hi[a] - lo[a]), 1e-3) * 0.75;
+        const [u, v] = [0, 1, 2].filter((a) => a !== k);
+        const pt = (su, sv) => {
+          const q = [...mid];
+          q[k] = d;
+          q[u] = mid[u] + su * half;
+          q[v] = mid[v] + sv * half;
+          return q;
+        };
+        const sq = [pt(-1, -1), pt(1, -1), pt(1, 1), pt(-1, 1)];
+        marks.push({ name: 'mirror', color: '#d6336c', width: 2, opacity: 0.9, lines: sq.map((q, i) => [q, sq[(i + 1) % 4]]) });
+        marks.push({ name: 'mirror-x', color: '#d6336c', width: 1, opacity: 0.5, lines: [[sq[0], sq[2]], [sq[1], sq[3]]] });
+      }
+      if (bench && editing) {
+        // the workbench: a plane under the edited object (a grid, 12 cells either way) and the two axes through its local origin
+        const R = Math.max(editing && has(editing) ? bounds(editing.mesh).radius : 0, 1e-6);
+        const [ox, oy, oz] = bench.origin;
+        const step = 10 ** Math.floor(Math.log10(R / 2));
+        const N = 12;
+        const E = N * step;
+        const grid = [];
+        for (let i = -N; i <= N; i++) if (i) grid.push([[ox - E, oy, oz + i * step], [ox + E, oy, oz + i * step]], [[ox + i * step, oy, oz - E], [ox + i * step, oy, oz + E]]);
+        marks.push({ name: 'bench', color: '#6b7280', width: 1, opacity: 0.28, lines: grid });
+        marks.push({ name: 'bench-x', color: '#e03131', width: 2, opacity: 0.7, lines: [[[ox - E, oy, oz], [ox + E, oy, oz]]] });
+        marks.push({ name: 'bench-z', color: '#1c7ed6', width: 2, opacity: 0.7, lines: [[[ox, oy, oz - E], [ox, oy, oz + E]]] });
+      }
+      if (posing) {
+        // the skeleton over the figure: bones and joints
+        // Its size follows the figure's height on the screen; a small, far figure shows no skeleton at all
+        const J = posing.joints;
+        const tall = rigPixels(J);
+        if (tall >= RIG_HIDE_PX) {
+          const at = Object.fromEntries(posing.rig.joints.map((j, i) => [j.name, J[i]]));
+          const dot = Math.min(6, Math.max(2, tall / 90));
+          const bone = Math.min(2, Math.max(0.75, tall / 300));
+          marks.push({ name: 'bones', color: '#2fb8c0', width: bone, opacity: 0.85, lines: posing.rig.joints.filter((j) => j.parent).map((j) => [at[j.parent], at[j.name]]) });
+          marks.push({ name: 'joints', color: '#ffd43b', width: dot, lines: J.map((q) => [q, q]) });
+        }
+      }
+      if (editing && has(editing)) {
+        const P = editing.mesh.positions;
+        const e = fit.radius * 0.012;
+        const dot = (q) => [[q, q]]; // a zero-length line with round caps is a point
+        const cross = (q, k = 1) => [[[q[0] - e * k, q[1], q[2]], [q[0] + e * k, q[1], q[2]]], [[q[0], q[1] - e * k, q[2]], [q[0], q[1] + e * k, q[2]]], [[q[0], q[1], q[2] - e * k], [q[0], q[1], q[2] + e * k]]];
+        const wire = (editing.wire ?? []).filter(([a, b]) => a < P.length && b < P.length);
+        if (ui.edit.mode === 'vertex' && P.length <= 600) marks.push({ name: 'verts', color: '#aeb4bb', width: 2, lines: P.map(dot).flat() });
+        if (wire.length) marks.push({ name: 'wire', color: '#ff4d3d', width: 2, lines: wire.map(([a, b]) => [P[a], P[b]]) });
+        const ends = [...new Set(wire.flat())];
+        if (ends.length) marks.push({ name: 'wire-ends', color: '#ff4d3d', width: 5, lines: ends.flatMap((i) => dot(P[i])) });
+        if (ui.edit.mode === 'lathe' && lathePlan) {
+          const { frame, axisLen, pts } = lathePlan;
+          const at = (u, r) => lathePoint([u, r]);
+          marks.push({ name: 'lathe-axis', color: '#2f9e44', width: 3, lines: [[at(0, 0), at(axisLen, 0)]] });
+          const cs = pts.map(lathePoint);
+          if (cs.length) marks.push({ name: 'lathe-pts', color: '#ff4d3d', width: 6, lines: cs.flatMap((q) => dot(q)) });
+          if (cs.length > 1) marks.push({ name: 'lathe-line', color: '#ff4d3d', width: 2, lines: cs.slice(1).map((q, k) => [cs[k], q]) });
+          const to = latheHere();
+          if (to && cs.length && !textJob) marks.push({ name: 'lathe-rubber', color: '#ff4d3d', width: 1.5, lines: [[cs.at(-1), lathePoint(to)]] });
+          void frame;
+        }
+        if (editing.lines?.length) marks.push({ name: 'sketch', color: '#ff4d3d', width: 2, lines: editing.lines });
+        if (sketchFrom) {
+          const to = sawHere()?.p;
+          marks.push({ name: 'sketch-start', color: '#2f9e44', width: 6, lines: dot(sketchFrom) });
+          if (to) marks.push({ name: 'sketch-rubber', color: '#ff4d3d', width: 1.5, lines: [[sketchFrom, to]] });
+        }
+        if (ui.edit.mode === 'saw' && sawPts.length) {
+          const pts = sawPts.map((q) => q.p);
+          marks.push({ name: 'saw-pts', color: '#ff4d3d', width: 6, lines: pts.flatMap((q) => dot(q)) });
+          const lines = pts.slice(1).map((q, k) => [pts[k], q]);
+          if (pts.length === 3) lines.push([pts[2], pts[0]]);
+          if (lines.length) marks.push({ name: 'saw-line', color: '#ff4d3d', width: 2, lines });
+          if (pts.length < 3) {
+            const to = sawHere()?.p;
+            if (to) marks.push({ name: 'saw-rubber', color: '#ff4d3d', width: 1.5, lines: [[pts.at(-1), to]] });
+          }
+          try {
+            const plane = sawPlane();
+            if (plane) marks.push({ name: 'saw-cut', color: '#e8590c', width: 2, lines: sectionSegments(editing.mesh, plane) });
+          } catch {
+            // no plane yet: the note on the bar says why
+          }
+        }
+        const outline = (ids) => ids.map((v, k) => [P[v], P[ids[(k + 1) % ids.length]]]);
+        if (selOn()) {
+          const lines = [];
+          for (const it of sel.items) {
+            if (sel.kind === 'vertex') it < P.length && lines.push(...dot(P[it]));
+            else if (sel.kind === 'edge') it.every((i) => i < P.length) && lines.push([P[it[0]], P[it[1]]]);
+            else {
+              const fi = it.every((i) => i < P.length) ? faceAt(it) : -1;
+              if (fi >= 0) lines.push(...outline(editing.mesh.faces[fi].v));
+            }
+          }
+          marks.push({ name: 'selected', color: '#e8590c', width: sel.kind === 'vertex' ? 6 : 1.5, lines });
+        }
+        if (xf) {
+          // the axis the move or scale is locked to: a long line through the centre of the selection
+          const A = xf.lock ? AXIS[xf.lock] : xf.axisVec;
+          if (A) {
+            const L = Math.max(fit.radius * 4, 1);
+            marks.push({ name: 'xf-axis', color: xf.lock ? ['#e03131', '#2f9e44', '#1c7ed6']['xyz'.indexOf(xf.lock)] : '#ffffff', width: 2, lines: [[xf.c.map((c, i) => c - A[i] * L), xf.c.map((c, i) => c + A[i] * L)]] });
+          }
+        }
+        if (snapV >= 0 && snapV < P.length && !xf) marks.push({ name: 'snap', color: '#ffffff', width: 6, lines: dot(P[snapV]) });
+        if (snapE && !xf) marks.push({ name: 'snap-edge', color: '#ffffff', width: 2, lines: [[P[snapE[0]], P[snapE[1]]]] });
+        if (snapF >= 0 && !xf && editing.mesh.faces[snapF]) marks.push({ name: 'snap-face', color: '#ffffff', width: 1.5, lines: outline(editing.mesh.faces[snapF].v) });
+      }
+      if (lockedObj && !space()) {
+        const lo = [Infinity, Infinity, Infinity];
+        const hi = [-Infinity, -Infinity, -Infinity];
+        for (const q of lockedObj.mesh.positions) q.forEach((c, i) => ((lo[i] = Math.min(lo[i], c)), (hi[i] = Math.max(hi[i], c))));
+        const corner = (i, j, k) => [[lo, hi][i][0], [lo, hi][j][1], [lo, hi][k][2]];
+        const ticks = [];
+        const m = 0.16; // each edge keeps only its two ends: a bracket around the object
+        for (const [a, c] of [[0, 0], [0, 1], [1, 0], [1, 1]]) {
+          for (const [p, q] of [[corner(a, c, 0), corner(a, c, 1)], [corner(a, 0, c), corner(a, 1, c)], [corner(0, a, c), corner(1, a, c)]]) {
+            const at = (t) => p.map((v, i) => v + (q[i] - v) * t);
+            ticks.push([p, at(m)], [at(1 - m), q]);
+          }
+        }
+        // the bracket fades to 10% after 10 s (over one more second), so it does not sit in the way once you have found your target
+        const age = now - targetSince;
+        const fade = age < 10000 ? 1 : Math.max(0.1, 1 - (0.9 * (age - 10000)) / 1000);
+        if (fade > 0.1 && !fadeTimer) fadeTimer = setTimeout(() => ((fadeTimer = 0), redraw()), age < 10000 ? 10000 - age + 20 : 40);
+        marks.push({ name: 'target', color: '#4dabf7', width: 2.5, opacity: fade, lines: ticks });
+      }
+      if (handles) {
+        for (const h of handles) marks.push({ name: `gizmo-${'xyz'[h.axis]}`, color: h.color, width: h.axis === (gdrag?.axis ?? gHover) ? 6 : 3, lines: h.lines });
+      }
+      if (spiderFrom) {
+        const [x, y, z] = spiderFrom;
+        const e = fit.radius * 0.05;
+        marks.push({ name: 'spider', color: '#e8590c', width: 3, lines: [[[x - e, y, z], [x + e, y, z]], [[x, y - e, z], [x, y + e, z]], [[x, y, z - e], [x, y, z + e]]] });
+      }
+
+      frame.style.width = frame.style.height = `${size}px`;
+      frame.classList.toggle('story-sky', Boolean(storySkin && story?.doc.scene.environment && ui.render.mode === 'gpu' && gpu));
+      if (ui.render.mode === 'gpu' && gpu) {
+        canvas.style.width = canvas.style.height = `${size}px`;
+        const rgb = backdrop();
+        const a = lightAngle;
+        const cur = getComputedStyle(stage).getPropertyValue('--cursor').trim();
+        // the floating origin (a star map): the GPU gets everything relative to the nearest object's middle when that is needed for
+        // its size (a real star 4 ly away is 1e-7 ly big, finer than a float32 there); log depth from a planet's surface to the galaxies
+        const ro = pickOrigin();
+        const sky = space() && !drive();
+        const gpuMarks = shiftMarks(marks.map((m) => (m.color ? m : { ...m, color: /^#[0-9a-f]{6}$/i.test(cur) ? cur : '#0b7285' })), ro);
+        const screens = shiftScreens(sceneScreens(), ro);
+        const gScene = shiftMesh(fore.scene, ro);
+        const gFit = ro ? { ...shown_fit, center: vsub(shown_fit.center, ro) } : shown_fit;
+        const sunLight = sky ? sunDirection() : null;
+        const shaderPlanets = scenePlanets(ro);
+        // Prepare the XR scene even when the desktop canvas is not drawn.
+        xrArgs = { scene: gScene, view, origin: ro, opts: {
+            screens,
+            palette: paletteMap,
+            parts: shiftParts(fore.parts, ro),
+            instances: { mesh: PROTO, data: shiftInstances(instances(now, flights.length > 0), ro) },
+            size,
+            fit: gFit,
+            logDepth: sky ? 1e12 : 0,
+            planets: shaderPlanets,
+            background: Array.isArray(storyBackdrop) ? storyBackdrop : rgb,
+            ...(fogDist ? { fog: fogDist } : {}),
+            transparent: Boolean(storySkin && story?.doc.scene.environment) || storyBackdrop === 'transparent',
+            glow: ui.view.glow,
+            smooth: ui.view.smooth ? 40 : 0,
+            studio: ui.view.studio,
+            edges: ui.view.edges,
+            unlit: !ui.view.light,
+            marks: gpuMarks,
+            skin: skinNow(),
+            material: sceneMaterial,
+            light: { direction: sunLight ?? [Math.sin(a) * 0.6, 0.8, Math.cos(a) * 0.6] },
+          } };
+        renderGpu = (readback = false) => gpu[readback ? 'pixels' : 'render'](gScene, view, xrArgs.opts);
+        if (vr) {
+          // two eyes: the same camera shifted along its right vector, drawn one after the other and copied to the eye canvases
+          const W = innerWidth, H = innerHeight, half = Math.floor(W / 2);
+          const square = Math.max(160, Math.min(1100, Math.max(half, H)));
+          const cam0 = makeCamera(view, nothing, 100, fit);
+          const ipd = fit.radius * 0.02;
+          eyes.forEach((cv, k) => {
+            const shift = ((k ? 1 : -1) * ipd) / 2;
+            gpu.render(fore.scene, view, {
+              palette: paletteMap, parts: fore.parts, instances: { mesh: PROTO, data: instances(now, flights.length > 0) },
+              size: square, dpr: 1, fit: { ...fit, center: fit.center.map((c, i) => c + cam0.r[i] * shift) },
+              unlit: !ui.view.light, background: backdrop(), ...(fogDist ? { fog: fogDist } : {}), glow: ui.view.glow, smooth: ui.view.smooth ? 40 : 0, studio: ui.view.studio, skin: skinNow(), screens,
+              light: { direction: [Math.sin(a) * 0.6, 0.8, Math.cos(a) * 0.6] },
+            });
+            if (cv.width !== half || cv.height !== H) ((cv.width = half), (cv.height = H));
+            cv.getContext('2d').drawImage(canvas, 0, 0, square, square, (half - square) / 2, (H - square) / 2, square, square);
+          });
+          for (const n of eyeNotes) n.textContent = [...flightEl.children].map((c) => c.textContent).filter(Boolean).join('  ');
+        } else if (!xrState.session) renderGpu(); // headset renders the two eyes; do not draw the desktop canvas first
+        if (!xrState.session) drawBridge(size, lens); // (in VR the ship is drawn round you: xrShipDraw)
+        layer.className = 'over';
+        layer.innerHTML = ''; // the marks are drawn by the GPU itself
+      } else {
+        drawBridge(0, 0); // (the SVG view: no bridge)
+        layer.className = '';
+        layer.innerHTML = renderView(fore.scene === scene ? shown : flights.length ? merge(fore.scene, ...flights.map((p) => shifted(p.mesh, p.from.map((c) => c * remaining(p, now))))) : fore.scene, view, { size, fit: shown_fit, marks, occlude: true, palette: paletteMap });
+      }
+      drawScreens(size);
+      document.getElementById('editSw').classList.toggle('on', Boolean(editing));
+      speedEl.textContent = `${level.f}·${level.r}·${level.u}`;
+      // the 3D speed vector in the middle (the installed app): right, up and forward as a cabinet projection, stairs dashed
+      if (inApp) {
+        const len = (l) => Math.sign(l) * Math.sqrt(Math.abs(pace(l))) * 9;
+        const [r3, u3, f3] = [len(level.r), len(level.u), len(level.f)];
+        const fx = 0.6, fy = -0.45; // forward leans up and to the right, as if going into the screen
+        const px = Math.max(-62, Math.min(62, r3 + f3 * fx));
+        const py = Math.max(-62, Math.min(62, -u3 + f3 * fy));
+        const main = document.getElementById('vecMain');
+        main.setAttribute('x2', px);
+        main.setAttribute('y2', py);
+        main.style.display = level.f || level.r || level.u ? '' : 'none';
+        document.getElementById('vecDrop').innerHTML = `<path d="M0 0 H${r3} V${-u3} L${px} ${py}"/>`;
+      }
+      yawEl.textContent = deg(yaw);
+      pitchEl.textContent = deg(pitch);
+      countEl.textContent = String(allObjects().length + placed.length);
+      {
+        // the HUD: what is under the cross (name, distance, size) and the target state
+        const under = hitObj();
+        const eye = eye0;
+        // the steady part (the target) is on top; what is under the cross changes all the time and sits at the bottom
+        const rows = [];
+        if (lockedObj) {
+          const b = ballOf(lockedObj);
+          // its kind and a sky catalogue's `info` text under the name
+          const cat = categoryOf(lockedObj), info = lockedObj.inst?.info;
+          rows.push(`<div class="row lock"><span>◎ ${hudText(lockedObj.name ?? lockedObj.id)}${cat ? ` <i class="cat">${hudText(cat)}</i>` : ''}</span></div>${info ? `<div class="row info"><span>${hudText(info)}</span></div>` : ''}<div class="row"><span>wasdrf orbit · Tab next · Esc free</span></div>`);
+        } else rows.push('<div class="row"><span>T target</span></div><div class="row"><span>&nbsp;</span></div>');
+        if (skyFrom && has(skyFrom)) rows.push(`<div class="row lock"><span>V line from ${hudText(skyFrom.name ?? skyFrom.id)} · V on another star · V on empty space: cancel</span></div>`);
+        if (under) {
+          const d = Math.hypot(...(aim ?? hit).point.map((c, i) => c - eye[i]));
+          const faces = under.mesh.faces.length;
+          // a target and another object under the cross: the distance between the two (centre to centre; light years in a star map)
+          let between = '';
+          if (lockedObj && under !== lockedObj) {
+            const gap = Math.hypot(...ballOf(under).center.map((c, i) => c - ballOf(lockedObj).center[i]));
+            const starMap = !editing && allObjects().length >= 100 && allObjects().some((o) => o.name === 'Sun');
+            between = `<div class="row"><span>to target</span><span>${starMap ? lyText(gap) : gap.toFixed(2)}</span></div>`;
+          }
+          rows.push(`<div class="row"><b>${hudText(under.name ?? under.id)}</b><b>${space() ? lyText(d) : `${d.toFixed(2)}${editing ? ' m' : ''}`}</b></div><div class="row"><span>${aim ? 'aimed at its middle' : `${faces} faces`}</span><span>${under.id === locked ? 'target' : ''}</span></div>${between}`);
+        } else rows.push('<div class="row"><span>–</span></div><div class="row"><span>&nbsp;</span></div>');
+        hudEl.innerHTML = rows.join('');
+        {
+          // the flight readout (top right): the speed is always there, the distance to the target only with a target.
+          // In a star map one unit is one light year, so the speed is given as a multiple of the speed of light
+          // (1 ly/s = 31 557 600 c) and the distance in light years.
+          const star = space(); // the starship flies in light years
+          if (drive() && car) {
+            flightEl.innerHTML = `<div><b>${car.v < -0.05 ? 'R ' : ''}${Math.abs(car.v * 3.6).toFixed(0)} km/h</b></div><div class="vec">wheel ${Math.round(car.steer * CAR_STEER * 57.3)}° · gas ${Math.round(car.throttle * 100)}%</div>`;
+          }
+          let v;
+          let gapTo = null;
+          if (lockedObj) {
+            const b = ballOf(lockedObj);
+            gapTo = Math.max(0, Math.hypot(...b.center.map((c, i) => c - eye[i])) - b.radius);
+          }
+          if (lockedObj && (!space() || orbitOn())) {
+            const dist = fit.dist ?? orbitDist(fit.radius);
+            v = Math.hypot(pace(level.f) * ZOOM * dist, dist * SWING * Math.hypot(pace(level.r), pace(level.u)));
+          } else v = space() ? Math.hypot(...shipVelocity()) : Math.hypot(pace(level.f), pace(level.r), pace(level.u)) * UNIT; // (with the braking program's share and the cruise)
+          const nice = (x) => (x >= 1e9 ? `${(x / 1e9).toFixed(1)}G` : x >= 1e6 ? `${(x / 1e6).toFixed(1)}M` : x >= 1e4 ? `${(x / 1e3).toFixed(1)}k` : x >= 100 ? x.toFixed(0) : x >= 1 ? x.toFixed(1) : x.toFixed(2));
+          const map = !star && metric(); // (a map scene: km/h and metres)
+          const speedText = star ? (v ? `${lyText(v)}/s <small style="font-weight:400;opacity:.65">${nice(v * 31557600)} c</small>` : '0 ly/s') : map ? kmhText(v) : `${v.toFixed(2)} ${editing ? 'm/s' : 'u/s'}`; // light years per second (AU, km when slower), with the multiple of the speed of light beside it
+          const unitText = star ? 'ly/s' : editing ? 'm/s' : 'u/s';
+          const vec = `<div class="vec">v⃗ ${star ? `${lyText(motion.v)}/s` : map ? kmhText(motion.v) : `${motion.v.toFixed(2)} ${unitText}`} · ω ${motion.w >= 10 ? motion.w.toFixed(0) : motion.w.toFixed(1)}°/s</div>`;
+          const mode = !space() ? '' : orbit ? `<div class="orbit ${orbit.phase === 'arm' ? 'blink' : orbit.phase === 'brake' ? 'dim' : ''}">ORBIT</div>` : gravity ? `<div class="orbit grav">GRAVITY · ${hudText(gravity.name)}</div>` : '';
+          if (!(drive() && car)) flightEl.innerHTML = `<div><b>${speedText}</b></div>${vec}${mode}<div class="lock">${gapTo === null ? '' : star ? lyText(gapTo) : map ? metreText(gapTo) : `${gapTo.toFixed(2)}${editing ? ' m' : ''}`}</div>`;
+        }
+      }
+      drawCloud(size);
+      drawHoles(size);
+      drawGlow(size);
+      surfaceEl.innerHTML = hit
+        ? `surface <b>face ${hit.face} · n ${hit.normal.map(signed).join(' ')}</b> · ${healthText(owner(hit.face))}`
+        : 'surface <b>–</b>';
+    };
+    // WebGPU is the starting view (set up right after the first frame); it falls back to SVG if it is unavailable or lost.
+    let gpu = null;
+    let lightAngle = 0.8;
+    // ui.view.smooth (N): smooth shading on the WebGPU view (faces within 40 degrees share normals)
+    // ui.view.studio (K): studio light (key, fill, rim) that follows the camera
+    let sceneMaterial = {}; // saved scene lighting strengths, independent of surface materials
+    // the installed app (or ?pwa) has no keyboard and is meant for small screens: no filmic look there
+    const EMBED = /[?&]store\b/.test(location.search); // ?store: this page is the store pane of another one (its own engine, its own scene)
+    if (EMBED) document.body.classList.add('embed');
+    // ?show=<scene file>: this page is a scene screen of another one (a material's `scene`): no panels, the scene turns round its middle
+    const SHOW = (() => {
+      const v = new URLSearchParams(location.search).get('show');
+      try {
+        return v && /^https?:$/.test(new URL(v, location.href).protocol) ? new URL(v, location.href).href : null;
+      } catch {
+        return null;
+      }
+    })();
+    if (SHOW) document.body.classList.add('zen', 'show');
+    const isApp = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true || /[?&]pwa\b/.test(location.search);
+    // ui.view.glow (C): filmic look on the WebGPU view (linear light, tone mapping, glowing emission)
+    let renderGpu = null;
+    const gpuErrors = [];
+    // Two GPU backends, each with its own canvas (a canvas keeps the first kind of context it was given):
+    // WebGPU, and WebGL2 for devices and browsers without WebGPU (and for software GL, e.g. SwiftShader, where WebGPU is not there).
+    const backends = { webgpu: null, webgl2: null };
+    let glCanvas = null;
+    const onGpuError = (message) => {
+      gpuErrors.push(message);
+      modeEl.textContent = `gpu error: ${gpuErrors[0].slice(0, 180)}`;
+      modeEl.title = gpuErrors.join('\n\n');
+      const box = document.getElementById('gpuerr');
+      box.hidden = false;
+      box.value = gpuErrors.join('\n\n');
+      console.error('GPU first error:', gpuErrors[0]);
+    };
+    // sets a backend up once; returns it, or null (with the reason in `why`)
+    let why = '';
+    const ensure = async (kind) => {
+      if (backends[kind]) return backends[kind];
+      try {
+        let cv = document.getElementById('gpu');
+        if (kind === 'webgl2') {
+          glCanvas ??= Object.assign(document.createElement('canvas'), { id: 'gl', hidden: true });
+          if (!glCanvas.isConnected) cv.after(glCanvas);
+          cv = glCanvas;
+        }
+        const g = kind === 'webgl2' ? await createGl(cv, { onError: onGpuError }) : await createGpu(cv, { onError: onGpuError });
+        const entry = { g, canvas: cv };
+        backends[kind] = entry;
+        // a lost device or context (driver reset, GPU process crash) drops back to the SVG view
+        g.device.lost.then((info) => {
+          if (gpu !== g) return;
+          gpu = null;
+          cv.hidden = true;
+          Object.assign(ui.render, { mode: 'svg', note: `${kind} lost`, why: String(info.message ?? info.reason) });
+          backends[kind] = null;
+          if (posing) showPose(posing.pose);
+          if (story?.doc.tracks.animation) stShow(story.t, true);
+          redraw();
+        });
+        return entry;
+      } catch (err) {
+        why = String(err.message ?? err);
+        return null;
+      }
+    };
+    // 'svg', 'gpu' (WebGPU, WebGL2 when there is none) or 'gl' (WebGL2)
+    const setMode = async (next) => {
+      let kind = null;
+      let entry = null;
+      if (next !== 'svg') {
+        kind = next === 'gl' ? 'webgl2' : 'webgpu';
+        if (kind === 'webgpu') skyWait = true;
+        entry = await ensure(kind).finally(() => (skyWait = false));
+        let note = '';
+        if (!entry && kind === 'webgpu') {
+          const first = why;
+          entry = await ensure('webgl2');
+          if (entry) ((kind = 'webgl2'), (note = first));
+        }
+        if (!entry) return void Object.assign(ui.render, { note: `${kind} unavailable`, why });
+        gpu = entry.g;
+        canvas = entry.canvas;
+        for (const e of Object.values(backends)) if (e && e !== entry) e.canvas.hidden = true;
+        Object.assign(ui.render, { mode: 'gpu', kind, note: note ? 'no webgpu' : '', why: note });
+      } else Object.assign(ui.render, { mode: 'svg', note: '', why: '' });
+      // (the canvas, the label and the switch follow ui.render in uiRender)
+      if (posing) showPose(posing.pose); // the figure moves over to a GPU skin, or back to CPU-bent meshes
+      if (story?.doc.tracks.animation) stShow(story.t, true);
+      redraw();
+    };
+    // G / the button: svg -> webgpu -> webgl2 -> svg (without WebGPU: svg -> webgl2 -> svg)
+    const toggleMode = () => {
+      if (document.body.classList.contains('pwa')) return; // the installed app stays in the GPU view
+      if (ui.render.mode !== 'gpu') return setMode('gpu');
+      setMode(ui.render.kind === 'webgpu' ? 'gl' : 'svg');
+    };
+    // the view switches only write the state; uiRender shows it
+    const toggleFilmic = () => (ui.view.glow = !ui.view.glow);
+    const toggleSmooth = () => (ui.view.smooth = !ui.view.smooth);
+    const toggleStudio = () => (ui.view.studio = !ui.view.studio);
+    const turnLight = () => ((ui.view.light = !ui.view.light), showBackdrop());
+    // the background behind the scene: the colour picked (bgColor, saved with the scene and kept in the browser) or the theme's
+    // panel colour; with the light off it is black (what is left are the glowing things and the lines)
+    let bgColor = null; // '#rrggbb' | null (the theme's)
+    try {
+      const v = localStorage.getItem('3draft.bg');
+      if (/^#[0-9a-f]{6}$/i.test(v ?? '')) bgColor = v;
+    } catch {}
+    const themeBg = () => getComputedStyle(document.documentElement).getPropertyValue('--panel').trim();
+    const bgRgb = (h) => (/^#[0-9a-f]{6}$/i.test(h) ? [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255) : undefined);
+    const backdropHex = () => (!ui.view.light ? '#000000' : bgColor ?? themeBg());
+    const backdrop = () => bgRgb(backdropHex());
+    // the fog (3Draft fog): the distance where it is all but fog, in scene units; 0: none. Saved with the scene (view.fog).
+    // The slider is logarithmic: 10 to 100 000 units (10 m to 100 km in a metric scene)
+    let fogDist = 0;
+    const fogFromSlider = (v) => (v > 0 ? Math.round(10 ** (1 + (4 * v) / 100)) : 0);
+    const sliderFromFog = (d) => (d > 0 ? Math.max(1, Math.min(100, Math.round(((Math.log10(d) - 1) * 100) / 4))) : 0);
+    const fogLabel = (d) => (!d ? 'off' : d >= 1000 ? `${+(d / 1000).toFixed(d >= 10000 ? 0 : 1)} k` : `${d}`);
+    const setFog = (d) => {
+      fogDist = d > 0 ? d : 0;
+      const r = document.getElementById('fogRange');
+      if (r) r.value = String(sliderFromFog(fogDist));
+      const t = document.getElementById('fogText');
+      if (t) t.textContent = fogLabel(fogDist);
+      document.getElementById('bgPick')?.classList.toggle('fog', fogDist > 0);
+      redraw();
+    };
+    const showBackdrop = () => {
+      const el = document.getElementById('bgColor');
+      if (el) el.value = /^#[0-9a-f]{6}$/i.test(bgColor ?? themeBg()) ? bgColor ?? themeBg() : '#121210';
+      const dot = document.getElementById('bgDot');
+      if (dot) dot.style.background = backdropHex();
+      // the readouts' ink: dark only over a pale sky (relative luminance above 0.3); over dark and strong colours (red,
+      // magenta, deep blue) the light ink reads better
+      const lin = (bgRgb(backdropHex()) ?? [0, 0, 0]).map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+      const lum = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+      const rgbNow = bgRgb(backdropHex()) ?? [0, 0, 0];
+      document.body.classList.toggle('pale-sky', lum > 0.3);
+      // a strong colour (red, magenta, a deep blue): white and pale yellow, the theme's muted tones would sink into it
+      document.body.classList.toggle('vivid-sky', lum <= 0.3 && Math.max(...rgbNow) - Math.min(...rgbNow) > 0.35);
+      stage.style.background = bgColor || !ui.view.light ? backdropHex() : '';
+      // the HUD's ink: dark over a pale sky, white over a strong colour, the cream of the theme over a dark one
+      document.documentElement.style.setProperty('--hudInk', lum > 0.3 ? '#1b1c17' : Math.max(...rgbNow) - Math.min(...rgbNow) > 0.35 ? '#ffffff' : '#f2ead3');
+      redraw();
+    };
+    // named skies for /bgcolor and the MCP view_air tool
+    const AIR_SKIES = { sky: '#bfe3fb', dusk: '#e8a27a', night: '#0b1430', paper: '#f3f1ea', theme: null };
+    const parseAir = {
+      // '#abc', '#aabbcc', a name; undefined: not a colour (null: the theme's)
+      color: (a) => {
+        const t = String(a ?? '').trim().toLowerCase();
+        if (t in AIR_SKIES) return AIR_SKIES[t];
+        if (/^#?[0-9a-f]{6}$/.test(t)) return `#${t.replace('#', '')}`;
+        if (/^#?[0-9a-f]{3}$/.test(t)) return `#${[...t.replace('#', '')].map((c) => c + c).join('')}`;
+        return undefined;
+      },
+      // '800', '2k', '8.5k', 'off' / '0'; null: not a distance
+      fog: (a) => {
+        const t = String(a ?? '').trim().toLowerCase();
+        if (t === 'off' || t === 'none' || t === '0') return 0;
+        const m = /^(\d+(?:\.\d+)?)\s*(k|km)?$/.exec(t);
+        return m ? Math.round(+m[1] * (m[2] ? 1000 : 1)) : null;
+      },
+    };
+    const setBackdrop = (hex) => {
+      bgColor = /^#[0-9a-f]{6}$/i.test(hex ?? '') ? hex.toLowerCase() : null;
+      try {
+        bgColor ? localStorage.setItem('3draft.bg', bgColor) : localStorage.removeItem('3draft.bg');
+      } catch {}
+      showBackdrop();
+    };
+    // what the UI state says, on the page: the switches lit, the frozen stage, a new picture. Called once per task, after the
+    // writes of that task (batch), so three switches turned at once draw once.
+    // Each part of the page follows only its own part of the state (the first time, everything: changes is null then).
+    const uiRender = (root, changes = null) => {
+      const touched = new Set(changes ? changes.map((c) => c.path[0]) : ['view', 'render', 'edit', 'paint']);
+      if (touched.has('view')) {
+        const v = root.view;
+        for (const id of ['padFreeze', 'freeze']) document.getElementById(id)?.classList.toggle('on', v.frozen);
+        stage.classList.toggle('frozen', v.frozen);
+        stage.classList.toggle('clean', !v.edges);
+        for (const [id, on] of [['filmic', v.glow], ['smooth', v.smooth], ['studio', v.studio], ['light', v.light], ['lines', v.edges], ['mergeSw', v.merge]]) document.getElementById(id)?.classList.toggle('on', on);
+        try {
+          localStorage.setItem('3draft.merge', v.merge ? '1' : '0');
+        } catch {}
+      }
+      if (touched.has('render')) {
+        const r = root.render, on = r.mode === 'gpu';
+        canvas.hidden = !on;
+        stage.classList.toggle('gpu', on);
+        modeEl.textContent = !on ? (r.note ? `svg (${r.note})` : 'svg') : r.kind === 'webgl2' ? (r.note ? `webgl2 (${r.note})` : 'webgl2') : 'webgpu';
+        modeEl.title = r.why;
+        const btn = document.getElementById('gpuBtn');
+        if (btn) {
+          btn.querySelector('span').textContent = !on ? 'SVG' : r.kind === 'webgpu' ? 'WebGPU' : 'WebGL2'; // the switch names the view that is on
+          btn.classList.toggle('on', on);
+        }
+      }
+      if (touched.has('edit')) showBar();
+      if (touched.has('paint') && !paletteEl.hidden) showPalette();
+      redraw();
+    };
+    // Glow without a mesh: stars whose instance has a `glow` radius (world units) get a soft additive sprite on a 2D canvas over the
+    // 3D view, a few pixels wide even when the star itself is far below one pixel. It works the same on every backend.
+    // The point cloud of a scene (`cloud`: the Milky Way's tens of thousands of super-stars): one WebGL2 point layer of its own,
+    // small sharp points added together (screen blend) on top of the picture, whichever renderer draws the scene.
+    // A point smaller than a pixel far away keeps a minimum size and dims with its area; close up it stays a point.
+    let cloud = null; // { n, data: Float32Array(n * 8): x y z radius r g b brightness }
+    const cloudCanvas = Object.assign(document.createElement('canvas'), { id: 'cloud' });
+    cloudCanvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;mix-blend-mode:screen';
+    cloudCanvas.hidden = true;
+    frame.append(cloudCanvas);
+    let cloudGl = null;
+    const cloudInit = () => {
+      if (cloudGl) return cloudGl;
+      const gl = cloudCanvas.getContext('webgl2', { alpha: false, antialias: false, premultipliedAlpha: false });
+      if (!gl) return (cloudGl = { failed: true });
+      const sh = (type, src) => {
+        const x = gl.createShader(type);
+        gl.shaderSource(x, src);
+        gl.compileShader(x);
+        return x;
+      };
+      const prog = gl.createProgram();
+      // every point stays one clean, sharp point at any distance: at most a couple of pixels, never a growing blob, never split up;
+      // a point smaller than that far away dims with its area instead of shrinking away
+      gl.attachShader(prog, sh(gl.VERTEX_SHADER, `#version 300 es
+        in vec3 aPos; in float aRad; in vec3 aCol; in float aLum;
+        uniform vec3 uEye, uF, uR, uU; uniform float uK, uHalf, uDpr;
+        uniform vec4 uHole; // a black hole's shadow on screen (x, y in panel pixels from the middle, radius, its depth); radius 0: none
+        out vec3 vCol; out float vA;
+        void main() {
+          vec3 d = aPos - uEye;
+          float depth = dot(d, uF);
+          if (depth < 1e-3) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vA = 0.0; vCol = vec3(0.0); return; }
+          vec2 sp = vec2(dot(d, uR), dot(d, uU)) / depth * uK;
+          if (uHole.z > 0.0 && depth > uHole.w && distance(sp, uHole.xy) < uHole.z) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vA = 0.0; vCol = vec3(0.0); return; } // behind the hole: hidden by its shadow
+          gl_Position = vec4(sp / uHalf, 0.0, 1.0);
+          float nat = aRad * uK / depth;                      // what its radius would be in pixels
+          float px = clamp(nat, 1.3, 2.4);                    // ... but it stays a point
+          gl_PointSize = px * 2.0 * uDpr;
+          float a = aLum * (nat < 1.3 ? (nat / 1.3) * (nat / 1.3) : 1.0) * (1.0 + 0.6 * smoothstep(1.3, 12.0, nat));
+          a *= 1.0 - smoothstep(400.0, 1600.0, nat);          // only at the very end: the real neighbourhood stars stand there
+          vA = a; vCol = aCol;
+        }`));
+      gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, `#version 300 es
+        precision mediump float;
+        in vec3 vCol; in float vA; out vec4 o;
+        void main() {
+          float r = length(gl_PointCoord * 2.0 - 1.0);
+          if (r > 1.0) discard;
+          o = vec4(vCol * vA * exp(-r * r * 6.0) * 0.5, 1.0); // a sharp point
+        }`));
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return (cloudGl = { failed: true });
+      const buf = gl.createBuffer();
+      const loc = (n) => gl.getAttribLocation(prog, n);
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      [['aPos', 3, 0], ['aRad', 1, 3], ['aCol', 3, 4], ['aLum', 1, 7]].forEach(([n, c, o]) => {
+        gl.enableVertexAttribArray(loc(n));
+        gl.vertexAttribPointer(loc(n), c, gl.FLOAT, false, 32, o * 4);
+      });
+      const u = Object.fromEntries(['uEye', 'uF', 'uR', 'uU', 'uK', 'uHalf', 'uDpr', 'uHole'].map((n) => [n, gl.getUniformLocation(prog, n)]));
+      // a second buffer for the galaxies sampled on the fly from their recipes (see liveGalaxies)
+      const buf2 = gl.createBuffer();
+      const vao2 = gl.createVertexArray();
+      gl.bindVertexArray(vao2);
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf2);
+      [['aPos', 3, 0], ['aRad', 1, 3], ['aCol', 3, 4], ['aLum', 1, 7]].forEach(([n, c, o]) => {
+        gl.enableVertexAttribArray(loc(n));
+        gl.vertexAttribPointer(loc(n), c, gl.FLOAT, false, 32, o * 4);
+      });
+      return (cloudGl = { gl, prog, buf, vao, buf2, vao2, u, loaded: null, loaded2: null });
+    };
+    // `c`: the scene's own point set; `sets`: objects that carry `cloud: <name>` get a copy of that point set from `protos`
+    // (scaled by the object's scale, turned by its `rot`, moved to `at`): galaxies from density functions, one record each
+    const setCloud = (c, dx = 0, protos = {}, sets = []) => {
+      const copies = sets.filter((o) => o.cloud && protos[o.cloud]);
+      if (!c && !copies.length) return void (cloud = null);
+      const total = (c?.n ?? 0) + copies.reduce((n, o) => n + protos[o.cloud].n, 0);
+      const data = new Float32Array(total * 8);
+      let at = 0;
+      const put = (x, y, z, rad, col, lum) => {
+        data.set([x, y, z, rad, ((col >> 16) & 255) / 255, ((col >> 8) & 255) / 255, (col & 255) / 255, lum], at);
+        at += 8;
+      };
+      if (c) for (let i = 0; i < c.n; i++) put(c.p[3 * i] * c.unit + dx, c.p[3 * i + 1] * c.unit, c.p[3 * i + 2] * c.unit, c.r[i], c.c[i], c.l[i] / 100);
+      for (const o of copies) {
+        const q = protos[o.cloud];
+        const k = typeof o.scale === 'number' ? o.scale : (o.scale['*'] ?? o.scale.core ?? 1);
+        const [ta, tb] = o.rot ?? [0, 0];
+        const [ca, sa, cb, sb] = [Math.cos(ta), Math.sin(ta), Math.cos(tb), Math.sin(tb)];
+        for (let i = 0; i < q.n; i++) {
+          let x = q.p[3 * i] * q.unit * k, y = q.p[3 * i + 1] * q.unit * k, z = q.p[3 * i + 2] * q.unit * k;
+          [y, z] = [y * ca - z * sa, y * sa + z * ca]; // the same turn as `instantiate`: tilt about x, then turn about y
+          [x, z] = [x * cb + z * sb, -x * sb + z * cb];
+          put(x + o.at[0] + dx, y + o.at[1], z + o.at[2], q.r[i] * q.unit * k, q.c[i], q.l[i] / 100);
+        }
+      }
+      cloud = { n: total, data };
+    };
+    // ---- Galaxies kept as recipes (`galaxy` on an instance: kind, seed, shape) are sampled on the fly by the engine's galaxyPoints,
+    // only while they are big enough on screen (LIVE_PX); far away the glow sprite stands for them. A big galaxy has tens of thousands
+    // of points (as many as the Milky Way's cloud for its size), shuffled, so while it is small on screen only the first part of them is
+    // drawn (a half, a quarter … below LIVE_FULL_PX, each a little brighter). New samples up to LIVE_GEN points per frame (the rest
+    // follow on the next frames), the biggest LIVE_MAX galaxies and LIVE_POINTS points at a time, the samples kept in a cache (LRU,
+    // LIVE_CACHE_POINTS points) by recipe.
+    const LIVE_PX = 12;
+    const LIVE_POINT_LY = 140;
+    const LIVE_MAX = 64;
+    const LIVE_FULL_PX = 300;
+    const LIVE_GEN = 80000;
+    const LIVE_POINTS = 1200000;
+    const LIVE_CACHE_POINTS = 3000000;
+    const galaxyCache = new Map();
+    let cachedPoints = 0;
+    let liveSky = { key: '', n: 0, data: null, set: new Set() };
+    // the sampling runs in web workers (a pool; a colliding pair takes up to half a second): a recipe not in the cache is asked
+    // for and drawn once its points are back; without workers (they failed) it is sampled here, a few per frame
+    const GAL_WORKER_SRC = `import(ENGINE_URL).then(({ galaxyPoints }) => {
+  postMessage({ type: 'ready' });
+  onmessage = ({ data }) => {
+    try {
+      const q = galaxyPoints(data.rec);
+      postMessage({ type: 'done', key: data.key, q }, [...new Set([q.p.buffer, q.c.buffer, q.r.buffer, q.l.buffer])]);
+    } catch (e) { postMessage({ type: 'error', key: data.key, message: String(e?.message ?? e) }); }
+  };
+}).catch((e) => postMessage({ type: 'fail', message: String(e?.message ?? e) }));`;
+    const galWork = { pool: [], next: 0, pending: new Map(), failed: false };
+    const galNote = () => {
+      const el = document.getElementById('workNote');
+      if (el) ((el.hidden = !galWork.pending.size), (el.textContent = `sampling ${galWork.pending.size} galax${galWork.pending.size === 1 ? 'y' : 'ies'} in the background…`));
+    };
+    const galStart = () => {
+      if (galWork.pool.length || galWork.failed) return;
+      const n = Math.max(1, Math.min(3, (navigator.hardwareConcurrency || 2) - 1));
+      try {
+        for (let k = 0; k < n; k++) {
+          const url = URL.createObjectURL(new Blob([`const ENGINE_URL = ${JSON.stringify(ENGINE_URL)};\n${GAL_WORKER_SRC}`], { type: 'text/javascript' }));
+          const w = new Worker(url, { type: 'module' });
+          URL.revokeObjectURL(url);
+          w.onmessage = ({ data: d }) => {
+            if (d.type === 'done') {
+              galWork.pending.delete(d.key);
+              galaxyCache.set(d.key, d.q);
+              cachedPoints += d.q.n;
+              galTrim();
+              galNote();
+              redraw();
+            } else if (d.type === 'error') (galWork.pending.delete(d.key), galNote(), console.warn('[galaxy worker]', d.message));
+            else if (d.type === 'fail') galFail(d.message);
+          };
+          w.onerror = (e) => (e.preventDefault(), galFail(e.message || 'the worker failed'));
+          galWork.pool.push(w);
+        }
+      } catch (err) {
+        galFail(String(err?.message ?? err));
+      }
+    };
+    const galFail = (why) => {
+      console.warn('[galaxy worker] off:', why);
+      galWork.pool.forEach((w) => w.terminate());
+      galWork.pool = [];
+      galWork.pending.clear();
+      galWork.failed = true;
+      galNote();
+      redraw();
+    };
+    const galTrim = () => {
+      while (cachedPoints > LIVE_CACHE_POINTS && galaxyCache.size > 1) {
+        const [k0, q0] = galaxyCache.entries().next().value;
+        galaxyCache.delete(k0);
+        cachedPoints -= q0.n;
+      }
+    };
+    // the points of a recipe: from the cache, or asked for from a worker (null until they come)
+    const recipeAsk = (rec) => {
+      const key = JSON.stringify(rec);
+      if (galaxyCache.has(key)) return true;
+      galStart();
+      if (galWork.failed) return false; // (sample it here)
+      if (!galWork.pending.has(key)) {
+        const w = galWork.pool[galWork.next++ % galWork.pool.length];
+        galWork.pending.set(key, w);
+        w.postMessage({ key, rec });
+        galNote();
+      }
+      return null;
+    };
+    const recipePoints = (rec) => {
+      const key = JSON.stringify(rec);
+      let q = galaxyCache.get(key);
+      if (q) {
+        galaxyCache.delete(key);
+        galaxyCache.set(key, q); // the most recently used goes to the end
+        return q;
+      }
+      q = galaxyPoints(rec);
+      galaxyCache.set(key, q);
+      cachedPoints += q.n;
+      while (cachedPoints > LIVE_CACHE_POINTS && galaxyCache.size > 1) {
+        const [k0, q0] = galaxyCache.entries().next().value;
+        galaxyCache.delete(k0);
+        cachedPoints -= q0.n;
+      }
+      return q;
+    };
+    const liveGalaxies = (size) => {
+      const { eye, f, r, u, k } = gcam;
+      const half = size / 2;
+      const want = [];
+      for (const o of allObjects()) {
+        const i = o.inst;
+        if (!i?.galaxy) continue;
+        const sc = instSize(i, 'core') || 1;
+        const d = vsub(i.at, eye);
+        const dist = Math.hypot(d[0], d[1], d[2]);
+        const depth = vdot(d, f);
+        const px = (sc * k) / Math.max(dist, 1e-9);
+        if (dist > sc) {
+          if (px < LIVE_PX || depth < -sc) continue;
+          if (depth > 0) {
+            const x = (vdot(d, r) / depth) * k, y = (vdot(d, u) / depth) * k, reach = (sc * k) / depth;
+            if (Math.abs(x) - reach > half || Math.abs(y) - reach > half) continue; // off screen
+          }
+        }
+        want.push([dist > sc ? px : 1e9, o]);
+      }
+      want.sort((a, b) => b[0] - a[0]);
+      const chosen = []; // [object, how many of its points, brightness factor]
+      let fresh = 0;
+      let drawn = 0;
+      let more = false;
+      for (const [px, o] of want.slice(0, LIVE_MAX)) {
+        const rec = o.inst.galaxy;
+        const full = galaxyCache.get(JSON.stringify(rec))?.n ?? rec.n ?? 1800;
+        const step = Math.min(5, Math.max(0, Math.round(Math.log2(LIVE_FULL_PX / Math.min(px, 1e6))))); // 1, 1/2 … 1/32 of the points
+        const m = Math.min(full, Math.max(200, Math.ceil(full / 2 ** step)));
+        if (drawn + m > LIVE_POINTS) break;
+        if (!galaxyCache.has(JSON.stringify(rec))) {
+          const asked = recipeAsk(rec);
+          if (asked === null) continue; // (in a worker: drawn when it is back)
+          if (fresh && fresh + full > LIVE_GEN) { more = true; continue; }
+          fresh += full;
+        }
+        drawn += m;
+        chosen.push([o, m, Math.min(2, Math.sqrt(full / m))]);
+      }
+      const key = chosen.map(([o, m]) => `${o.name}@${o.inst.at.join(',')}/${o.inst.scale}/${o.inst.rot ?? ''}#${m}`).join('|');
+      if (key !== liveSky.key) {
+        const parts = chosen.map(([o, m, lift]) => [o, recipePoints(o.inst.galaxy), m, lift]);
+        const n = parts.reduce((s, [, q, m]) => s + Math.min(m, q.n), 0);
+        const data = new Float32Array(n * 8);
+        // the points are kept relative to an origin (the first galaxy's middle) and drawn relative to the eye from there: a float32 is
+        // ~2000 ly coarse at the cosmic dawn's 33 billion light years, which would snap a galaxy's points onto a grid
+        const origin = [...(parts[0]?.[0].inst.at ?? [0, 0, 0])];
+        let at = 0;
+        for (const [o, q, m, lift] of parts) {
+          const i = o.inst;
+          const s = instSize(i, 'core') || 1;
+          // the points' radius as for the Milky Way (~140 ly for its ~45 000 ly radius), in proportion to the galaxy: two galaxies of the
+          // same size on screen then shine alike (a galaxy's surface brightness does not change with distance)
+          const pointScale = Math.min(s, (LIVE_POINT_LY / 0.04) * Math.max(1, s / 45000)); // (a small galaxy keeps ~140 ly points)
+          const [ta, tb] = i.rot ?? [0, 0];
+          const [ca, sa, cb, sb] = [Math.cos(ta), Math.sin(ta), Math.cos(tb), Math.sin(tb)];
+          for (let j = 0, jn = Math.min(m, q.n); j < jn; j++) {
+            let x = q.p[3 * j] * s, y = q.p[3 * j + 1] * s, z = q.p[3 * j + 2] * s;
+            [y, z] = [y * ca - z * sa, y * sa + z * ca]; // the same turn as `instantiate`: tilt about x, then turn about y
+            [x, z] = [x * cb + z * sb, -x * sb + z * cb];
+            const c = q.c[j];
+            data[at] = x + (i.at[0] - origin[0]);
+            data[at + 1] = y + (i.at[1] - origin[1]);
+            data[at + 2] = z + (i.at[2] - origin[2]);
+            data[at + 3] = q.r[j] * pointScale; // a star cloud like the Milky Way's (~140 ly there), growing with the galaxy
+            data[at + 4] = ((c >> 16) & 255) / 255;
+            data[at + 5] = ((c >> 8) & 255) / 255;
+            data[at + 6] = (c & 255) / 255;
+            data[at + 7] = q.l[j] * lift;
+            at += 8;
+          }
+        }
+        liveSky = { key, n, data, origin, set: new Set(chosen.map(([o]) => o.inst)) };
+      }
+      if (more) redraw(); // the rest are sampled on the next frames
+    };
+    // the sky layers on WebGPU (src/sky-gpu.js) when the 3D view runs on WebGPU: one GPU path for the browser, Deno and a headset's
+    // browser; WebGL2 / the 2D canvas stay for the other views. A canvas keeps the API it was first given (__api).
+    let skyGpu = null;
+    let skyWait = Boolean(navigator.gpu) && !/[?&]gl\b/.test(location.search); // (from the start: the page asks for WebGPU first) a WebGPU view is being set up: the sky layers wait for it (a canvas given WebGL2 first could not take WebGPU)
+    const skyG = (canvas) => {
+      if (canvas.__api === 'gl') return null;
+      const g = ui.render.mode === 'gpu' && ui.render.kind === 'webgpu' && gpu?.device ? (skyGpu ??= createSkyGpu(gpu.device)) : null;
+      if (g) canvas.__api = 'gpu';
+      return canvas.__api === 'gpu' ? g : null;
+    };
+    // the nearest black hole in view darkens what lies behind it: its shadow (about 2.6 horizon radii across the bent light);
+    // so does a planet or a star whose ball is big on screen (the points are not depth tested against the scene)
+    const cloudShadow = () => {
+      const { eye, f, r, u, k } = gcam;
+      let shadow = [0, 0, 0, 0];
+      for (const o of allObjects()) {
+        if (!isHole(o.inst)) continue;
+        const d = vsub(o.inst.at, eye);
+        const depth = vdot(d, f);
+        if (depth <= 0) continue;
+        const rad = (HOLE_SHADOW * (instSize(o.inst, 'core') || 1) * k) / depth;
+        if (rad > shadow[2]) shadow = [(vdot(d, r) / depth) * k, (vdot(d, u) / depth) * k, rad, depth];
+      }
+      const ball = bigBall();
+      if (ball && ball.R > shadow[2]) shadow = [ball.x, -ball.y, ball.R, ball.depth];
+      return shadow;
+    };
+    const drawCloud = (size) => {
+      if (gcam && !gcam.ortho && !bench) liveGalaxies(size);
+      else if (liveSky.n) liveSky = { key: '', n: 0, data: null, set: new Set() };
+      if (xrState.session) return void (cloudCanvas.hidden = true); // (in VR the headset draws the clouds itself: xrSkyDraw)
+      if (skyWait) return;
+      const want = (cloud || liveSky.n) && gcam && !gcam.ortho && !bench;
+      const sg = want ? skyG(cloudCanvas) : null;
+      if (sg) {
+        const { eye, f, r, u, k } = gcam;
+        const sets = [];
+        if (cloud) sets.push({ data: cloud.data, n: cloud.n, eye });
+        if (liveSky.n) sets.push({ data: liveSky.data, n: liveSky.n, eye: vsub(eye, liveSky.origin) });
+        cloudCanvas.hidden = !sg.cloud(cloudCanvas, size, sets, { f, r, u, k, half: size / 2, hole: cloudShadow() });
+        if (cloudCanvas.hidden) cloudCanvas.__api = 'gl'; // (no WebGPU context on it: WebGL2 from the next frame)
+        return;
+      }
+      const g = want && cloudCanvas.__api !== 'gpu' ? cloudInit() : null;
+      cloudCanvas.hidden = !g || g.failed;
+      if (cloudCanvas.hidden) return;
+      cloudCanvas.__api = 'gl';
+      const { gl } = g;
+      const dpr = Math.min(2, globalThis.devicePixelRatio || 1);
+      const px = Math.round(size * dpr);
+      if (cloudCanvas.width !== px || cloudCanvas.height !== px) cloudCanvas.width = cloudCanvas.height = px;
+      gl.viewport(0, 0, px, px);
+      if (cloud && g.loaded !== cloud) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, g.buf);
+        gl.bufferData(gl.ARRAY_BUFFER, cloud.data, gl.STATIC_DRAW);
+        g.loaded = cloud;
+      }
+      if (liveSky.n && g.loaded2 !== liveSky) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, g.buf2);
+        gl.bufferData(gl.ARRAY_BUFFER, liveSky.data, gl.DYNAMIC_DRAW);
+        g.loaded2 = liveSky;
+      }
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_COLOR); // soft saturation: a dense core stays bright, not clipped white
+      gl.useProgram(g.prog);
+      gl.bindVertexArray(g.vao);
+      const { eye, f, r, u, k } = gcam;
+      gl.uniform3fv(g.u.uEye, eye);
+      gl.uniform3fv(g.u.uF, f);
+      gl.uniform3fv(g.u.uR, r);
+      gl.uniform3fv(g.u.uU, u);
+      gl.uniform1f(g.u.uK, k);
+      gl.uniform1f(g.u.uHalf, size / 2);
+      gl.uniform1f(g.u.uDpr, dpr);
+      gl.uniform4fv(g.u.uHole, cloudShadow());
+      if (cloud) gl.drawArrays(gl.POINTS, 0, cloud.n);
+      if (liveSky.n) {
+        gl.bindVertexArray(g.vao2);
+        gl.uniform3fv(g.u.uEye, vsub(eye, liveSky.origin)); // (the live points are relative to their origin; the subtraction in doubles)
+        gl.drawArrays(gl.POINTS, 0, liveSky.n);
+      }
+    };
+    // ---- A black hole (an instance with the bh-core material, e.g. Sagittarius A*) drawn by a small ray tracer instead of a ball
+    // in a flat ring: rays from the eye bend round it (a cheap Schwarzschild step), so the accretion disc shows above and below the
+    // shadow too, with a photon ring and the near side brightened (Doppler). Its own WebGL2 layer; only the square round the hole is
+    // computed (scissor), at half resolution, and nothing when it is only a few pixels (the glow sprite does that).
+    const holeCanvas = Object.assign(document.createElement('canvas'), { id: 'hole' });
+    holeCanvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none';
+    holeCanvas.hidden = true;
+    cloudCanvas.before(holeCanvas); // under the star cloud (screen-blended over it): the stars still show in front of it
+    let holeGl = null;
+    const isHole = (i) => i?.mats?.core === 'bh-core';
+    const HOLE_DISC = [2.85, 13]; // the accretion disc from just outside the last stable orbit (3) to far out, in horizon radii
+    const HOLE_REACH = 15; // the tracer's ball: the disc and the bent light inside it
+    const HOLE_CORE = 2.75; // the black ball reaches out to the disc's inner edge (the bending is still that of a horizon of 1)
+    const HOLE_SHADOW = 3.7;
+    const HOLE_MAX = 4; // traced at once
+    let traced = new Set(); // how far its shadow reaches on screen, with the bending (hides the stars behind it)
+    const HOLE_FS = `#version 300 es
+        precision highp float;
+        uniform vec3 uEye, uF, uR, uU, uC, uN, uE1;
+        uniform float uK, uHalf, uRs, uScale, uH, uIn, uOut, uB, uCore;
+        out vec4 o;
+        float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+        float vnoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+        }
+        // the same noise, periodic in x with period per (an integer): round the disc the gas closes up without a seam
+        float hashP(vec2 i, float per) { i.x = mod(i.x, per); return hash(i); }
+        float pnoise(vec2 p, float per) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(mix(hashP(i, per), hashP(i + vec2(1.0, 0.0), per), f.x), mix(hashP(i + vec2(0.0, 1.0), per), hashP(i + vec2(1.0, 1.0), per), f.x), f.y);
+        }
+        float pfbm(vec2 p, float per) {
+          float s = 0.0;
+          float a = 0.5;
+          for (int i = 0; i < 4; i++) { s += a * pnoise(p, per); p = p * 2.0 + vec2(1.7, 9.2); per *= 2.0; a *= 0.5; }
+          return s;
+        }
+        float fbm(vec2 p) { // clumpy gas: four octaves
+          float s = 0.0;
+          float a = 0.5;
+          for (int i = 0; i < 4; i++) { s += a * vnoise(p); p = p * 2.03 + vec2(1.7, 9.2); a *= 0.5; }
+          return s;
+        }
+        void main() {
+          vec2 q = vec2(gl_FragCoord.x, uH - gl_FragCoord.y) / uScale;           // panel pixels
+          vec3 dir = normalize(uF + (q.x - uHalf) / uK * uR - (q.y - uHalf) / uK * uU);
+          vec3 p = (uEye - uC) / uRs;                                              // the hole's own units: horizon radius 1
+          vec3 v = dir;
+          float B = uB;                                                            // nothing bends noticeably beyond this
+          float b = dot(p, v);
+          float c = dot(p, p) - B * B;
+          float disc = b * b - c;
+          if (disc < 0.0) discard;
+          float t0 = -b - sqrt(disc);
+          if (t0 > 0.0) p += v * t0;
+          float h2 = dot(cross(p, v), cross(p, v));
+          vec3 E2 = cross(uN, uE1);
+          vec3 col = vec3(0.0);
+          float a = 0.0;
+          float minR = 1e9;
+          for (int i = 0; i < 150; i++) {
+            float r = length(p);
+            minR = min(minR, r);
+            if (r < uCore) { a = 1.0; break; }                                     // into the black ball: the shadow
+            float dt = clamp(0.07 * r, 0.015, 0.5);
+            vec3 pn = p + v * dt;
+            v = normalize(v - 1.5 * h2 * p / pow(r, 5.0) * dt);                   // the bending
+            float s0 = dot(p, uN);
+            float s1 = dot(pn, uN);
+            if (s0 * s1 < 0.0) {
+              vec3 x = mix(p, pn, s0 / (s0 - s1));
+              float rr = length(x);
+              if (rr > uIn && rr < uOut) {
+                vec3 tang = normalize(cross(uN, x));                               // the disc turns this way
+                float dop = 1.0 + 0.45 * dot(tang, -v);                            // the side coming at us is brighter
+                float t = (rr - uIn) / (uOut - uIn);                               // 0 at the inner edge, 1 at the outer
+                float heat = pow(uIn / rr, 1.25);
+                float ang = atan(dot(x, E2), dot(x, uE1));
+                // gas in rings, sheared round (the inner part has gone round further): clumps along the orbit
+                float u = ang / 6.2831853;                                           // 0..1 round the disc (with a jump of 1)
+                float gas = pfbm(vec2(u * 19.0 + 7.0 / sqrt(rr), rr * 2.6), 19.0) * 1.35;
+                gas *= 0.55 + 0.45 * pfbm(vec2(u * 6.0, rr * 9.0), 6.0);
+                // the colour of very hot gas: white with a touch of blue inside, warmer white further out; the Doppler shift turns
+                // the side coming at us bluer (and brighter), the side going away redder (and dimmer)
+                vec3 base = mix(vec3(0.82, 0.88, 1.0), vec3(1.0, 0.9, 0.78), smoothstep(0.0, 0.8, t));
+                float shift = clamp((dop - 1.0) * 2.4, -1.0, 1.0);
+                vec3 tint = shift > 0.0 ? mix(base, vec3(0.62, 0.74, 1.0), shift) : mix(base, vec3(1.0, 0.42, 0.14), -shift);
+                vec3 dc = tint * (0.45 + 2.2 * heat) * dop * dop * dop * gas;
+                float da = smoothstep(1.0, 0.55, t) * smoothstep(0.0, 0.06, t) * clamp(gas * 0.95, 0.0, 0.9);
+                col += (1.0 - a) * dc * da;
+                a += (1.0 - a) * da;
+                if (a > 0.985) break;
+              }
+            }
+            p = pn;
+            if (r > B + 0.5 && dot(p, v) > 0.0) break;                             // got away
+          }
+          float ring = exp(-pow((minR - 1.52) * 7.0, 2.0)) * (1.0 - a);           // the photon ring: rays that nearly circled
+          col += vec3(0.95, 0.92, 1.0) * ring * 0.9;
+          a = max(a, ring * 0.6);
+          o = vec4(col, a);                                                        // (premultiplied)
+        }`;
+    const holeInit = () => {
+      if (holeGl) return holeGl;
+      const gl = holeCanvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false });
+      if (!gl) return (holeGl = { failed: true });
+      const sh = (type, src) => {
+        const x = gl.createShader(type);
+        gl.shaderSource(x, src);
+        gl.compileShader(x);
+        if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) console.warn('hole shader:', gl.getShaderInfoLog(x));
+        return x;
+      };
+      const prog = gl.createProgram();
+      gl.attachShader(prog, sh(gl.VERTEX_SHADER, `#version 300 es
+        in vec2 aP; void main() { gl_Position = vec4(aP, 0.0, 1.0); }`));
+      gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, HOLE_FS));
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return (holeGl = { failed: true });
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      const loc = gl.getAttribLocation(prog, 'aP');
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+      const u = Object.fromEntries(['uEye', 'uF', 'uR', 'uU', 'uC', 'uN', 'uE1', 'uK', 'uHalf', 'uRs', 'uScale', 'uH', 'uIn', 'uOut', 'uB', 'uCore'].map((n) => [n, gl.getUniformLocation(prog, n)]));
+      return (holeGl = { gl, prog, vao, u });
+    };
+    // the disc's axis: the prototype's up, turned like `instantiate` does (tilt about x, then turn about y)
+    const holeAxis = (i) => {
+      const [ta, tb] = i.rot ?? [0, 0];
+      return [Math.sin(ta) * Math.sin(tb), Math.cos(ta), Math.sin(ta) * Math.cos(tb)];
+    };
+    // which holes are traced this frame and where: [{ i, d (eye to the hole), N, E1, rs, scissor }], at most HOLE_MAX, the biggest
+    const holePlans = (size) => {
+      const { eye, f, r, u: up, k } = gcam;
+      const holes = allObjects().filter((o) => isHole(o.inst));
+      const ranked = holes
+        .map((o) => [o, ((HOLE_REACH * (instSize(o.inst, 'core') || 1)) * k) / Math.max(1e-9, Math.hypot(...vsub(o.inst.at, eye)))])
+        .filter(([, p]) => p >= 6)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, HOLE_MAX);
+      const plans = [];
+      for (const [o] of ranked) {
+        const i = o.inst;
+        const rs = instSize(i, 'core') || i.scale || 1; // the ball's radius is the horizon
+        const d = vsub(i.at, eye);
+        const depth = vdot(d, f);
+        const R = HOLE_REACH * rs; // the bending reach (the disc and its bent image are inside)
+        const pxR = (R * k) / Math.max(depth, 1e-9);
+        if (depth <= R * 0.2 && Math.hypot(...d) > R) continue; // behind
+        if (pxR < 6) continue; // a few pixels: the glow sprite is enough
+        const half = size / 2;
+        let sc = [0, 0, size, size];
+        if (Math.hypot(...d) > R * 1.05) {
+          const cx = half + (vdot(d, r) / depth) * k;
+          const cy = half - (vdot(d, up) / depth) * k;
+          sc = [Math.max(0, cx - pxR * 1.05), Math.max(0, cy - pxR * 1.05), Math.min(size, cx + pxR * 1.05), Math.min(size, cy + pxR * 1.05)];
+          if (sc[2] <= sc[0] || sc[3] <= sc[1]) continue;
+        }
+        const N = holeAxis(i);
+        const e1 = Math.abs(N[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+        const E1 = vsub(e1, N.map((c) => c * vdot(e1, N)));
+        const el = Math.hypot(...E1);
+        plans.push({ i, d, N, E1: E1.map((c) => c / el), rs, scissor: sc });
+      }
+      traced = new Set(ranked.map(([o]) => o.inst));
+      return plans;
+    };
+    // will a tracer draw the holes (the disc faces of the mesh then go)? WebGPU's (asked for or set up) or WebGL2's; asking must not
+    // give the canvas a WebGL2 context while WebGPU is still coming
+    const holeTracerReady = () => holeCanvas.__api === 'gpu' || (holeCanvas.__api !== 'gl' && (skyWait || (ui.render.mode === 'gpu' && ui.render.kind === 'webgpu' && Boolean(gpu?.device)))) || Boolean(holeInit() && !holeGl.failed);
+    let holeTracing = false; // the tracer drew this frame (its holes need no glow sprite)
+    const drawHoles = (size) => {
+      holeTracing = false;
+      if (xrState.session) return void (holeCanvas.hidden = true); // (the desktop's ray tracer: not in the headset)
+      if (skyWait) return;
+      const any = gcam && !gcam.ortho && !bench && allObjects().some((o) => isHole(o.inst));
+      const sg = any ? skyG(holeCanvas) : null;
+      if (sg) {
+        const { f, r, u, k } = gcam;
+        const cam = { f, r, u, k, half: size / 2 };
+        const plans = holePlans(size);
+        holeCanvas.hidden = !sg.hole(holeCanvas, size, plans.map((h) => ({ cam, c: h.d, n: h.N, e1: h.E1, rs: h.rs, scissor: h.scissor, inR: HOLE_DISC[0], outR: HOLE_DISC[1], B: HOLE_REACH, core: HOLE_CORE })));
+        holeTracing = !holeCanvas.hidden;
+        if (holeCanvas.hidden) holeCanvas.__api = 'gl';
+        return;
+      }
+      const g = any && holeCanvas.__api !== 'gpu' ? holeInit() : null;
+      holeCanvas.hidden = !g || g.failed;
+      if (holeCanvas.hidden) return void (traced = new Set());
+      holeCanvas.__api = 'gl';
+      holeTracing = true;
+      const { gl, u } = g;
+      const dpr = Math.min(2, globalThis.devicePixelRatio || 1);
+      const scale = dpr * 0.5; // half resolution: the tracer is the costly part
+      const px = Math.max(1, Math.round(size * scale));
+      if (holeCanvas.width !== px || holeCanvas.height !== px) holeCanvas.width = holeCanvas.height = px;
+      gl.viewport(0, 0, px, px);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.useProgram(g.prog);
+      gl.bindVertexArray(g.vao);
+      const { f, r, u: up, k } = gcam;
+      for (const h of holePlans(size)) {
+        const [x0, y0, x1, y1] = h.scissor;
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(Math.floor(x0 * scale), Math.floor((size - y1) * scale), Math.ceil((x1 - x0) * scale) + 1, Math.ceil((y1 - y0) * scale) + 1);
+        gl.uniform3fv(u.uEye, [0, 0, 0]); // eye-relative (in doubles here): far holes keep their precision in the float shader
+        gl.uniform3fv(u.uF, f);
+        gl.uniform3fv(u.uR, r);
+        gl.uniform3fv(u.uU, up);
+        gl.uniform3fv(u.uC, h.d);
+        gl.uniform3fv(u.uN, h.N);
+        gl.uniform3fv(u.uE1, h.E1);
+        gl.uniform1f(u.uK, k);
+        gl.uniform1f(u.uHalf, size / 2);
+        gl.uniform1f(u.uRs, h.rs);
+        gl.uniform1f(u.uScale, scale);
+        gl.uniform1f(u.uH, px);
+        gl.uniform1f(u.uIn, HOLE_DISC[0]);
+        gl.uniform1f(u.uOut, HOLE_DISC[1]);
+        gl.uniform1f(u.uB, HOLE_REACH);
+        gl.uniform1f(u.uCore, HOLE_CORE);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+      gl.disable(gl.SCISSOR_TEST);
+    };
+    const XR_HOLE_PRE = `          vec2 q = vec2(gl_FragCoord.x, uH - gl_FragCoord.y) / uScale;           // panel pixels
+          vec3 dir = normalize(uF + (q.x - uHalf) / uK * uR - (q.y - uHalf) / uK * uU);`;
+    // ---- The black holes in the headset: the same ray tracer, into each eye's viewport of the XR framebuffer (after the sky, so the
+    // shadow and the disc lie over the stars behind; the cockpit is drawn after it). The ray of a pixel comes from the eye's own
+    // projection and view (the view may carry the star map's scale, so its 3 × 3 is inverted, not transposed).
+    let xrHoleGl = null;
+    const xrHoleInit = (gl) => {
+      const sh = (type, src) => {
+        const x = gl.createShader(type);
+        gl.shaderSource(x, src);
+        gl.compileShader(x);
+        if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) xrLog(`hole shader: ${gl.getShaderInfoLog(x)}`, true);
+        return x;
+      };
+      const fs = HOLE_FS.replace('out vec4 o;', 'uniform vec4 uVp, uPj; uniform mat3 uM;\n        out vec4 o;').replace(XR_HOLE_PRE, `vec2 ndc = (gl_FragCoord.xy - uVp.xy) / uVp.zw * 2.0 - 1.0;
+          vec3 dir = normalize(uM * vec3((ndc.x + uPj.x) / uPj.z, (ndc.y + uPj.y) / uPj.w, -1.0));`);
+      const prog = gl.createProgram();
+      gl.attachShader(prog, sh(gl.VERTEX_SHADER, `#version 300 es
+        in vec2 aP; void main() { gl_Position = vec4(aP, 0.0, 1.0); }`));
+      gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs));
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return { failed: true };
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      const loc = gl.getAttribLocation(prog, 'aP');
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+      gl.bindVertexArray(null);
+      const u = Object.fromEntries(['uEye', 'uC', 'uN', 'uE1', 'uRs', 'uIn', 'uOut', 'uB', 'uCore', 'uVp', 'uPj', 'uM'].map((n) => [n, gl.getUniformLocation(prog, n)]));
+      // the half-resolution layer (the tracer is the costly part: a quarter of the pixels) and its upscaling onto the eye
+      const comp = gl.createProgram();
+      gl.attachShader(comp, sh(gl.VERTEX_SHADER, `#version 300 es
+        in vec2 aP; out vec2 vUv; void main() { vUv = aP * 0.5 + 0.5; gl_Position = vec4(aP, 0.0, 1.0); }`));
+      gl.attachShader(comp, sh(gl.FRAGMENT_SHADER, `#version 300 es
+        precision mediump float; uniform sampler2D uT; uniform vec2 uUv; in vec2 vUv; out vec4 o;
+        void main() { o = texture(uT, vUv * uUv); }`));
+      gl.linkProgram(comp);
+      if (!gl.getProgramParameter(comp, gl.LINK_STATUS)) return { failed: true };
+      const cvao = gl.createVertexArray();
+      gl.bindVertexArray(cvao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      const cl = gl.getAttribLocation(comp, 'aP');
+      gl.enableVertexAttribArray(cl);
+      gl.vertexAttribPointer(cl, 2, gl.FLOAT, false, 0, 0);
+      gl.bindVertexArray(null);
+      return { prog, vao, u, comp, cvao, cu: { uT: gl.getUniformLocation(comp, 'uT'), uUv: gl.getUniformLocation(comp, 'uUv') }, tex: null, fbo: null, tw: 0, th: 0 };
+    };
+    let xrHoleList = { at: -1e9, scene: null, list: [] };
+    const XR_HOLE_RES = 0.5; // the tracer's resolution in the headset (of the eye's)
+    const xrHoleDraw = (gl, P, V, vp, origin, fb = null) => {
+      if (!space() || bench) return;
+      const now = performance.now();
+      if (now - xrHoleList.at > 1000 || xrHoleList.scene !== scene) xrHoleList = { at: now, scene, list: allObjects().filter((o) => isHole(o.inst)) };
+      if (!xrHoleList.list.length) return;
+      const G = (xrHoleGl ??= xrHoleInit(gl));
+      if (G.failed) return;
+      // the view's 3 × 3 (column-major) inverted, and the eye in the shifted scene
+      const a = [V[0], V[1], V[2], V[4], V[5], V[6], V[8], V[9], V[10]]; // columns
+      const m = (r, c) => a[c * 3 + r];
+      const det = m(0, 0) * (m(1, 1) * m(2, 2) - m(1, 2) * m(2, 1)) - m(0, 1) * (m(1, 0) * m(2, 2) - m(1, 2) * m(2, 0)) + m(0, 2) * (m(1, 0) * m(2, 1) - m(1, 1) * m(2, 0));
+      if (!det) return;
+      const inv = [
+        (m(1, 1) * m(2, 2) - m(1, 2) * m(2, 1)) / det, (m(0, 2) * m(2, 1) - m(0, 1) * m(2, 2)) / det, (m(0, 1) * m(1, 2) - m(0, 2) * m(1, 1)) / det,
+        (m(1, 2) * m(2, 0) - m(1, 0) * m(2, 2)) / det, (m(0, 0) * m(2, 2) - m(0, 2) * m(2, 0)) / det, (m(0, 2) * m(1, 0) - m(0, 0) * m(1, 2)) / det,
+        (m(1, 0) * m(2, 1) - m(1, 1) * m(2, 0)) / det, (m(0, 1) * m(2, 0) - m(0, 0) * m(2, 1)) / det, (m(0, 0) * m(1, 1) - m(0, 1) * m(1, 0)) / det,
+      ]; // row-major rows of the inverse
+      const mulInv = (v) => [inv[0] * v[0] + inv[1] * v[1] + inv[2] * v[2], inv[3] * v[0] + inv[4] * v[1] + inv[5] * v[2], inv[6] * v[0] + inv[7] * v[1] + inv[8] * v[2]];
+      const o0 = origin ?? [0, 0, 0], eye = mulInv([-V[12], -V[13], -V[14]]).map((c, i) => c + o0[i]); // (in the scene itself)
+      const k = Math.max(P[0], P[5]) * Math.max(vp.width, vp.height) / 2; // pixels per unit at depth 1
+      const ranked = xrHoleList.list
+        .map((o) => {
+          const rs = instSize(o.inst, 'core') || o.inst.scale || 1;
+          const d = vsub(o.inst.at, eye), dist = Math.hypot(...d);
+          return { o, rs, d, dist, px: ((HOLE_REACH * rs) * k) / Math.max(1e-30, dist) };
+        })
+        .filter((h) => h.px >= 6)
+        .sort((x, y) => y.px - x.px)
+        .slice(0, 2);
+      if (!ranked.length) return;
+      // into the half-resolution layer first
+      const w2 = Math.max(1, Math.round(vp.width * XR_HOLE_RES)), h2 = Math.max(1, Math.round(vp.height * XR_HOLE_RES));
+      if (!G.fbo || G.tw < w2 || G.th < h2) {
+        if (G.tex) (gl.deleteTexture(G.tex), gl.deleteFramebuffer(G.fbo));
+        G.tw = Math.max(w2, G.tw);
+        G.th = Math.max(h2, G.th);
+        G.tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, G.tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, G.tw, G.th, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        G.fbo = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, G.fbo);
+        gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, G.tex, 0);
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, G.fbo);
+      gl.viewport(0, 0, w2, h2);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.useProgram(G.prog);
+      gl.bindVertexArray(G.vao);
+      gl.disable(gl.DEPTH_TEST);
+      gl.depthMask(false);
+      gl.disable(gl.BLEND);
+      gl.enable(gl.SCISSOR_TEST);
+      const half = { x: 0, y: 0, width: w2, height: h2 };
+      const rows = [inv[0], inv[3], inv[6], inv[1], inv[4], inv[7], inv[2], inv[5], inv[8]]; // (column-major for the shader)
+      gl.uniformMatrix3fv(G.u.uM, false, rows);
+      gl.uniform4f(G.u.uVp, 0, 0, w2, h2);
+      gl.uniform4f(G.u.uPj, P[8], P[9], P[0], P[5]);
+      let drawn = false;
+      for (const h of ranked) {
+        const R = HOLE_REACH * h.rs;
+        // the square on screen round the reach (the whole viewport when the eye is inside it or it is beside / behind the eye)
+        let box = [0, 0, w2, h2];
+        const dv = [V[0] * h.d[0] + V[4] * h.d[1] + V[8] * h.d[2], V[1] * h.d[0] + V[5] * h.d[1] + V[9] * h.d[2], V[2] * h.d[0] + V[6] * h.d[1] + V[10] * h.d[2]];
+        const sc = Math.hypot(V[0], V[1], V[2]); // (the view's scale: the reach in view units)
+        const Rv = R * sc, zf = -dv[2];
+        if (h.dist > R * 1.05 && zf > Rv * 1.05) {
+          const nx = (P[0] * dv[0] + P[8] * dv[2]) / zf, ny = (P[5] * dv[1] + P[9] * dv[2]) / zf;
+          const rx = (P[0] * Rv) / Math.sqrt(Math.max(1e-30, zf * zf - Rv * Rv)) * 1.1, ry = (P[5] * Rv) / Math.sqrt(Math.max(1e-30, zf * zf - Rv * Rv)) * 1.1;
+          const x0 = Math.max(-1, nx - rx), x1 = Math.min(1, nx + rx), y0 = Math.max(-1, ny - ry), y1 = Math.min(1, ny + ry);
+          if (x1 <= x0 || y1 <= y0) continue;
+          box = [((x0 + 1) / 2) * half.width, ((y0 + 1) / 2) * half.height, ((x1 - x0) / 2) * half.width, ((y1 - y0) / 2) * half.height];
+        } else if (zf < -R * sc * 1.05) continue; // all behind
+        gl.scissor(Math.floor(box[0]), Math.floor(box[1]), Math.ceil(box[2]) + 1, Math.ceil(box[3]) + 1);
+        const N = holeAxis(h.o.inst);
+        const e1 = Math.abs(N[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+        const E1 = vsub(e1, N.map((c) => c * vdot(e1, N)));
+        const el = Math.hypot(...E1);
+        gl.uniform3fv(G.u.uEye, [0, 0, 0]);
+        gl.uniform3fv(G.u.uC, h.d); // (eye-relative, in doubles here)
+        gl.uniform3fv(G.u.uN, N);
+        gl.uniform3fv(G.u.uE1, E1.map((c) => c / el));
+        gl.uniform1f(G.u.uRs, h.rs);
+        gl.uniform1f(G.u.uIn, HOLE_DISC[0]);
+        gl.uniform1f(G.u.uOut, HOLE_DISC[1]);
+        gl.uniform1f(G.u.uB, HOLE_REACH);
+        gl.uniform1f(G.u.uCore, HOLE_CORE);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        drawn = true;
+      }
+      gl.disable(gl.SCISSOR_TEST);
+      // then upscaled onto the eye (premultiplied: the shadow covers, the disc glows over the stars)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      gl.viewport(vp.x, vp.y, vp.width, vp.height);
+      if (drawn) {
+        gl.useProgram(G.comp);
+        gl.bindVertexArray(G.cvao);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, G.tex);
+        gl.uniform1i(G.cu.uT, 0);
+        gl.uniform2f(G.cu.uUv, w2 / G.tw, h2 / G.th);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+      gl.disable(gl.BLEND);
+      gl.depthMask(true);
+      gl.enable(gl.DEPTH_TEST);
+      gl.bindVertexArray(null);
+    };
+    const glowCanvas = Object.assign(document.createElement('canvas'), { id: 'glow' });
+    glowCanvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none';
+    frame.append(glowCanvas);
+    let glowCtx = null;
+    const glowCtx2d = () => (glowCtx ??= glowCanvas.getContext('2d'));
+    const glowSprites = new Map();
+    // a star's glow colour: 4 bits a channel, the pale tints pushed so the glow reads as the star's colour
+    const glowRgb = (color) => {
+      const c = /^#[0-9a-f]{6}$/i.test(color ?? '') ? color : '#ffffff';
+      const base = [1, 3, 5].map((i) => parseInt(c[i] + c[i], 16));
+      const lum = (base[0] + base[1] + base[2]) / 3;
+      return base.map((v) => Math.max(0, Math.min(255, Math.round(lum + (v - lum) * 1.8))));
+    };
+    const glowSprite = (color) => {
+      const c = /^#[0-9a-f]{6}$/i.test(color ?? '') ? color : '#ffffff';
+      const key = `${c[1]}${c[3]}${c[5]}`; // 4 bits per channel: a few hundred sprites at most
+      let s = glowSprites.get(key);
+      if (!s) {
+        s = document.createElement('canvas');
+        s.width = s.height = 32;
+        const g = s.getContext('2d');
+        const rgb = glowRgb(color);
+        const grad = g.createRadialGradient(16, 16, 0, 16, 16, 16);
+        grad.addColorStop(0, `rgba(${rgb.map((v) => Math.round(v + (255 - v) * 0.35))},1)`);
+        grad.addColorStop(0.15, `rgba(${rgb},0.95)`);
+        grad.addColorStop(0.5, `rgba(${rgb},0.3)`);
+        grad.addColorStop(1, `rgba(${rgb},0)`);
+        g.fillStyle = grad;
+        g.fillRect(0, 0, 32, 32);
+        glowSprites.set(key, s);
+      }
+      return s;
+    };
+    // ---- The floating origin (a star map only). A float32 keeps ~7 digits: a real star 4 ly away (radius 1e-7 ly) or a planet
+    // would crumble on the GPU. So the scene, the marks and the camera go to the GPU relative to `renderOrigin`, which jumps to the
+    // middle of the nearest object once that object's size is finer than the float32 grid at the current origin can show
+    // (a moved origin means one new upload of the scene; in the Solar System the Sun's origin, 0, is fine for every planet).
+    let renderOrigin = null;
+    let shiftCache = { mesh: null, o: null, out: null };
+    let pickOriginAt = 0;
+    const pickOrigin = () => {
+      if (storySkin) return (renderOrigin = null); // animation channels already use the story's local metre frame
+      if (!space() || drive()) return (renderOrigin = null);
+      if (xrState.session) {
+        const now = performance.now();
+        if (now - pickOriginAt < 250) return renderOrigin;
+        pickOriginAt = now;
+      }
+      const e = eyeNow();
+      let best = null, bd = Infinity;
+      for (const o of allObjects()) {
+        const i = o.inst;
+        if (!i || i.far) continue;
+        const sz = instSize(i, 'core') || 1;
+        const d = Math.hypot(i.at[0] - e[0], i.at[1] - e[1], i.at[2] - e[2]) - sz;
+        if (d < bd) ((bd = d), (best = { at: i.at, sz }));
+      }
+      if (!best) return renderOrigin;
+      const o = renderOrigin ?? [0, 0, 0];
+      const off = Math.hypot(best.at[0] - o[0], best.at[1] - o[1], best.at[2] - o[2]);
+      const grain = Math.max(off, Math.hypot(...vsub(e, o))) * 1.2e-7; // the float32 step there
+      if (grain > best.sz * 0.002 && bd < best.sz * 1e5) renderOrigin = Math.hypot(...best.at) * 1.2e-7 < best.sz * 0.002 ? null : [...best.at];
+      return renderOrigin;
+    };
+    const shiftMesh = (mesh, o) => {
+      if (!o) return mesh;
+      if (shiftCache.mesh !== mesh || shiftCache.o !== o) shiftCache = { mesh, o, out: { ...mesh, positions: mesh.positions.map((p) => [p[0] - o[0], p[1] - o[1], p[2] - o[2]]) } };
+      return shiftCache.out;
+    };
+    // the per-object meshes the GPU caches by (sceneParts): shifted once per origin, each kept while the origin stays
+    let partsCache = { o: null, map: new WeakMap() };
+    const shiftParts = (parts, o) => {
+      if (!o) return parts;
+      if (partsCache.o !== o) partsCache = { o, map: new WeakMap() };
+      return parts.map((m) => {
+        let out = partsCache.map.get(m);
+        if (!out) partsCache.map.set(m, (out = { ...m, positions: m.positions.map((p) => [p[0] - o[0], p[1] - o[1], p[2] - o[2]]) }));
+        return out;
+      });
+    };
+    // the shader planets (the engine's planet.ts): every instance with a `planet` recipe, at its place (moved with the floating
+    // origin), its core size, lit from the scene's origin (the Sun of a star map); its plain sphere stays under it
+    let planetObjs = { scene: null, list: [] };
+    const scenePlanets = (o) => {
+      const out = [];
+      const t = performance.now() / 1000;
+      if (planetObjs.scene !== scene) planetObjs = { scene, list: allObjects().filter((ob) => ob.inst?.planet) };
+      for (const ob of planetObjs.list) {
+        const i = ob.inst;
+        if (!i?.planet) continue;
+        const L = i.planet.light ?? [0, 0, 0]; // (its own star: an exoplanet; else the scene's origin, the Sun)
+        out.push({ ...i.planet, center: o ? vsub(i.at, o) : i.at, radius: instSize(i, 'core') || 1, light: o ? vsub(L, o) : L, time: t });
+      }
+      return out.length ? out : undefined;
+    };
+    const shiftMarks = (marks, o) => (o ? marks.map((m) => ({ ...m, lines: m.lines.map((l) => l.map((p) => [p[0] - o[0], p[1] - o[1], p[2] - o[2]])) })) : marks);
+    const shiftScreens = (screens, o) => (o && screens?.length ? screens.map((sc) => ({ ...sc, corners: sc.corners.map((p) => [p[0] - o[0], p[1] - o[1], p[2] - o[2]]) })) : screens);
+    const shiftInstances = (data, o) => {
+      if (!o || !data?.length) return data;
+      const out = new Float32Array(data);
+      for (let k = 0; k < out.length; k += 15) ((out[k] -= o[0]), (out[k + 1] -= o[1]), (out[k + 2] -= o[2]));
+      return out;
+    };
+    // in the Solar System the light comes from the Sun (the origin): its direction as seen at the object nearest to the eye
+    let sunDirCache = { t: 0, v: null };
+    const sunDirection = () => {
+      const now = performance.now();
+      if (now - sunDirCache.t < 500) return sunDirCache.v; // (it changes slowly: a loop over every object twice a second is enough)
+      sunDirCache = { t: now, v: sunDirectionNow() };
+      return sunDirCache.v;
+    };
+    const sunDirectionNow = () => {
+      const e = eyeNow();
+      if (Math.hypot(...e) > 0.01) return null; // (outside ~630 AU: the usual light)
+      let best = null, bd = Infinity;
+      for (const o of allObjects()) {
+        const i = o.inst;
+        if (!i || Math.hypot(...i.at) > 0.01 || Math.hypot(...i.at) < 1e-9) continue;
+        const d = Math.hypot(...vsub(i.at, e));
+        if (d < bd) ((bd = d), (best = i.at));
+      }
+      const c = best ?? e;
+      const l = Math.hypot(...c);
+      return l > 0 ? c.map((v) => -v / l) : null;
+    };
+    // a length in light years as it reads best: ly, AU (astronomical units) or km (the Solar System at its true scale)
+    const LY_AU = 63241.077, LY_KM = 9.4607304725808e12;
+    const lyText = (x) => {
+      const f = (v) => (v >= 1e9 ? `${(v / 1e9).toFixed(1)}G` : v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e4 ? `${(v / 1e3).toFixed(1)}k` : v >= 100 ? v.toFixed(0) : v >= 1 ? v.toFixed(1) : v.toFixed(2));
+      return x >= 0.01 || x === 0 ? `${f(x)} ly` : x * LY_AU >= 0.01 ? `${f(x * LY_AU)} AU` : `${f(x * LY_KM)} km`;
+    };
+    // the non-galaxy instance (a planet, a star) that is biggest on screen, if it is over 2 px: { x, y (CSS px), R, depth, i }
+    const bigBall = () => {
+      if (!gcam || gcam.ortho) return null;
+      const { eye, f, r, u, k } = gcam;
+      let best = null;
+      for (const o of allObjects()) {
+        const i = o.inst;
+        if (!i || i.far || isHole(i)) continue;
+        const dx = i.at[0] - eye[0], dy = i.at[1] - eye[1], dz = i.at[2] - eye[2];
+        const depth = dx * f[0] + dy * f[1] + dz * f[2];
+        if (depth <= 0) continue;
+        const R = ((instSize(i, 'core') || 0) * k) / depth;
+        if (R > 2 && (!best || R > best.R)) best = { x: ((dx * r[0] + dy * r[1] + dz * r[2]) / depth) * k, y: -((dx * u[0] + dy * u[1] + dz * u[2]) / depth) * k, R, depth, i };
+      }
+      return best;
+    };
+    const GLOW_RANGE = 7000; // light years: the glow of stars farther than this is not drawn
+    const drawGlow = (size) => {
+      if (xrState.session) return void (glowCanvas.hidden = true); // (in VR the glows are drawn into the headset: xrSkyDraw)
+      const stars = allObjects().filter((o) => o.inst?.glow);
+      if (skyWait) return;
+      glowCanvas.hidden = !stars.length || !gcam || gcam.ortho || Boolean(bench);
+      if (glowCanvas.hidden) return;
+      const sg = skyG(glowCanvas);
+      if (!sg && glowCanvas.__api === 'gpu') return void (glowCanvas.hidden = true); // (a canvas keeps its first API: no 2D on it now)
+      const dpr = Math.min(2, globalThis.devicePixelRatio || 1);
+      const px = Math.round(size * dpr);
+      const ctx = sg ? null : (glowCanvas.__api = 'gl', glowCtx2d());
+      if (ctx) {
+        if (glowCanvas.width !== px || glowCanvas.height !== px) glowCanvas.width = glowCanvas.height = px;
+        ctx.clearRect(0, 0, px, px);
+        ctx.globalCompositeOperation = 'lighter';
+      }
+      let sprites = sg ? new Float32Array(Math.min(stars.length, 65536) * 8) : null, ns = 0;
+      const { eye, f, r, u, k } = gcam;
+      const half = size / 2;
+      // a black hole's shadow (as the cloud's: HOLE_SHADOW horizon radii on screen) hides the glows behind it
+      const shadows = [];
+      for (const o of stars) {
+        const i = o.inst;
+        if (!isHole(i)) continue;
+        const dx = i.at[0] - eye[0], dy = i.at[1] - eye[1], dz = i.at[2] - eye[2];
+        const depth = dx * f[0] + dy * f[1] + dz * f[2];
+        if (depth < 1e-3) continue;
+        const R = (HOLE_SHADOW * (instSize(i, 'core') || 1) * k) / depth;
+        if (R < 1.5) continue;
+        shadows.push({ x: half + ((dx * r[0] + dy * r[1] + dz * r[2]) / depth) * k, y: half - ((dx * u[0] + dy * u[1] + dz * u[2]) / depth) * k, depth, R, i });
+      }
+      const ball = bigBall(); // the biggest planet / star ball on screen hides the glows behind it
+      if (ball) shadows.push({ ...ball, x: half + ball.x, y: half + ball.y, hard: true });
+      const shade = (x, y, depth, i) => {
+        let a = 1;
+        for (const h of shadows) {
+          if (h.i === i || depth <= h.depth) continue; // only what is behind the hole
+          const d = Math.hypot(x - h.x, y - h.y);
+          if (d < h.R) a *= h.hard ? 0 : Math.max(0, Math.min(1, (d - h.R * 0.85) / (h.R * 0.15))); // a soft rim (a ball: none)
+        }
+        return a;
+      };
+      for (const o of stars) {
+        const i = o.inst;
+        const dx = i.at[0] - eye[0], dy = i.at[1] - eye[1], dz = i.at[2] - eye[2];
+        const depth = dx * f[0] + dy * f[1] + dz * f[2];
+        if (depth < 1e-3) continue;
+        if (!i.far && dx * dx + dy * dy + dz * dz > GLOW_RANGE * GLOW_RANGE) continue; // too far: no glow (galaxies have `far`)
+        const x = half + ((dx * r[0] + dy * r[1] + dz * r[2]) / depth) * k;
+        const y = half - ((dx * u[0] + dy * u[1] + dz * u[2]) / depth) * k;
+        if (x < -64 || y < -64 || x > size + 64 || y > size + 64) continue;
+        if (isHole(i) && holeTracing && traced.has(i)) continue; // the tracer draws this one
+        const natural = (i.glow * k) / depth; // the glow radius in pixels
+        // far stars fade out instead of keeping a minimum size: below ~2 px the glow dims with the square of its size
+        const fade = natural < 2 ? (natural / 2) ** 2 : 1;
+        if (fade < 0.01) continue;
+        const rad = Math.min(48, Math.max(1.2, natural));
+        // a galaxy drawn as a point cloud: its glow gives way to the stars once it is big on screen
+        const bigPx = i.far && (i.cloud || liveSky.set.has(i)) ? (i.scale * k) / depth : 0;
+        // a star or a planet whose own sphere shows (true size: only close by): the glow gives way to it
+        const ballPx = !i.far ? ((instSize(i, 'core') || 0) * k) / depth : 0;
+        const alpha = fade * (natural > 20 ? 0.55 : 0.9) * (bigPx > 30 ? Math.max(0, 1 - (bigPx - 30) / 60) : 1) * (ballPx > 3 ? Math.max(0, 1 - (ballPx - 3) / 12) : 1) * (shadows.length ? shade(x, y, depth, i) : 1);
+        if (alpha < 0.01) continue;
+        if (sprites) {
+          if (ns * 8 >= sprites.length) continue;
+          sprites.set([x, y, rad, ...glowRgb(i.glowColor ?? i.color).map((v) => v / 255), alpha, 0], ns * 8);
+          ns++;
+          continue;
+        }
+        ctx.globalAlpha = alpha;
+        const R = rad * dpr;
+        ctx.drawImage(glowSprite(i.glowColor ?? i.color), x * dpr - R, y * dpr - R, 2 * R, 2 * R);
+      }
+      if (sprites) {
+        glowCanvas.hidden = !sg.glow(glowCanvas, size, sprites, ns);
+        if (glowCanvas.hidden) glowCanvas.__api = 'gl'; // (no WebGPU context on it: the 2D canvas from the next frame)
+        return;
+      }
+      ctx.globalAlpha = 1;
+    };
+    const redraw = () => {
+      if (xrState.session) return; // (the XR session's own frame loop draws)
+      if (!queued) {
+        queued = true;
+        requestAnimationFrame(draw);
+      }
+    };
+    const turn = (dYaw, dPitch) => {
+      if (ui.view.frozen) return;
+      travel = null; // the hand takes over from the glide
+      if (steer && space()) steer = null; // and from the steering (T again steers)
+      if (drive() && car) {
+        car.lookYaw += dYaw;
+        car.lookPitch = Math.max(-1.2, Math.min(1.2, car.lookPitch + dPitch));
+        placeCarCamera();
+        return redraw();
+      }
+      if (roll) {
+        const c = Math.cos(roll), s = Math.sin(roll);
+        [dYaw, dPitch] = [dYaw * c - dPitch * s, dPitch * c + dYaw * s]; // banked: the picture's sideways / up-down
+      }
+      pivotNear(); // a star map: turn round a point just ahead of the eye, not 0.05 ly ahead
+      yaw += dYaw;
+      pitch = wrapPitch(pitch + dPitch);
+      redraw();
+    };
+    // the eye goes round the target on the sphere through it (the distance stays): sideways round the ship's up (positive: to
+    // the right), up and down round its right (positive: down); then the nose turns back onto the target. The pivot keeps its
+    // distance ahead, so the space scale does not jump (and in an orbit the pivot is the target itself)
+    const swingRound = (o, aSide, aDown) => {
+      travel = null;
+      const c = ballOf(o).center, eye = eyeNow(), { right, up } = shipBasis();
+      const spin = (e, k, a) => {
+        const ca = Math.cos(a), sa = Math.sin(a), kd = v3.dot(k, e), kx = v3.cross(k, e);
+        return e.map((v, i) => v * ca + kx[i] * sa + k[i] * kd * (1 - ca));
+      };
+      let e = vsub(eye, c);
+      if (aSide) e = spin(e, up, aSide);
+      if (aDown) e = spin(e, right, aDown);
+      const at = c.map((v, i) => v + e[i]), len = Math.hypot(...e) || 1;
+      yaw = Math.atan2(-e[0], e[2]);
+      pitch = Math.max(-LIMIT, Math.min(LIMIT, Math.asin(Math.max(-1, Math.min(1, e[1] / len)))));
+      const f = makeCamera(orbit_({ yaw, pitch }), nothing, 100, { center: [0, 0, 0], radius: 1, dist: 1 }).f;
+      const d = fit.dist ?? FLY_DIST;
+      fit.center = at.map((v, i) => v + f[i] * d);
+      redraw();
+    };
+    // puts the eye at a point of the scene (the fly view), looking along yaw / pitch (degrees)
+    const lookFrom = (eye, yawDeg, pitchDeg) => {
+      yaw = (yawDeg * Math.PI) / 180;
+      pitch = (pitchDeg * Math.PI) / 180;
+      const f = makeCamera(orbit_({ yaw, pitch }), nothing, 100, { center: [0, 0, 0], radius: 1, dist: FLY_DIST }).f;
+      fit.center = eye.map((c, i) => c + f[i] * FLY_DIST);
+      fit.dist = FLY_DIST;
+      if (space()) {
+        updateSpaceScale(); // (measured from the pivot just set; close enough to place the real one)
+        const d = flyDist(); // (once: a second call would measure from the half-moved pivot)
+        fit.center = eye.map((c, i) => c + f[i] * d);
+        fit.dist = d;
+      }
+      backoff = 1;
+      travel = null; // a turn still under way (the reset of a Clear) must not pull the eye away again
+      fly = true;
+      focused = true;
+      redraw();
+    };
+    const reset = () => {
+      if (bench) return goTo({ center: benchLook(), radius: benchRadius(), yaw: START.yaw, pitch: START.pitch });
+      focused = false;
+      roll = 0;
+      goTo({ ...overview(), yaw: START.yaw, pitch: START.pitch });
+    };
+
+    // Isolated mode (`/`): M fires a bullet (the same prism, lying along the cursor ray). When it hits the isolated object it
+    // sinks in a fixed depth and carves that part out of the surface (object A minus the bullet B), made of the selected
+    // material on the cut; when it misses, it flies on and vanishes.
+    const SHOT_DEPTH = 1.5 * LEG.base; // how deep it sinks: half of its length
+    const carve = (p) => {
+      const target = allObjects().find((o) => o.id === p.shot.id);
+      if (!target) return;
+      let mesh;
+      try {
+        mesh = boolean(target.mesh, p.mesh, 'subtract', { strict: false }); // only its closed parts are carved; open parts stay as they are
+      } catch (err) {
+        // the bullet only carves closed parts; say so for a moment
+        // a failed carve never touches the model: it stays exactly as it was
+        const was = liveEl.textContent;
+        const note = /no closed part/.test(String(err?.message)) ? 'shot: no closed part' : 'shot: left as it was (numerical trouble)';
+        liveEl.textContent = note;
+        liveEl.title = String(err?.message ?? err);
+        setTimeout(() => (liveEl.textContent === note ? (liveEl.textContent = was) : 0), 2500);
+        return;
+      }
+      if (!mesh.faces.length) return;
+      const before = target.mesh;
+      change(target, mesh);
+      history.push(() => {
+        const now = allObjects().find((o) => o.id === p.shot.id);
+        if (now) change(now, before);
+        redraw();
+      });
+    };
+    const shoot = () => {
+      if (!pointer || !cam?.at) return;
+      // The bullet starts at the camera point and flies along the ray through the cursor, toward a target behind the model:
+      // the ray always runs along its long axis, so on screen it never turns and we always look straight at its back.
+      const { origin, dir } = ray(cam, cam.at.x, cam.at.y);
+      const L = 3 * LEG.base;
+      const target = hit && owner(hit.face);
+      const { center } = bounds(scene); // the isolated object
+      const toCentre = Math.hypot(...center.map((c, i) => c - origin[i]));
+      // a miss flies on to 4 times the camera-to-model distance, far behind the model, and vanishes there
+      const reach = 4 * toCentre;
+      const end = target
+        ? hit.point.map((c, i) => c + dir[i] * (L / 2 - SHOT_DEPTH)) // its tip SHOT_DEPTH below the surface
+        : origin.map((c, i) => c + dir[i] * reach);
+      const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+      const along = cam.u.reduce((t, c, i) => t + c * dir[i], 0);
+      const ex = cam.u.map((c, i) => c - dir[i] * along);
+      const exLen = Math.hypot(...ex) || 1;
+      const axes = [ex.map((c) => c / exLen), dir, cross(ex.map((c) => c / exLen), dir)];
+      const m = materials[ui.paint.current];
+      let mesh = box({ size: [LEG.base, L, LEG.base], at: end, axes, color: m.color });
+      mesh = { ...mesh, faces: mesh.faces.map((f) => ({ ...f, mat: m.name })) };
+      const back = Math.hypot(...end.map((c, i) => c - origin[i])); // it starts at the camera point
+      const D = orbitDist(fit.radius);
+      const dur = Math.max(200, Math.min(900, (back / (10 * D)) * 1000));
+      placed.push({ mesh, inst: { at: end, axes, color: m.color }, from: dir.map((c) => -c * back), start: performance.now(), dur, shot: target ? { id: target.id } : {} });
+      redraw();
+    };
+    // A prism like the old table leg (same base), three times as tall as it is wide,
+    // standing on the surface under the cross.
+    const place = () => {
+      if (sceneName === 'store') {
+        const t = lockedObject();
+        if (t) {
+          const b = brushOf(t); // in the store M takes the target as the model for M in the build (the other engine)
+          parent.postMessage({ type: 'brush', name: b.name, mesh: b.mesh }, location.origin);
+          return;
+        }
+      } else if (brush && !solo) return putBrush();
+      if (solo) return shoot();
+      if (hit) {
+        const color = brown();
+        const mesh = standOn(scene, hit, { base: LEG.base, color });
+        create(`prism-${shortId()}`, mesh);
+        return redraw();
+      }
+      if (!pointer || !cam?.at) return;
+      // Empty space under the cursor: shoot the prism out along the cursor ray,
+      // to a random distance, and let it fly there.
+      const { origin, dir } = ray(cam, cam.at.x, cam.at.y);
+      const D = orbitDist(fit.radius); // the eye-to-center distance the framing would have, also when flying
+      const reach = (k) => origin.map((c, i) => c + dir[i] * D * k);
+      const k = 0.6 + Math.random() * (SHOT_MAX - 0.6);
+      const end = reach(k); // lands under the cursor, on the cursor ray
+      // Flies exactly along the camera axis, so on screen it stays under the cursor and only grows or shrinks.
+      const f = cam.f;
+      const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+      // Lying like a bullet: the long axis is the camera axis.
+      const color = brown();
+      const frame = { size: [LEG.base, 3 * LEG.base, LEG.base], at: end, axes: [cam.u, f, cross(cam.u, f)] };
+      const mesh = box({ ...frame, color });
+      const back = (k - 0.2) * D * (dir[0] * f[0] + dir[1] * f[1] + dir[2] * f[2]); // distance along the axis to the start depth
+      placed.push({ mesh, inst: { at: end, axes: frame.axes, color }, from: f.map((c) => -c * back), start: performance.now() });
+      redraw();
+    };
+    // V: the Spider bar. The first V remembers the surface point under the cross, the second one
+    // joins the two points with a thin prism (a quarter of the base of a shot prism) made of the selected material.
+    // V over empty space forgets a pending first point.
+    // V: a spider bar from point to point. On one surface the bars chain: the end of a bar is the start of the next one (V, V, V…
+    // draws a line of bars along the surface); a point on another object ends the chain there, V over empty space forgets the start.
+    let spiderFrom = null;
+    let spiderOn = null; // the object the chain runs on (its id)
+    const spider = () => {
+      if (!hit) {
+        spiderFrom = null;
+        return redraw();
+      }
+      const on = owner(hit.face)?.id ?? null;
+      if (!spiderFrom) {
+        spiderFrom = [...hit.point];
+        spiderOn = on;
+        return redraw();
+      }
+      const a = spiderFrom;
+      const b = hit.point;
+      const d = b.map((c, i) => c - a[i]);
+      const length = Math.hypot(...d);
+      if (length < 1e-3) return; // the same point twice: keep waiting for another one
+      spiderFrom = on !== null && on === spiderOn ? [...b] : null; // the same surface: the next bar starts here
+      const ey = d.map((c) => c / length);
+      const side = Math.abs(ey[1]) > 0.95 ? [1, 0, 0] : UP; // anything not parallel to the bar
+      const ez0 = [ey[1] * side[2] - ey[2] * side[1], ey[2] * side[0] - ey[0] * side[2], ey[0] * side[1] - ey[1] * side[0]];
+      const zl = Math.hypot(...ez0);
+      const ez = ez0.map((c) => c / zl);
+      const ex = [ey[1] * ez[2] - ey[2] * ez[1], ey[2] * ez[0] - ey[0] * ez[2], ey[0] * ez[1] - ey[1] * ez[0]];
+      const base = LEG.base / 4;
+      const at = a.map((c, i) => c + d[i] / 2);
+      const m = materials[ui.paint.current];
+      const solid = box({ size: [base, length, base], at, axes: [ex, ey, ez], color: m.color });
+      const mesh = { ...solid, faces: solid.faces.map((f) => ({ ...f, mat: m.name })) };
+      create('bar', mesh);
+      redraw();
+    };
+    // ---- Star lines: GPU lines (the marks: even width in screen pixels, under the other marks, no faces, no picking).
+    // `skyFigures`: the constellation figures of the loaded scenes, [{ id, name, en, lines: names, pts: polylines of centres }];
+    // Procedural surfaces (3Draft material.procedural): computed per pixel by the GPU renderers from the point in space (no UV,
+    // no texture): rust, marble, wood, granite, patina, each with its seed, scale (the features' size in model units) and amount.
+    // The material's own colour, metal and rough are the base (rust: the iron under it). The SVG view shows the base.
+    // /proc rust seed 7 scale 0.3 amount 0.5 · /proc off · /proc demo (five samples next to the scene)
+    // cloud and foliage: a voxel is `scale` wide; above 0.4 it is too coarse to look like anything (and the slider stops there)
+    const VOL_SCALE_MAX = 0.4;
+    const volScale = (p) => (VOLUME_PROCEDURALS.includes(p.kind) && (p.scale ?? PROCEDURAL_DEFAULTS.scale) > VOL_SCALE_MAX ? { ...p, scale: VOL_SCALE_MAX } : p);
+    const procCommand = (arg) => {
+      const w = String(arg ?? '').trim().split(/\s+/).filter(Boolean);
+      const m = materials[ui.paint.current];
+      if (!w.length) return m.procedural ? `${m.name}: ${m.procedural.kind} seed ${m.procedural.seed ?? PROCEDURAL_DEFAULTS.seed} scale ${m.procedural.scale ?? PROCEDURAL_DEFAULTS.scale} amount ${m.procedural.amount ?? PROCEDURAL_DEFAULTS.amount}${EDGE_PROCEDURALS.includes(m.procedural.kind) ? ` edge ${m.procedural.edge ?? PROCEDURAL_DEFAULTS.edge}` : ''}` : `${m.name}: no procedural (/proc ${PROCEDURALS.join(' | ')})`;
+      if (w[0] === 'demo') return procDemo();
+      if (w[0] === 'off' || w[0] === 'none') {
+        delete m.procedural;
+      } else {
+        const kind = PROCEDURALS.includes(w[0]) ? w[0] : m.procedural?.kind;
+        if (!kind) return `/proc ${PROCEDURALS.join(' | ')} [seed n] [scale x] [amount 0..1] [edge width]`;
+        const p = { ...(m.procedural ?? {}), kind };
+        for (let k = PROCEDURALS.includes(w[0]) ? 1 : 0; k < w.length - 1; k += 2) {
+          const v = Number(w[k + 1]);
+          if (['seed', 'scale', 'amount', 'edge'].includes(w[k]) && Number.isFinite(v)) p[w[k]] = v;
+        }
+        m.procedural = volScale(p);
+      }
+      saveMaterial(m);
+      syncPalette();
+      swatchSig = '';
+      redraw();
+      return procCommand('');
+    };
+    const procDemo = () => {
+      const ring = (n, f) => Array.from({ length: n }, (_, i) => f((2 * Math.PI * i) / n));
+      const sphere = (c, r, n = 24) => {
+        const positions = [], faces = [];
+        for (let j = 0; j <= n; j++) for (let i = 0; i < 2 * n; i++) {
+          const t = (Math.PI * j) / n, a = (Math.PI * i) / n;
+          positions.push([c[0] + r * Math.sin(t) * Math.cos(a), c[1] + r * Math.cos(t), c[2] + r * Math.sin(t) * Math.sin(a)]);
+        }
+        for (let j = 0; j < n; j++) for (let i = 0; i < 2 * n; i++) {
+          const a = j * 2 * n + i, b = j * 2 * n + ((i + 1) % (2 * n));
+          faces.push({ v: [a, b, b + 2 * n, a + 2 * n] });
+        }
+        return { positions, faces };
+      };
+      const cylinder = (c, r, h, n = 36) => {
+        const positions = ring(n, (a) => [[c[0] + r * Math.cos(a), c[1], c[2] + r * Math.sin(a)], [c[0] + r * Math.cos(a), c[1] + h, c[2] + r * Math.sin(a)]]).flat();
+        const faces = Array.from({ length: n }, (_, i) => ({ v: [2 * i, 2 * i + 1, 2 * ((i + 1) % n) + 1, 2 * ((i + 1) % n)] }));
+        faces.push({ v: Array.from({ length: n }, (_, i) => 2 * i + 1).reverse() }, { v: Array.from({ length: n }, (_, i) => 2 * i) });
+        return { positions, faces };
+      };
+      const cube = (c, s) => box({ size: [s, s, s], at: c });
+      // a mesh stretched about its middle (a sphere into a cloud's or a crown's ellipsoid)
+      const squash = (m, k) => {
+        const mid = [0, 1, 2].map((a) => m.positions.reduce((t, p) => t + p[a], 0) / m.positions.length);
+        return { ...m, positions: m.positions.map((p) => p.map((v, a) => mid[a] + (v - mid[a]) * k[a])) };
+      };
+      // a stair of n steps in one closed mesh (its side outline extruded across): creases where a riser meets a tread
+      const stair = (c, w, n) => {
+        const h = 0.4, d = 0.45;
+        const side = [[0, 0]];
+        for (let i = 0; i < n; i++) side.push([i * d, (i + 1) * h], [(i + 1) * d, (i + 1) * h]);
+        side.push([n * d, 0]);
+        const k = side.length;
+        const positions = [...side.map(([z, y]) => [c[0] - w / 2, c[1] + y, c[2] + z - (n * d) / 2]), ...side.map(([z, y]) => [c[0] + w / 2, c[1] + y, c[2] + z - (n * d) / 2])];
+        const faces = side.map((_, i) => ({ v: [i, (i + 1) % k, k + ((i + 1) % k), k + i] }));
+        faces.push({ v: side.map((_, i) => i).reverse() }, { v: side.map((_, i) => k + i) });
+        return { positions, faces };
+      };
+      const palette = [
+        { name: 'rusty-iron', color: '#5a5d60', metal: 0.85, rough: 0.35, alpha: 1, emit: 0, soft: 0, procedural: { kind: 'rust', seed: 7, scale: 0.35, amount: 0.5 } },
+        { name: 'marble', color: '#e9e6df', metal: 0, rough: 0.3, alpha: 1, emit: 0, soft: 0, procedural: { kind: 'marble', seed: 3, scale: 0.6, amount: 0.5 } },
+        { name: 'oak', color: '#b07a45', metal: 0, rough: 0.7, alpha: 1, emit: 0, soft: 0, procedural: { kind: 'wood', seed: 2, scale: 0.12, amount: 0.5 } },
+        { name: 'granite', color: '#a89a92', metal: 0, rough: 0.5, alpha: 1, emit: 0, soft: 0, procedural: { kind: 'granite', seed: 5, scale: 0.25, amount: 0.5 } },
+        { name: 'old-copper', color: '#b8733d', metal: 0.9, rough: 0.3, alpha: 1, emit: 0, soft: 0, procedural: { kind: 'patina', seed: 9, scale: 0.3, amount: 0.55 } },
+        { name: 'worn-paint', color: '#2f6b8f', metal: 0.2, rough: 0.55, alpha: 1, emit: 0, soft: 0, procedural: { kind: 'worn', seed: 4, scale: 0.3, amount: 0.5, edge: 0.08 } },
+        // volume: the box only marks where it is, the cloud and the leaves fill the ellipsoid inside it
+        { name: 'cloud', color: '#f6f6f8', metal: 0, rough: 1, alpha: 1, emit: 0, soft: 0, procedural: { kind: 'cloud', seed: 3, scale: 0.16, amount: 0.5 } },
+        { name: 'leaves', color: '#4c7a32', metal: 0, rough: 0.75, alpha: 1, emit: 0, soft: 0.3, procedural: { kind: 'foliage', seed: 6, scale: 0.1, amount: 0.5 } },
+      ];
+      const paint = (mesh, mat) => ({ ...mesh, faces: mesh.faces.map((f) => ({ ...f, mat })) });
+      const objects = [
+        { name: 'rusty barrel', mesh: paint(cylinder([0, 0, 0], 0.7, 2.2), 'rusty-iron') },
+        { name: 'marble ball', mesh: paint(sphere([2.2, 1, 0], 1), 'marble') },
+        { name: 'oak log', mesh: paint(cylinder([4.4, 0, 0], 0.8, 2.1), 'oak') },
+        { name: 'granite block', mesh: paint(cube([6.6, 0.9, 0], 1.8), 'granite') },
+        { name: 'copper dome', mesh: paint(sphere([8.8, 1, 0], 1), 'old-copper') },
+        // the shape: worn paint chips off the outer edges, dirt gathers in the creases (the steps of the stair)
+        { name: 'worn stair', mesh: paint(stair([11, 0, 0], 1.6, 3), 'worn-paint') },
+        { name: 'worn crate', mesh: paint(cube([13.4, 0.8, 0], 1.6), 'worn-paint') },
+        { name: 'cloud', mesh: paint(squash(sphere([17, 3.2, 0], 1, 16), [1.7, 0.8, 1.1]), 'cloud') },
+        { name: 'tree trunk', mesh: paint(cylinder([21, 0, 0], 0.18, 1.6, 12), 'oak') },
+        { name: 'tree crown', mesh: paint(squash(sphere([21, 2.4, 0], 1, 16), [1.2, 1.1, 1.2]), 'leaves') },
+        // the voxels stay inside the mass: a pyramid becomes a pine
+        { name: 'pine trunk', mesh: paint(cylinder([24, 0, 0], 0.15, 1, 12), 'oak') },
+        { name: 'pine crown', mesh: paint({ positions: [[23, 0.8, -1], [25, 0.8, -1], [25, 0.8, 1], [23, 0.8, 1], [24, 4.2, 0]], faces: [{ v: [0, 1, 2, 3] }, { v: [0, 4, 1] }, { v: [1, 4, 2] }, { v: [2, 4, 3] }, { v: [3, 4, 0] }] }, 'leaves') },
+      ];
+      addScene({ objects, palette });
+      return 'procedural samples: rust, marble, wood, granite, patina, and worn paint on a stair and a crate (it follows the shape: chipped edges, dirt in the creases), and in the volume a cloud, a tree crown and a pine (foliage)';
+    };
+
+    // ---- VV: the vector sketch and surface fill (src/vv/vv.mjs). V V (two quick V) turns it on and off (or /vv).
+    // Draw: press and drag on an object (the stroke follows its surface) or beside it (on a virtual sphere round the target:
+    // not part of the model, its faint circles show where it is); a stroke stays on what it started on, and so does the whole
+    // sketch: begun on an object, the next strokes go only on that object (a press beside it draws nothing, makes no sphere);
+    // begun beside, only on the sphere; Esc (leaving VV) ends that, /clear forgets the sketch, /tint sets its colour. On an object
+    // the lines are hidden where something is in front of them (counted a hair over the surface). Strokes need not meet:
+    // ends near each other (within the tolerance, by default 14 pixels where it is drawn) join, overshoots are trimmed.
+    // A tap inside a closed region fills it: at once a new object of quads in the current material, raised a little (a solid:
+    // /vv extrude sets the height, /vv extrude off keeps it flat); U undoes it. /prev-sketch on: a preview first (green, nothing
+    // in the scene yet), Enter keeps it, Esc throws it away (a second Esc leaves VV). U undoes the last stroke. The view still turns with
+    // Shift + drag (or the right button), the keys and the HUD's sticks fly as always. The sketch is saved with the scene.
+    // /vv tol 0.05 · /vv cell 0.1 · /vv radius 2 · /vv sphere (round the target again) · /vv extrude 0.2 radial · /vv clear
+    const VV_TOL_PX = 14;
+    const VV_TINT = '#ff922b';
+    const vv = { on: false, shown: true, strokes: [], drawing: null, preview: null, sphere: null, tol: null, cell: null, extrude: null, lastV: 0, spiderBefore: null, tint: VV_TINT, prev: false, session: null };
+    // a VV session stays on one carrier: its first stroke's (an object, or the virtual sphere when it started beside them). Leaving
+    // VV (Esc) ends the session: the next one may work on any model, the same or another (the old strokes stay, on theirs)
+    const vvCarrier = () => vv.session;
+    const vvSphereNow = () => {
+      if (pin) return { center: [...pin.center], radius: pin.radius * 1.05 }; // (the orbit mode's centre: the view turns round it too)
+      const o = lockedObject();
+      if (o) {
+        const b = ballOf(o);
+        return { center: [...b.center], radius: b.radius * 1.15 };
+      }
+      return { center: [...fit.center], radius: Math.max(fit.radius * 0.6, 1e-3) };
+    };
+    // the point under the pointer for VV: { point, normal, carrier } on an object (the hit) or on the virtual sphere
+    const vvUnder = (cam, want = null) => {
+      if (hit && (!want || want.kind === 'object')) {
+        const o = owner(hit.face);
+        if (o && !o.inst?.sky && (!want || want.id === o.id)) return { point: [...hit.point], normal: [...hit.normal], carrier: { kind: 'object', id: o.id } };
+      }
+      // the sketch's object behind another one (a fill made on it, say): the ray is cast onto the carrier itself
+      if (want?.kind === 'object' && cam && panelPointer) {
+        const o = allObjects().find((x) => x.id === want.id);
+        if (!o) return null;
+        let cast = vvCasts.get(o.mesh);
+        if (!cast) vvCasts.set(o.mesh, (cast = vvRaycast(o.mesh)));
+        const r = ray(cam, panelPointer.x, panelPointer.y);
+        const h = cast(r.origin, r.dir);
+        if (!h) return null;
+        const n = vdot(h.normal, r.dir) > 0 ? h.normal.map((v) => -v) : h.normal;
+        return { point: h.point, normal: n, carrier: { ...want } };
+      }
+      if (want && want.kind !== 'sphere') return null;
+      if (!cam || !panelPointer) return null;
+      if (!vv.sphere) {
+        if (want) return null;
+        vv.sphere = vvSphereNow(); // the virtual sphere is made only by a stroke that starts beside the objects
+      }
+      const r = ray(cam, panelPointer.x, panelPointer.y);
+      const c = vv.sphere.center, R = vv.sphere.radius;
+      const oc = r.origin.map((v, i) => v - c[i]);
+      const b = oc[0] * r.dir[0] + oc[1] * r.dir[1] + oc[2] * r.dir[2];
+      const disc = b * b - (oc[0] ** 2 + oc[1] ** 2 + oc[2] ** 2 - R * R);
+      if (disc < 0) return null;
+      const t1 = -b - Math.sqrt(disc), t2 = -b + Math.sqrt(disc);
+      const t = t1 > 1e-9 ? t1 : t2 > 1e-9 ? t2 : null;
+      if (t === null) return null;
+      const p = r.origin.map((v, i) => v + r.dir[i] * t);
+      const n = p.map((v, i) => (v - c[i]) / R);
+      return { point: p, normal: n, carrier: { kind: 'sphere', center: [...c], radius: R } };
+    };
+    const vvCasts = new WeakMap(); // mesh -> its ray caster (the sketch's object)
+    const vvPx = (p) => (gcam ? (gcam.ortho ? 1 : Math.max(1e-9, project(gcam, p).depth)) / gcam.k : 0.01); // one pixel there, in model units
+    const vvSame = (a, b) => a.kind === b.kind && (a.kind === 'object' ? a.id === b.id : a.radius === b.radius && a.center.every((x, i) => x === b.center[i]));
+    vvHooks.sample = (cam) => {
+      const d = vv.drawing;
+      if (!d) return;
+      const u = vvUnder(cam, d.carrier);
+      if (!u) return;
+      const last = d.pts[d.pts.length - 1];
+      if (!last || Math.hypot(...u.point.map((v, i) => v - last[i])) > vvPx(u.point) * 2) d.pts.push(u.point);
+    };
+    const vvCircle = (c, R, a, b) => Array.from({ length: 48 }, (_, k) => {
+      const t0 = (k / 48) * Math.PI * 2, t1 = ((k + 1) / 48) * Math.PI * 2;
+      const at = (t) => c.map((v, i) => v + R * (Math.cos(t) * a[i] + Math.sin(t) * b[i]));
+      return [at(t0), at(t1)];
+    });
+    vvHooks.marks = (marks) => {
+      if (!vv.shown || (!vv.on && !vv.strokes.length)) return; // (/sketch off: the sketch is hidden, it stays and is saved)
+      if (vv.on && vv.sphere) {
+        const { center: c, radius: R } = vv.sphere;
+        const lines = [...vvCircle(c, R, [1, 0, 0], [0, 0, 1]), ...vvCircle(c, R, [1, 0, 0], [0, 1, 0]), ...vvCircle(c, R, [0, 0, 1], [0, 1, 0])];
+        marks.push({ name: 'vv-sphere', color: '#74c0fc', width: 1, opacity: 0.25, lines });
+      }
+      const strokeLines = (pts) => pts.slice(1).map((q, k) => [pts[k], q]);
+      const list = [...vv.strokes, ...(vv.drawing?.pts.length > 1 ? [vv.drawing] : [])];
+      // on an object: hidden behind what is in front (depth); on the virtual sphere: over everything, as its circles
+      for (const onObject of [true, false]) {
+        const all = list.filter((st) => (st.carrier.kind === 'object') === onObject).flatMap((st) => strokeLines(st.pts));
+        if (all.length) marks.push({ name: 'vv-strokes', color: vv.tint, width: 2, opacity: vv.on ? 1 : 0.45, lines: all, depth: onObject });
+      }
+      if (vv.preview) {
+        const { positions: P, faces } = vv.preview.mesh;
+        const seen = new Set();
+        const edges = [];
+        for (const f of faces)
+          f.v.forEach((a, k) => {
+            const b = f.v[(k + 1) % f.v.length];
+            const key = a < b ? `${a},${b}` : `${b},${a}`;
+            if (!seen.has(key)) (seen.add(key), edges.push([P[a], P[b]]));
+          });
+        marks.push({ name: 'vv-fill', color: '#40c057', width: 1.5, opacity: 0.9, lines: edges, depth: vv.preview.at.carrier.kind === 'object' });
+      }
+    };
+    const vvNote = (text) => (vv.said = text); // (VV shows no text on the screen: only the tests read it)
+    const vvSet = (on) => {
+      const was = vv.on;
+      vv.on = on;
+      vv.drawing = null;
+      vv.session = null; // (in or out: a new session, free to start on any model)
+      if (was && !on) {
+        vv.sphere = null; // (the next session's sphere goes round its own target)
+        sceneNote('VV: off (Esc) · the next V V may start on any model');
+      }
+      if (on) {
+        if (!vv.strokes.length && !pin && !space()) setPin(frontBall(), 'vv'); // an empty VV: the orbit mode round what is in front
+        vvNote('VV: draw on an object or round it (on a sphere); a tap inside a closed shape fills it, Enter keeps, Esc drops; V V or /vv: off');
+      } else {
+        vv.preview = null;
+        vvNote('VV: off (the sketch stays; /vv clear forgets it)');
+      }
+      document.body.classList.toggle('vv', on);
+      redraw();
+    };
+    vvHooks.v = () => {
+      if (viewOnly) return false;
+      const now = performance.now();
+      if (now - vv.lastV < 350) {
+        vv.lastV = 0;
+        spiderFrom = vv.spiderBefore; // (the first V of the two did not start a spider bar)
+        vvSet(!vv.on);
+        return true;
+      }
+      vv.lastV = now;
+      vv.spiderBefore = spiderFrom;
+      return vv.on; // in VV a single V does nothing else
+    };
+    // the carrier of a fill: an object (a sphere if it is one, else its mesh, cast along) or the virtual sphere
+    const vvSurface = (u) => {
+      if (u.carrier.kind === 'sphere') return { kind: 'sphere', center: u.carrier.center, radius: u.carrier.radius };
+      const o = allObjects().find((x) => x.id === u.carrier.id);
+      if (!o) return null;
+      const f = vvSphereOf(o.mesh); // (a sphere: filled on the true sphere; a box, whose corners lie on one too, is a mesh)
+      if (f) return { kind: 'sphere', center: f.center, radius: f.radius };
+      return { kind: 'mesh', raycast: vvRaycast(o.mesh), toward: u.normal };
+    };
+    const vvFillAt = (u) => {
+      const strokes = vv.strokes.filter((st) => vvSame(st.carrier, u.carrier)).map((st) => st.pts);
+      if (!strokes.length) return vvNote('VV: no strokes on this surface yet');
+      const surface = vvSurface(u);
+      if (!surface) return;
+      const all = strokes.flat();
+      const lo = [0, 1, 2].map((i) => Math.min(...all.map((p) => p[i]))), hi = [0, 1, 2].map((i) => Math.max(...all.map((p) => p[i])));
+      const extent = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+      const tolerance = vv.tol ?? vvPx(u.point) * VV_TOL_PX;
+      const cell = vv.cell ?? Math.max(tolerance * 0.3, extent / 28); // (the grid: a 28th of the sketch, a small one too)
+      const m = materials[ui.paint.current];
+      // the fill is a solid at once: a little height (a 25th of the sketch; /vv extrude sets it, /vv extrude off: flat), radial on a sphere
+      const ex = vv.extrude === false ? null : vv.extrude ?? { distance: extent / 25, mode: surface.kind === 'sphere' ? 'radial' : 'normal' };
+      const extrude = ex ? { ...ex, ...(ex.mode === 'radial' && surface.kind === 'sphere' ? { center: surface.center } : {}) } : null;
+      const t0 = performance.now();
+      const fillWith = (c) => vvFill({ surface, strokes, at: u.point, tolerance, cell: c, extrude, style: { mat: m.name, color: m.color } });
+      let r = fillWith(cell);
+      // a shape that needs it gets 3 x the density (a third of the cell): when the coarse cells cannot follow it (an error or a
+      // failed check) or the region is narrow, under about three cells across
+      const narrow = (reg) => {
+        const loops = [reg.outer, ...reg.holes];
+        const area = Math.abs(loops.reduce((t, l, i) => t + (i ? -1 : 1) * Math.abs(l.reduce((a, p, k) => a + p[0] * l[(k + 1) % l.length][1] - l[(k + 1) % l.length][0] * p[1], 0) / 2), 0));
+        const perim = loops.reduce((t, l) => t + l.reduce((a, p, k) => a + Math.hypot(l[(k + 1) % l.length][0] - p[0], l[(k + 1) % l.length][1] - p[1]), 0), 0);
+        return perim > 0 && (2 * area) / perim < cell * 1.5; // (2A/P: the half width of a strip, a square's inner radius)
+      };
+      let dense = false;
+      if ((r.error && !/no closed contour|off the carrier|no strokes/.test(r.error)) || (!r.error && (!r.check.ok || narrow(r.region)))) {
+        const fine = fillWith(cell / 3);
+        if (!fine.error && fine.check.ok) ((r = fine), (dense = true));
+      }
+      if (r.error) return ((vv.preview = null), vvNote(`VV: ${r.error}`), redraw());
+      if (!r.check.ok) return ((vv.preview = null), vvNote(`VV: the quads failed the check (${r.check.problems[0]}); try /vv cell`), redraw());
+      // straight into the scene as a new object in the current material; /prev-sketch on: a preview first (Enter keeps it)
+      if (!vv.prev) {
+        vv.preview = null;
+        const made = create(`vv-${shortId()}`, r.mesh);
+        vvSpend({ ...r, at: u }, tolerance, made);
+        vvNote(`VV: ${made?.name ?? 'an object'}, ${r.quads} quads${dense ? ' (3 x denser: the shape needs it)' : ''}${r.region.holes.length ? `, ${r.region.holes.length} hole(s)` : ''} (U undoes it)`);
+        return redraw();
+      }
+      vv.preview = { mesh: r.mesh, at: u, r: { ...r, at: u }, tolerance };
+      vvNote(`VV: ${r.quads} quads${dense ? ' (3 x denser: the shape needs it)' : ''}${r.region.holes.length ? `, ${r.region.holes.length} hole(s)` : ''} (${Math.round(performance.now() - t0)} ms): Enter keeps it, Esc drops it`);
+      redraw();
+    };
+    // the strokes the filled shape was made of go (those lying mostly, 60 %, along its outline: a hole's island stays to be filled
+    // on its own); one undo brings back both the strokes and the shape (the object made last)
+    const vvSpend = (r, tolerance, made) => {
+      const loop = r.region?.outer;
+      if (!loop || !r.chart) return;
+      const near = (q) => {
+        let best = Infinity;
+        for (let k = 0; k < loop.length; k++) {
+          const a = loop[k], b = loop[(k + 1) % loop.length];
+          const dx = b[0] - a[0], dy = b[1] - a[1];
+          const t = Math.max(0, Math.min(1, ((q[0] - a[0]) * dx + (q[1] - a[1]) * dy) / (dx * dx + dy * dy || 1)));
+          best = Math.min(best, Math.hypot(q[0] - a[0] - dx * t, q[1] - a[1] - dy * t));
+        }
+        return best;
+      };
+      const carrier = r.at.carrier;
+      const spent = vv.strokes.filter((st) => {
+        if (!vvSame(st.carrier, carrier)) return false;
+        const q = st.pts.map((p) => r.chart.to2(p)).filter(Boolean);
+        return q.length > 1 && q.filter((x) => near(x) < tolerance * 1.5).length >= q.length * 0.6;
+      });
+      if (!spent.length) return;
+      const before = vv.strokes;
+      vv.strokes = vv.strokes.filter((st) => !spent.includes(st));
+      const undoMade = history.pop(); // (the object's own undo, joined to the strokes' one)
+      history.push(() => ((vv.strokes = before), undoMade?.()));
+    };
+    const vvCommit = () => {
+      if (!vv.preview) return false;
+      const made = create(`vv-${shortId()}`, vv.preview.mesh);
+      vvSpend(vv.preview.r, vv.preview.tolerance, made);
+      vv.preview = null;
+      vvNote(`VV: kept as ${made?.name ?? 'an object'} (a plain mesh of quads: Q edits it)`);
+      redraw();
+      return true;
+    };
+    const vvClear = () => {
+      vv.sphere = null;
+      vv.session = null;
+      vv.strokes = [];
+      vv.drawing = null;
+      vv.preview = null;
+    };
+    const vvSaved = () => {
+      if (!vv.strokes.length) return null;
+      const nameOf = (id) => allObjects().find((o) => o.id === id)?.name;
+      const strokes = vv.strokes
+        .map((st) => ({ pts: st.pts, carrier: st.carrier.kind === 'object' ? { kind: 'object', name: nameOf(st.carrier.id) } : st.carrier }))
+        .filter((st) => st.carrier.kind !== 'object' || st.carrier.name);
+      return strokes.length ? { strokes, ...(vv.tint !== VV_TINT ? { tint: vv.tint } : {}) } : null;
+    };
+    const vvLoad = (data, dx = 0) => {
+      if (typeof data?.tint === 'string' && /^#[0-9a-f]{3}([0-9a-f]{3})?$/i.test(data.tint)) vv.tint = data.tint;
+      for (const st of data?.strokes ?? []) {
+        if (!Array.isArray(st?.pts) || st.pts.length < 2) continue;
+        let carrier = st.carrier;
+        if (carrier?.kind === 'object') {
+          const o = allObjects().find((x) => x.name === carrier.name);
+          if (!o) continue;
+          carrier = { kind: 'object', id: o.id };
+        } else if (carrier?.kind === 'sphere') {
+          carrier = { kind: 'sphere', center: carrier.center.map((c, i) => (i === 0 ? c + dx : c)), radius: carrier.radius };
+          vv.sphere ??= { center: [...carrier.center], radius: carrier.radius }; // (new strokes go on the same sphere)
+        }
+        else continue;
+        vv.strokes.push({ pts: st.pts.map(([x, y, z]) => [x + dx, y, z]), carrier });
+      }
+    };
+    // drawing and the fill tap: the left button / a finger / a pen, without Shift
+    stage.addEventListener('pointerdown', (e) => {
+      if (!vv.on || editing || xf || e.button !== 0 || e.shiftKey || shiftOn || e.ctrlKey || e.metaKey || e.altKey) return;
+      pointer = { x: e.clientX, y: e.clientY };
+      draw(); // (what is under the pointer now: a finger, or a click before the next frame)
+      const u = vvUnder(gcam, vvCarrier());
+      if (!u) return; // (nothing to draw on, or not the sketch's carrier: the view turns)
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      stage.setPointerCapture(e.pointerId);
+      vv.drawing = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), carrier: u.carrier, start: u, pts: [u.point] };
+      redraw();
+    }, true);
+    stage.addEventListener('pointermove', (e) => {
+      if (!vv.drawing || e.pointerId !== vv.drawing.id) return;
+      pointer = { x: e.clientX, y: e.clientY };
+      e.stopImmediatePropagation();
+      redraw();
+    }, true);
+    const vvUp = (e) => {
+      const d = vv.drawing;
+      if (!d || e.pointerId !== d.id) return;
+      e.stopImmediatePropagation();
+      vv.drawing = null;
+      if (e.type !== 'pointerup') return redraw();
+      const moved = Math.hypot(e.clientX - d.x, e.clientY - d.y);
+      if (moved < 6 && performance.now() - d.t < 500) return vvFillAt(d.start); // a tap: fill there
+      pointer = { x: e.clientX, y: e.clientY };
+      draw();
+      vvHooks.sample?.(gcam); // (the last point, where it was let go)
+      if (d.pts.length < 2) return redraw();
+      const stroke = { pts: d.pts, carrier: d.carrier };
+      vv.session ??= d.carrier; // (the session's first stroke picks its carrier)
+      vv.strokes = [...vv.strokes, stroke];
+      history.push(() => (vv.strokes = vv.strokes.filter((x) => x !== stroke)));
+      if (vv.preview) vvFillAt(vv.preview.at); // (the preview follows the sketch)
+      redraw();
+    };
+    stage.addEventListener('pointerup', vvUp, true);
+    stage.addEventListener('pointercancel', vvUp, true);
+    // Enter keeps the preview, Esc drops it (then leaves VV)
+    window.addEventListener('keydown', (e) => {
+      if (!vv.on || findHooks.open() || editing || e.repeat) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.key === 'Enter' && vv.preview) return void (e.preventDefault(), e.stopImmediatePropagation(), vvCommit());
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (vv.preview) return void ((vv.preview = null), vvNote('VV: the fill is dropped'), redraw());
+        vvSet(false);
+      }
+    }, true);
+    globalThis.__vv = () => ({ on: vv.on, strokes: vv.strokes.length, carriers: vv.strokes.map((st) => st.carrier.kind), preview: vv.preview ? vv.preview.mesh.faces.length : 0, said: vv.said, objects: allObjects().map((o) => o.name) }); // (the tests)
+    // /vv: on / off, and its settings
+    const vvCommand = (arg) => {
+      const w = String(arg ?? '').trim().split(/\s+/).filter(Boolean);
+      const num = (x) => (Number.isFinite(Number(x)) && Number(x) > 0 ? Number(x) : null);
+      if (!w.length) return (vvSet(!vv.on), vv.on ? 'VV: on' : 'VV: off');
+      const [k, a, b] = w;
+      if (k === 'on' || k === 'off') return (vvSet(k === 'on'), `VV: ${k}`);
+      if (k === 'clear') return (vvClear(), redraw(), 'VV: the sketch is forgotten');
+      if (k === 'tol' || k === 'tolerance') return ((vv.tol = a === 'auto' ? null : num(a)), `VV: tolerance ${vv.tol ?? `auto (${VV_TOL_PX} px)`}`);
+      if (k === 'cell') return ((vv.cell = a === 'auto' ? null : num(a)), `VV: cell ${vv.cell ?? 'auto'}`);
+      if (k === 'radius') return (num(a) && (vv.sphere = { ...(vv.sphere ?? vvSphereNow()), radius: num(a) }), redraw(), `VV: sphere radius ${vv.sphere?.radius}`);
+      if (k === 'sphere') return ((vv.sphere = vvSphereNow()), redraw(), `VV: the sphere round the target (radius ${vv.sphere.radius.toFixed(3)})`);
+      if (k === 'extrude') {
+        if (a === 'off') return ((vv.extrude = false), 'VV: the fill stays flat');
+        if (!a || a === 'auto') return ((vv.extrude = null), 'VV: the fill gets a little height (a 25th of the sketch)');
+        const d = Number(a);
+        if (!Number.isFinite(d) || !d) return 'VV: /vv extrude <distance> [radial | normal | directional]';
+        vv.extrude = { distance: d, mode: ['radial', 'normal', 'directional'].includes(b) ? b : 'normal', ...(b === 'directional' ? { direction: [0, 1, 0] } : {}) };
+        if (vv.preview) vvFillAt(vv.preview.at);
+        return `VV: the fill is extruded ${d} (${vv.extrude.mode})`;
+      }
+      return 'VV: /vv [on | off | clear | tol <x> | cell <x> | radius <r> | sphere | extrude <d> [radial | normal | directional] | extrude off]';
+    };
+
+    // `skyMine`: the lines drawn with V, [{ a, b: names, pts: [centre, centre] }]. In a star map V draws one: the first V takes
+    // the object under the cross (or the target), the second V another one; V over empty space or Esc forgets the first.
+    const SKY_LOOK = { iau: { color: '#fff3a0', width: 1.2, opacity: 0.3 }, mine: { color: '#ffe066', width: 1.6, opacity: 0.75 } };
+    let skyFigures = [];
+    let skyMine = [];
+    let skyPaths = []; // a scene's `paths` (the planets' orbits): [{ name, kind, color, pts }]
+    let skyMarksCache = { key: '', marks: [] };
+    const skyMarks = () => {
+      const key = `${skyShow.iau}|${skyShow.mine}|${skyShow.orbit}|${skyFigures.length}|${skyMine.length}|${skyPaths.length}`;
+      if (key !== skyMarksCache.key) {
+        const marks = [];
+        // the orbits: thin solid lines at 30 % (drawn relative to the eye, so they stay put up close)
+        if (skyShow.orbit) for (const p of skyPaths) marks.push({ name: p.name, near: true, color: p.color ?? '#9fb4d0', width: 1, opacity: 0.3, lines: [p.pts] });
+        if (skyShow.iau && skyFigures.length) marks.push({ name: 'figures', sky: true, ...SKY_LOOK.iau, lines: skyFigures.flatMap((f) => f.pts) });
+        if (skyShow.mine && skyMine.length) marks.push({ name: 'star-lines', sky: true, ...SKY_LOOK.mine, lines: skyMine.map((l) => l.pts) });
+        skyMarksCache = { key, marks, eye: null, out: marks };
+      }
+      // Constellation figures and star lines are drawn on the sky, not as 3D chords: a chord between a star in front and one behind
+      // runs past the eye, and on screen it became a line from the star to the edge that jumped as the view turned. Each star is
+      // put on a sphere round the eye in its direction, and each segment is a great-circle arc in pieces of at most SKY_ARC.
+      const eye = gcam?.eye;
+      if (!eye || !skyMarksCache.marks.some((m) => m.sky || m.near)) return skyMarksCache.marks;
+      const c = skyMarksCache;
+      if (c.eye && c.eye[0] === eye[0] && c.eye[1] === eye[1] && c.eye[2] === eye[2]) return c.out;
+      const dirOf = (q) => { const d = [q[0] - eye[0], q[1] - eye[1], q[2] - eye[2]]; const l = Math.hypot(...d) || 1; return [d[0] / l, d[1] / l, d[2] / l]; };
+      const onSky = (line) => {
+        const out = [];
+        for (let i = 0; i < line.length; i++) {
+          const b = dirOf(line[i]);
+          if (i > 0) {
+            const a = dirOf(line[i - 1]);
+            const th = Math.acos(Math.max(-1, Math.min(1, a[0] * b[0] + a[1] * b[1] + a[2] * b[2])));
+            const n = Math.max(1, Math.ceil(th / SKY_ARC));
+            for (let k = 1; k < n; k++) {
+              const t = k / n, m = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+              const l = Math.hypot(...m) || 1;
+              out.push([eye[0] + (m[0] / l) * SKY_R, eye[1] + (m[1] / l) * SKY_R, eye[2] + (m[2] / l) * SKY_R]);
+            }
+          }
+          out.push([eye[0] + b[0] * SKY_R, eye[1] + b[1] * SKY_R, eye[2] + b[2] * SKY_R]);
+        }
+        return out;
+      };
+      // An orbit is a polyline of ~256 points: a chord misses the true orbit by up to r (1 - cos(pi / 256)), ~200 000 km for Uranus,
+      // which shows as the line passing beside the planet up close. Near the eye its segments are refined along a Catmull-Rom curve
+      // through the neighbouring points (error ~1000 km there), into pieces of ~2 % of their distance to the eye.
+      const nearRefine = (line) => {
+        const n = line.length;
+        if (n < 4) return line;
+        const closed = Math.hypot(line[0][0] - line[n - 1][0], line[0][1] - line[n - 1][1], line[0][2] - line[n - 1][2]) < 1e-12;
+        const at = (i) => (closed ? line[((i % (n - 1)) + (n - 1)) % (n - 1)] : line[Math.max(0, Math.min(n - 1, i))]);
+        const out = [line[0]];
+        for (let i = 0; i < n - 1; i++) {
+          const a = line[i], b = line[i + 1];
+          const len = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+          const mid = [(a[0] + b[0]) / 2 - eye[0], (a[1] + b[1]) / 2 - eye[1], (a[2] + b[2]) / 2 - eye[2]];
+          const d = Math.max(Math.hypot(...mid) - len / 2, len * 1e-3);
+          const k = Math.min(64, Math.ceil(len / (d * 0.02)));
+          if (k > 1) {
+            const p0 = at(i - 1), p3 = at(i + 2);
+            for (let j = 1; j < k; j++) {
+              const t = j / k, t2 = t * t, t3 = t2 * t;
+              out.push([0, 1, 2].map((c) => 0.5 * (2 * a[c] + (-p0[c] + b[c]) * t + (2 * p0[c] - 5 * a[c] + 4 * b[c] - p3[c]) * t2 + (-p0[c] + 3 * a[c] - 3 * b[c] + p3[c]) * t3)));
+            }
+          }
+          out.push(b);
+        }
+        return out;
+      };
+      c.out = c.marks.map((m) => (m.sky ? { ...m, lines: m.lines.map(onSky) } : m.near ? { ...m, lines: m.lines.map(nearRefine) } : m));
+      c.eye = [...eye];
+      return c.out;
+    };
+    const SKY_ARC = (4 * Math.PI) / 180; // the longest straight piece of a figure line on the sky
+    const SKY_R = 1; // the radius of that sky round the eye (the marks are drawn relative to the eye, without depth)
+    const skyCentre = (name) => {
+      const o = allObjects().find((x) => x.name === name);
+      return o ? [...ballOf(o).center] : null;
+    };
+    let skyFrom = null; // the first object of a star line being drawn
+    const skyLine = () => {
+      const o = hitObj() ?? lockedObject();
+      if (!o) {
+        skyFrom = null;
+        return redraw();
+      }
+      if (!skyFrom || !has(skyFrom)) {
+        skyFrom = o;
+        return redraw();
+      }
+      if (o.id === skyFrom.id) return; // the same one twice: keep waiting for another
+      const line = { a: skyFrom.name ?? skyFrom.id, b: o.name ?? o.id, pts: [[...ballOf(skyFrom).center], [...ballOf(o).center]] };
+      skyMine = [...skyMine, line];
+      history.push(() => (skyMine = skyMine.filter((l) => l !== line)));
+      skyFrom = null;
+      if (!skyShow.mine) setSky('mine', true); // a new line shows
+      redraw();
+    };
+    const setSky = (kind, on) => {
+      skyShow[kind] = on;
+      document.getElementById({ mine: 'skyMine', iau: 'skyIau', orbit: 'skyOrbit' }[kind])?.classList.toggle('on', on);
+      redraw();
+    };
+    // The object that owns a face of the scene.
+    const owner = (face) => owners.find((o) => face >= o.start && face < o.end)?.obj ?? null;
+    // Every change goes the same way: the document (if a db is connected) and the local object.
+    let col = null; // the db collection "objects", once connected
+    const history = []; // one undo step per action made here, for Backspace
+    // Writes go one after the other through ONE queue, and a refused write is tried again a few times: a big scene (a globe is
+    // eight objects of hundreds of kilobytes) written in parallel gets rate limited, and the objects whose write was refused
+    // would vanish at the next snapshot.
+    const unsaved = new Set(); // objects that are not in the db yet: a snapshot must not drop them
+    let writeTail = Promise.resolve();
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const enqueue = (op, done) => {
+      writeTail = writeTail.then(async () => {
+        for (let k = 0; ; k++) {
+          try {
+            await op();
+            done?.();
+            return;
+          } catch (err) {
+            if (k >= 5) {
+              liveEl.textContent = 'db write failed';
+              liveEl.title = String(err?.message ?? err);
+              return;
+            }
+            await sleep(400 * 2 ** k);
+          }
+        }
+      });
+    };
+    const save = (obj, op) => col && enqueue(op, () => unsaved.delete(obj.id));
+    // the stored document of an object; the lines drawn on it ride along
+    const textPart = (o) => (o.text !== undefined ? { text: o.text, textFrame: o.textFrame } : {}); // a text model keeps its words and where they stand, so they can be fixed
+    const docOf = (o) => ({ name: o.name, mesh: o.mesh, ...(o.wire?.length ? { wire: o.wire } : {}), ...textPart(o), ...(o.pickable === false ? { pickable: false } : {}), ...(o.skyLine ? { skyLine: o.skyLine } : {}), ...(o.group ? { group: o.group } : {}) });
+    const shortId = () => Math.random().toString(36).slice(2, 6).padEnd(4, '0'); // prism-{id}
+    const uid = (name) => `${name}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    const create = (name, mesh) => {
+      const obj = { id: uid(name), name, mesh };
+      history.push(() => erase(obj));
+      if (col && sceneName === 'build') {
+        hostObjects.push({ ...obj, host: true });
+        unsaved.add(obj.id);
+        save(obj, () => col.doc(obj.id).set(docOf(obj)));
+      } else mine.push(obj);
+      rebuild();
+      return obj;
+    };
+    const change = (stale, mesh, wire = stale.wire) => {
+      const obj = live(stale) ?? stale;
+      if (obj.inst) {
+        const next = fitInst(obj.inst, mesh); // moved, turned about y or sized: still an instance; edited: an ordinary object
+        if (next) obj.inst = next;
+        else delete obj.inst;
+      }
+      if (obj.textFrame && obj.mesh.positions.length === mesh.positions.length && mesh.positions.length) {
+        // a text model that is only moved takes the place its words stand in along
+        const d = mesh.positions[0].map((c, i) => c - obj.mesh.positions[0][i]);
+        if (mesh.positions.every((q, k) => q.every((c, i) => Math.abs(c - obj.mesh.positions[k][i] - d[i]) < 1e-9))) obj.textFrame = { ...obj.textFrame, origin: obj.textFrame.origin.map((c, i) => c + d[i]) };
+      }
+      obj.mesh = mesh;
+      obj.wire = wire;
+      if (obj.host) save(obj, () => col.doc(obj.id).set(docOf(obj)));
+      rebuild();
+    };
+    const remove = () => {
+      if (viewOnly) return;
+      const o = hitObj();
+      if (!o) return;
+      erase(o);
+      history.push(() => has(o) || restore(o));
+      refocusEdit(); // the object being edited may be the one that was deleted
+      redraw();
+    };
+    const erase = (stale) => {
+      const o = live(stale) ?? stale;
+      hostObjects = hostObjects.filter((x) => x.id !== o.id);
+      mine = mine.filter((x) => x.id !== o.id);
+      if (o.host) save(o, () => col.doc(o.id).delete());
+      rebuild();
+    };
+    // One undo step for a whole batch (a clear, an added example): the steps recorded while `run` works are folded into one.
+    const asOneStep = (run) => {
+      const from = history.length;
+      holdRebuild++;
+      let result;
+      try {
+        result = run();
+      } finally {
+        holdRebuild--;
+      }
+      if (!holdRebuild && rebuildWanted) {
+        rebuildWanted = false;
+        rebuild();
+      }
+      const steps = history.splice(from);
+      if (steps.length) history.push(() => steps.reverse().forEach((step) => step()));
+      return result;
+    };
+    // Clear: every object goes; one U brings them all back.
+    const clearScene = () => {
+      if (!gameLoading) endGame();
+      sceneBackdrop = null;
+      sceneUnit = sceneMeta = null;
+      joints = [];
+      springV.clear();
+      setCloud(null);
+      skyFigures = [];
+      skyMine = [];
+      skyPaths = [];
+      skyFrom = null;
+      vvClear();
+      setVehicle(null);
+      redraw();
+      const all = allObjects().slice();
+      if (!all.length) return;
+      boolFrom = null;
+      closeBool();
+      gizmo = null;
+      asOneStep(() =>
+        all.forEach((o) => {
+          erase(o);
+          history.push(() => has(o) || restore(o));
+        }),
+      );
+      reset();
+    };
+    // Example models: added next to what is already there (to its +x side), as one undo step.
+    const SAVED_KEY = '3draft.scenes';
+    const readSaved = () => {
+      try {
+        const o = JSON.parse(localStorage.getItem(SAVED_KEY) ?? '{}');
+        return o && typeof o === 'object' ? o : {};
+      } catch {
+        return {};
+      }
+    };
+    // The scene list (the "+ scene" select and the phone's Exa menu): this project's own models (models/index.json: the globe
+    // and the deep sky, { scenes: [{ value, label, group?, file? }], menu: [names], offline: [model files] }; inline (srcdoc) it
+    // is packaged), then the shared library, 3draft-models (its index.json; ?models=<url> points elsewhere). Every model is a
+    // .3draft file; what it is (scene, story, game, sky) is its value's prefix in the list and its own `format` field.
+    const MODELS_INDEX = (globalThis.__MODELS_INDEX
+      ? Promise.resolve(globalThis.__MODELS_INDEX)
+      : fetch('./models/index.json').then((r) => (r.ok ? r.json() : null)).catch(() => null)
+    ).then((x) => (x && typeof x === 'object' ? x : { scenes: [], menu: ['empty'] }));
+    const MODELS_HOME = 'https://pengeszikra.github.io/3draft-models/';
+    const MODELS_RAW = 'https://raw.githubusercontent.com/Pengeszikra/3draft-models/main/'; // the same files (while Pages is off)
+    const MODELS_BASE = new URLSearchParams(location.search).get('models') || MODELS_HOME;
+    const MODEL_FILES = new Map(); // value -> the address of its .3draft file
+    MODELS_INDEX.then((idx) => { for (const s of idx.scenes ?? []) MODEL_FILES.set(s.value, `./models/${s.file ?? `${s.value}.3draft`}`); });
+    // the shared models not in the project's own list: [{ value, label, group }] (empty when the library does not answer)
+    const SHARED_MODELS = (async () => {
+      const own = await MODELS_INDEX;
+      const get = (base) => fetch(base + 'index.json', { signal: AbortSignal.timeout(10000) }).then((r) => (r.ok ? r.json() : Promise.reject(Error(`HTTP ${r.status}`)))).then((idx) => ({ base, idx }));
+      let lib = null;
+      try {
+        lib = await get(MODELS_BASE);
+      } catch (err) {
+        if (MODELS_BASE === MODELS_HOME) lib = await get(MODELS_RAW).catch(() => null);
+        if (!lib) console.warn(`3draft-models: ${err.message}`);
+      }
+      const ownValues = new Set((own.scenes ?? []).map((s) => s.value));
+      const extra = (lib?.idx?.scenes ?? []).filter((s) => s?.value && s.file && !ownValues.has(s.value));
+      for (const s of extra) MODEL_FILES.set(s.value, new URL(s.file, lib.base).href);
+      return extra.map((s) => ({ value: s.value, label: s.label ?? s.value, group: `3draft-models · ${s.group ?? 'scenes'}` }));
+    })();
+    // the address of a model by its value in the list ('globe', 'story:lark-4', 'game:lark', 'sky:trappist-1', ...)
+    const modelUrl = async (value) => {
+      if (!MODEL_FILES.has(value)) await MODELS_INDEX;
+      if (!MODEL_FILES.has(value)) await SHARED_MODELS;
+      const url = MODEL_FILES.get(value);
+      if (!url) throw new Error(`no model "${value}" (neither here nor in 3draft-models)`);
+      return url;
+    };
+    const sceneOf = async (name) => {
+      if (name.startsWith('saved:')) {
+        const data = readSaved()[name.slice(6)];
+        if (!data) throw new Error('no such saved scene');
+        return data;
+      }
+      if (name.startsWith('sky:')) return fromSky(await readJson(await fetch(await modelUrl(name)))); // a sky catalogue (sky.md)
+      return globalThis.__EXAMPLES?.[name] ?? readJson(await fetch(await modelUrl(name)));
+    };
+    const spanOf = (meshes) => {
+      const lo = [Infinity, Infinity, Infinity];
+      const hi = [-Infinity, -Infinity, -Infinity];
+      for (const m of meshes) for (const q of m.positions) q.forEach((c, i) => ((lo[i] = Math.min(lo[i], c)), (hi[i] = Math.max(hi[i], c))));
+      return { lo, hi };
+    };
+    // instanced objects (a scene with `prototypes` + objects `{ name, proto, at, scale, mats, color }`): the object starts as the
+    // coarsest level of detail and `applyLod` swaps in the finer ones as the eye comes closer
+    const placement = (i) => ({ at: i.at, scale: i.scale, mats: i.mats, color: i.color, rot: i.rot });
+    const instSize = (i, slot) => (typeof i.scale === 'number' ? i.scale : (i.scale[slot] ?? i.scale['*'] ?? 1));
+    // The placement of an instance whose mesh is now `mesh`: its turn about x stays; a turn about y, a uniform size and a shift
+    // are read from the mesh. null when the mesh is not such a copy of the prototype (an edit, a tilt, a stretch): then it is an
+    // ordinary object. So G, R, S, G G, U keep an instance an instance (and it is saved as one).
+    const fitInst = (i, mesh) => {
+      if (!i?.proto?.lods || typeof i.scale !== 'number' || !(i.level >= -1)) return null;
+      const lod = i.proto.lods[i.level >= 0 ? i.level : i.proto.lods.length - 1];
+      const b = mesh.positions;
+      if (!lod || lod.positions.length !== b.length || b.length < 2) return null;
+      const ax = i.rot?.[0] ?? 0;
+      const a = instantiate(lod, { at: [0, 0, 0], scale: 1, rot: [ax, 0] }).positions;
+      const mid = (ps) => ps.reduce((m, q) => [m[0] + q[0] / ps.length, m[1] + q[1] / ps.length, m[2] + q[2] / ps.length], [0, 0, 0]);
+      const ca = mid(a), cb = mid(b);
+      let far = 0;
+      a.forEach((q, k) => { if (Math.hypot(q[0] - ca[0], q[2] - ca[2]) > Math.hypot(a[far][0] - ca[0], a[far][2] - ca[2])) far = k; });
+      const ra = Math.hypot(a[far][0] - ca[0], a[far][1] - ca[1], a[far][2] - ca[2]);
+      if (Math.hypot(a[far][0] - ca[0], a[far][2] - ca[2]) < 1e-9) return null;
+      const s = Math.hypot(b[far][0] - cb[0], b[far][1] - cb[1], b[far][2] - cb[2]) / ra;
+      const th = Math.atan2(b[far][0] - cb[0], b[far][2] - cb[2]) - Math.atan2(a[far][0] - ca[0], a[far][2] - ca[2]);
+      const c = Math.cos(th), sn = Math.sin(th);
+      const at = [cb[0] - s * (ca[0] * c + ca[2] * sn), cb[1] - s * ca[1], cb[2] - s * (-ca[0] * sn + ca[2] * c)];
+      const next = { ...i, at, rot: [ax, th], scale: s };
+      const test = instantiate(lod, placement(next)).positions;
+      const tol = 1e-5 * Math.max(1, ra * s);
+      return test.every((q, k) => Math.hypot(q[0] - b[k][0], q[1] - b[k][1], q[2] - b[k][2]) < tol) ? next : null;
+    };
+    const LOD_NONE = 0.3; // pixels: a solid smaller than this on screen is not in the scene
+    // a big scene (more than LOD_BIG instances) changes its levels at most every LOD_EVERY ms while you move: every change merges
+    // the whole scene again, and with thousands of stars some level changes in nearly every frame
+    const LOD_BIG = 600;
+    const LOD_EVERY = 150;
+    const LOD_STEPS_BIG = [120, 45, 16, 4]; // (below 4 px the coarsest, a diamond, which is not seen as one)
+    let lodAt = 0;
+    let lodTimer = 0;
+    const applyLod = () => {
+      if (!gcam || gcam.ortho) return;
+      const all = allObjects();
+      const now = performance.now();
+      if (xrState.session && all.length > LOD_BIG) {
+        // (in VR a big scene's levels follow when you are still, or every 3 s while you fly: not a full merge every 150 ms)
+        const moving = motion.v > 1e-12 || motion.w > 0.5 || level.f || level.r || level.u || orbit;
+        if (moving && now - lodAt < 3000) return;
+      }
+      if (all.length > LOD_BIG && now - lodAt < LOD_EVERY) {
+        if (!lodTimer) lodTimer = setTimeout(() => ((lodTimer = 0), redraw()), LOD_EVERY - (now - lodAt) + 1);
+        return;
+      }
+      let changed = false;
+      const big = all.length > LOD_BIG; // in a big scene the spheres stay coarser (a glowing star of 30 px needs no 2000 faces)
+      for (const o of all) {
+        const i = o.inst;
+        if (!i) continue;
+        const dist = Math.hypot(i.at[0] - gcam.eye[0], i.at[1] - gcam.eye[1], i.at[2] - gcam.eye[2]) || 1e-6;
+        // the level follows the radius of the solid part in pixels; far away it may fall below a pixel and vanish, that is fine
+        // the last level is the halo alone as an octahedron, for a halo of only a few pixels
+        const n = i.proto.lods.length;
+        const corePx = (instSize(i, 'core') * gcam.k) / dist;
+        // far below a pixel the solid is left out of the scene altogether (its glow still shows): a point stands in for it, so a
+        // big scene (thousands of stars, galaxies) merges, uploads and picks only what can be seen
+        if ((isGalaxy(i) || corePx < LOD_NONE) && i.glow) {
+          if (i.level === -2) continue;
+          i.level = -2;
+          o.mesh = { positions: [[...i.at]], faces: [] };
+          changed = true;
+          continue;
+        }
+        let level;
+        if (i.proto.halo === false) level = lodLevel(corePx, n, big ? LOD_STEPS_BIG : [60, 22, 8, 3]); // a plain sphere: only the core has levels
+        else {
+          level = lodLevel(corePx, n - 1, [60, 22, 8, 3, 1].slice(0, n - 2));
+          if (level === n - 2 && (instSize(i, 'halo') * gcam.k) / dist < 3) level = n - 1;
+        }
+        if (level === i.level) continue;
+        i.level = level;
+        o.mesh = instantiate(i.proto.lods[level], placement(i));
+        if (isHole(i) && holeTracerReady()) o.mesh = { ...o.mesh, faces: o.mesh.faces.filter((fc) => fc.mat !== i.mats.disc) }; // the tracer draws the disc
+        changed = true;
+      }
+      if (changed) {
+        lodAt = now;
+        rebuild();
+      }
+    };
+    // merge on: a loaded scene is added to what is there; off: the scene is cleared first (one U brings it back) and the loaded one stands alone
+    try {
+      ui.view.merge = localStorage.getItem('3draft.merge') !== '0';
+    } catch {}
+    // a saved scene also keeps the view: the switches (the view's renderer, edges, light, glow, smooth, studio; not freeze, store,
+    // palette and edit, which are about the work, not the look) and the camera. They come back when the scene
+    // stands alone (merge off, or nothing was there); a merged scene keeps the view you have.
+    const viewOf = () => ({
+      render: ui.render.mode === 'gpu' ? ui.render.kind : 'svg', // 'webgpu' | 'webgl2' | 'svg'
+      edges: ui.view.edges,
+      light: ui.view.light,
+      ...(bgColor ? { background: bgColor } : {}),
+      ...(fogDist ? { fog: fogDist } : {}),
+      glow: ui.view.glow,
+      smooth: ui.view.smooth,
+      studio: ui.view.studio,
+      material: { ...sceneMaterial },
+      cam: { center: [...fit.center], radius: fit.radius, ...(fit.dist !== undefined ? { dist: fit.dist } : {}), yaw, pitch },
+    });
+    const applyView = (v) => {
+      sceneMaterial = {};
+      for (const k of ['ambient', 'diffuse', 'specular', 'shininess']) if (Number.isFinite(v.material?.[k]) && v.material[k] >= 0) sceneMaterial[k] = v.material[k];
+      // the renderer: a GPU view falls back to WebGL2 (or SVG) where the asked one is missing; the installed app stays on the GPU
+      const want = { svg: 'svg', webgl2: 'gl', webgpu: 'gpu' }[v.render];
+      const now = ui.render.mode === 'gpu' ? (ui.render.kind === 'webgl2' ? 'gl' : 'gpu') : 'svg';
+      if (want && want !== now && !(want === 'svg' && document.body.classList.contains('pwa')) && !SHOW) setMode(want);
+      if (typeof v.edges === 'boolean') ui.view.edges = v.edges;
+      if (typeof v.light === 'boolean' && v.light !== ui.view.light) turnLight();
+      if (typeof v.background === 'string') setBackdrop(v.background);
+      setFog(Number.isFinite(v.fog) ? v.fog : 0);
+      if (typeof v.glow === 'boolean' && v.glow !== ui.view.glow) toggleFilmic();
+      if (typeof v.smooth === 'boolean' && v.smooth !== ui.view.smooth) toggleSmooth();
+      if (typeof v.studio === 'boolean' && v.studio !== ui.view.studio) toggleStudio();
+      if (Array.isArray(v.cam?.center) && Number.isFinite(v.cam.radius)) jumpTo(v.cam);
+      redraw();
+    };
+    // the loader: a turning ring and the scene's name over the view while a scene is fetched and built (nested loads show it once)
+    const loaderEl = document.getElementById('loader');
+    let loading = 0;
+    // the loader's step line and bar: loaderStep('downloading', 0.4) (a fraction), loaderStep('building 4400 objects') (busy)
+    const loaderStep = (text, frac = null) => {
+      const st = document.getElementById('loaderStep'), bar = document.getElementById('loaderBar');
+      if (st) st.textContent = text ?? '';
+      if (bar) (bar.classList.toggle('busy', frac === null), (bar.firstElementChild.style.width = frac === null ? '' : `${Math.round(frac * 100)}%`));
+    };
+    // a JSON body read with a progress report (the loader's bar), when the size is known
+    const readJson = async (res) => {
+      const total = Number(res.headers.get('content-length')) || 0;
+      if (!res.body || !total) return (loaderStep('downloading…'), res.json());
+      const reader = res.body.getReader();
+      const parts = [];
+      let got = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        parts.push(value);
+        got += value.length;
+        loaderStep(`downloading ${(got / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB`, got / total);
+      }
+      loaderStep('reading…');
+      const all = new Uint8Array(got);
+      let at = 0;
+      for (const p of parts) (all.set(p, at), (at += p.length));
+      return JSON.parse(new TextDecoder().decode(all));
+    };
+    const withLoader = async (label, run) => {
+      if (SHOW) return run();
+      loading++;
+      if (label) loaderEl.querySelector('span').textContent = `${label}`;
+      loaderStep('');
+      loaderEl.hidden = false;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); // painted before the heavy part starts
+      try {
+        return await run();
+      } finally {
+        if (--loading <= 0) ((loading = 0), (loaderEl.hidden = true));
+      }
+    };
+    // merge: added to the scene (the MERGE switch by default; /merge says true, /load replace)
+    const loadScene = async (data, replace = false, merge = ui.view.merge) =>
+      withLoader(data?.name ?? 'scene', async () => {
+        const had = allObjects().length > 0;
+        if ((replace || !merge) && had) clearScene();
+        if (replace || !merge || !had) (sceneUnit = typeof data?.unit === 'string' ? data.unit : null), (sceneMeta = data?.metadata && typeof data.metadata === 'object' ? data.metadata : null);
+        await addScene(data);
+        if (data.view && (replace || !merge || !had)) applyView(data.view);
+        workshopNotice('native_scene_loaded', { objects: allObjects().length });
+        if (WORKSHOP_EMBED && workshopSessionId) {
+          workshopSceneReady = true;
+          workshopNotice('native_scene_changed', { scene: sceneFile('workshop', { plain: true }) });
+        }
+      });
+    // a sky catalogue ('3draft-sky', src/sky.ts) -> a scene; its warnings go to the scene note
+    const fromSky = (sky) => {
+      const { scene, warnings } = skyScene(sky);
+      if (warnings.length) sceneNote(`sky: ${warnings.length} note${warnings.length > 1 ? 's' : ''}: ${warnings.slice(0, 3).join('; ')}${warnings.length > 3 ? ' …' : ''}`);
+      return scene;
+    };
+    // how: undefined (the MERGE switch decides), 'replace' (/load: the scene before goes), 'merge' (/merge: added)
+    const addExample = async (name, how) =>
+      name.startsWith('game:')
+        ? loadGame(name.slice(5))
+        : name.startsWith('story:')
+        ? withLoader(name.slice(6), async () => {
+            const url = new URL(await modelUrl(name), location.href).href; // (a story's audio is relative to it)
+            return openStory(await readJson(await fetch(url)), url);
+          })
+        : ((startScene = startScene === name ? name : null), withLoader(name.replace(/^saved:/, ''), async () => loadScene(await sceneOf(name), how === 'replace', how === 'merge' ? true : how === 'replace' ? false : ui.view.merge)));
+    const centroid = (ps) => ps.reduce((s, p) => s.map((c, i) => c + p[i] / ps.length), [0, 0, 0]);
+    const addScene = async ({ objects: raw, palette: extra, prototypes, start, cloud: points, cloudProtos, vehicle: ride, figures, skyLines, paths, joints: rawJoints, backdrop, vvSketch }) => {
+      if (backdrop !== undefined) sceneBackdrop = backdrop; // (a sky far behind a ground scene, in the headset)
+      const madeIds = new Map(); // name -> id of the objects made by this load (for the joints)
+      loaderStep(`building ${raw.length} objects`);
+      await new Promise((r) => requestAnimationFrame(() => r()));
+      const objects = raw.map((o) => (o.proto ? { name: o.name, inst: { ...o, key: o.proto, proto: prototypes[o.proto] }, ...(o.group ? { group: o.group } : {}), ...(o.modular ? { modular: o.modular } : {}), ...(o.asset ? { asset: o.asset } : {}), mesh: instantiate(prototypes[o.proto].lods.at(-1), placement(o)), ...(o.pickable === false ? { pickable: false } : {}) } : o));
+      // a scene may bring its own materials; the ones the palette lacks are added (and saved with a db)
+      for (const m of extra ?? []) {
+        if (materials.some((x) => x.name === m.name)) continue;
+        materials.push({ ...m });
+        saveMaterial(materials[materials.length - 1]);
+      }
+      if (extra?.length) syncPalette();
+      const gap = 0.5;
+      let dx = 0;
+      const have = allObjects();
+      if (have.length) {
+        const a = spanOf(have.map((o) => o.mesh));
+        const b = spanOf(objects.map((o) => o.mesh));
+        dx = a.hi[0] + gap - b.lo[0];
+      }
+      setCloud(points, dx, cloudProtos, raw);
+      asOneStep(() =>
+        objects.forEach((o) => {
+          const mesh = dx ? { ...o.mesh, positions: o.mesh.positions.map(([x, y, z]) => [x + dx, y, z]) } : o.mesh;
+          const made = create(o.name, mesh);
+          if (!madeIds.has(o.name)) madeIds.set(o.name, made.id);
+          if (typeof o.group === 'string' && o.group) (live(made) ?? made).group = o.group;
+          if (o.text !== undefined) Object.assign(live(made) ?? made, { text: o.text, textFrame: o.textFrame && { ...o.textFrame, origin: o.textFrame.origin.map((c, i) => (i === 0 ? c + dx : c)) } });
+          if (o.inst) (live(made) ?? made).inst = { ...o.inst, at: [o.inst.at[0] + dx, o.inst.at[1], o.inst.at[2]], level: -1 };
+          if (o.pickable === false) (live(made) ?? made).pickable = false;
+          if (o.skyLine) (live(made) ?? made).skyLine = o.skyLine;
+          if (o.modular) (live(made) ?? made).modular = o.modular; // a member of a modular character (the character panel)
+          if (o.asset) (live(made) ?? made).asset = o.asset; // an imported model's source, author and licence (/import)
+        }),
+      );
+      // the joints: by the names of the objects just made
+      for (const j of rawJoints ?? []) {
+        const a = madeIds.get(j.a), b = madeIds.get(j.b);
+        if (a && b) joints.push({ ...j, a, b, ...(j.spring && madeIds.get(j.spring.object) ? { spring: { ...j.spring, object: madeIds.get(j.spring.object) } } : {}) });
+      }
+      // the constellation figures: polylines between the centres of the stars just loaded (by name), drawn as GPU lines
+      if (figures?.length) {
+        const at = new Map();
+        for (const o of objects) {
+          if (at.has(o.name)) continue;
+          const c = o.inst ? o.inst.at : bounds(o.mesh).center; // (a saved scene's stars are plain meshes)
+          at.set(o.name, [c[0] + dx, c[1], c[2]]);
+        }
+        const made = [];
+        for (const f of figures) {
+          const pts = [];
+          for (const line of f.lines) {
+            let cur = [];
+            for (const n of line) {
+              const p = at.get(n);
+              if (p) cur.push(p);
+              else (cur.length > 1 && pts.push(cur), (cur = []));
+            }
+            if (cur.length > 1) pts.push(cur);
+          }
+          if (pts.length) made.push({ ...f, pts, centre: centroid(pts.flat()) });
+        }
+        skyFigures = [...skyFigures, ...made];
+      }
+      // the paths (the planets' orbits): polylines, moved with the scene
+      if (paths?.length) skyPaths = [...skyPaths, ...paths.map((p) => ({ ...p, pts: p.pts.map((q) => [q[0] + dx, q[1], q[2]]) }))];
+      // the star lines a saved scene brings (by the names of their ends)
+      for (const [a, b] of skyLines ?? []) {
+        const pa = skyCentre(a), pb = skyCentre(b);
+        if (pa && pb) skyMine = [...skyMine, { a, b, pts: [pa, pb] }];
+      }
+      if (vvSketch) vvLoad(vvSketch, dx); // the VV sketch it brings (its strokes, moved with the scene)
+      // the vehicle: what the scene says; without it a guess (a star map is a starship) for a scene loaded on its own
+      if (ride !== undefined) setVehicle(ride);
+      else if (!have.length) setVehicle(points || raw.filter((o) => o.glow).length >= 50 ? 'starship' : null);
+      // a scene may say where the eye starts (the stars: next to the Sun); otherwise the whole thing is framed
+      if (start && !have.length) lookFrom(start.eye, start.yaw, start.pitch);
+      else reset();
+    };
+    const undo = () => {
+      if (xf) return;
+      if (editing && bench && history.length <= bench.base) {
+        noteEdit('nothing left to undo in this edit session');
+        return redraw();
+      }
+      history.pop()?.();
+      refocusEdit(); // e.g. undoing a cut: the pieces are gone, the original is back on the bench
+      redraw();
+    };
+    // O: object boolean. The first O marks the object under the cross, the second one (on another object) asks which
+    // operation to run. The math is the engine's `boolean`; this is only the two picks and the question.
+    let boolFrom = null;
+    let boolPair = null; // { a, b } while the question is open
+    const boolEl = document.getElementById('boolq');
+    const boolText = document.getElementById('boolText');
+    const boolNote = document.getElementById('boolNote');
+    const restore = (o) => {
+      if (o.host) {
+        hostObjects.push(o);
+        save(o, () => col.doc(o.id).set(docOf(o)));
+      } else mine.push(o);
+      rebuild();
+    };
+    const closeBool = () => {
+      boolPair = null;
+      boolEl.hidden = true;
+      boolNote.textContent = '';
+    };
+    const runBool = (op, swap = false) => {
+      if (!boolPair) return;
+      const [a, b] = swap ? [boolPair.b, boolPair.a] : [boolPair.a, boolPair.b];
+      let mesh;
+      try {
+        mesh = boolean(a.mesh, b.mesh, op, { strict: false }); // open parts are left out of the calculation
+      } catch (err) {
+        boolNote.textContent = String(err?.message ?? err);
+        return;
+      }
+      if (!mesh.faces.length) {
+        boolNote.textContent = 'the result is empty (the solids do not touch?)';
+        return;
+      }
+      const { a: first, b: second } = boolPair;
+      const sign = { union: '+', subtract: '-', intersect: '&' }[op];
+      erase(first);
+      erase(second);
+      const result = create(`${a.name}${sign}${b.name}`, mesh);
+      history.pop(); // create() pushed a plain erase; a boolean undo also brings both operands back
+      history.push(() => {
+        erase(result);
+        restore(first);
+        restore(second);
+      });
+      boolFrom = null;
+      closeBool();
+      liveEl.title = '';
+      redraw();
+    };
+    // the bool button: the two selected objects (the first taken is A) are asked about
+    document.getElementById('boolBtn').addEventListener('click', () => {
+      const two = pickedObjs();
+      if (two.length !== 2) {
+        return noteObj('bool: select exactly two objects first (B, drag a box; Shift adds), the first taken is A');
+      }
+      boolFrom = two[0];
+      boolPair = { a: two[0], b: two[1] };
+      boolText.textContent = `A = ${two[0].name} (orange), B = ${two[1].name} (green): which operation?`;
+      boolEl.hidden = false;
+      redraw();
+    });
+    boolEl.addEventListener('click', (e) => {
+      const b = e.target instanceof HTMLElement && e.target.closest('button');
+      if (!b) return;
+      if (b.dataset.op === 'cancel') return closeBool(), redraw();
+      runBool(b.dataset.op, b.dataset.swap === '1');
+    });
+
+    // The material palette is data: { name, color, metal, rough, alpha, emit, soft } per entry (the built-in ones a little soft, 0.3). A face points at an entry by
+    // name (`face.mat`), so editing an entry changes every face made of it. With a db the palette is the collection
+    // "palette" (one document per material), so Claude can read and write it the same way.
+    const MATERIALS = [
+      { name: 'plaster', color: '#e9e4d8', metal: 0, rough: 0.9, alpha: 1, emit: 0, soft: 0.3 },
+      { name: 'sand', color: '#c9b79a', metal: 0, rough: 0.95, alpha: 1, emit: 0, soft: 0.3 },
+      { name: 'wood', color: '#8a5a36', metal: 0, rough: 0.8, alpha: 1, emit: 0, soft: 0.3 },
+      { name: 'dark-wood', color: '#5a3d2b', metal: 0, rough: 0.7, alpha: 1, emit: 0, soft: 0.3 },
+      { name: 'concrete', color: '#8c8c88', metal: 0, rough: 1, alpha: 1, emit: 0, soft: 0.3 },
+      { name: 'slate', color: '#4f5358', metal: 0, rough: 0.6, alpha: 1, emit: 0, soft: 0.3 },
+      { name: 'grass', color: '#7d9b4e', metal: 0, rough: 1, alpha: 1, emit: 0, soft: 0.3 },
+      { name: 'brick', color: '#b5473a', metal: 0, rough: 0.85, alpha: 1, emit: 0, soft: 0.3 },
+      { name: 'steel', color: '#9aa7b4', metal: 1, rough: 0.3, alpha: 1, emit: 0, soft: 0.3 },
+      { name: 'gold', color: '#d9b04a', metal: 1, rough: 0.25, alpha: 1, emit: 0, soft: 0.3 },
+      { name: 'glass', color: '#a9d3e8', metal: 0.2, rough: 0.05, alpha: 0.3, emit: 0, soft: 0.3 },
+      { name: 'copper', color: '#c87533', metal: 1, rough: 0.3, alpha: 1, emit: 0, soft: 0.3 },
+      { name: 'ruby-glass', color: '#c0263a', metal: 0.2, rough: 0.05, alpha: 0.45, emit: 0, soft: 0.3 },
+      { name: 'lacquer-blue', color: '#2257b8', metal: 0.15, rough: 0.12, alpha: 1, emit: 0, soft: 0.3 },
+      { name: 'lamp', color: '#ffd36b', metal: 0, rough: 0.5, alpha: 1, emit: 1, soft: 0.3 },
+      { name: 'monitor', color: '#101418', metal: 0.1, rough: 0.3, alpha: 1, emit: 0.3, soft: 0.3, url: 'https://example.com' },
+    ];
+    let materials = MATERIALS.map((m) => ({ ...m }));
+    const toMap = () => Object.fromEntries(materials.map(({ name, ...m }) => [name, m]));
+    let paletteMap = toMap(); // what the renderers get: a NEW object on every change, so they rebuild
+    const syncPalette = () => {
+      paletteMap = toMap();
+      rebuild();
+      redraw();
+    };
+    // ui.paint.current: the index of the chosen material in `materials`
+    let paletteCol = null; // db collection "palette"
+    const paletteEl = document.getElementById('palette');
+    let pickerSet = null; // set by the colour picker below
+    const swatchesEl = document.getElementById('swatches');
+    const currentEl = document.getElementById('current');
+    const PROPS = ['metal', 'rough', 'alpha', 'emit', 'soft'];
+    let replaying = false; // a recording is being played: it must not write into the saved palette
+    const saveMaterial = (m) => !replaying && paletteCol && enqueue(() => paletteCol.doc(m.name).set({ ...m, order: materials.indexOf(m) }));
+    const showPalette = () => {
+      swatchesEl.innerHTML = '';
+      materials.forEach((m, i) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = `sw${i === ui.paint.current ? ' on' : ''}`;
+        // a see-through material shows its color over a checker
+        b.style.background = m.alpha < 1 ? `linear-gradient(${m.color}${Math.round(m.alpha * 255).toString(16).padStart(2, '0')}, ${m.color}${Math.round(m.alpha * 255).toString(16).padStart(2, '0')}), repeating-conic-gradient(#888 0 25%, #ccc 0 50%) 0 0 / 8px 8px` : m.color;
+        if (m.metal > 0.5) b.style.boxShadow = 'inset 0 0 0 2px #ffffff55, inset 0 -6px 8px #00000044';
+        b.title = `${m.name}: metal ${m.metal} rough ${m.rough} alpha ${m.alpha} emit ${m.emit}${m.soft ? ` soft ${m.soft}` : ''}`;
+        b.addEventListener('click', () => (ui.paint.current = i)); // (the palette follows in uiRender)
+        swatchesEl.append(b);
+      });
+      const m = materials[ui.paint.current];
+      currentEl.textContent = m.name;
+      document.getElementById('custom').value = m.color;
+      if (pickerSet) pickerSet(m.color);
+      for (const k of PROPS) {
+        document.getElementById(`p-${k}`).value = m[k] ?? 0;
+        document.getElementById(`v-${k}`).textContent = (m[k] ?? 0).toFixed(2);
+      }
+      document.getElementById('p-url').value = m.url ?? m.scene ?? m.image ?? '';
+      const procSel = document.getElementById('p-proc');
+      if (!procSel.options.length) procSel.innerHTML = ['--', ...PROCEDURALS].map((k) => `<option value="${k}">${k}</option>`).join('');
+      procSel.value = m.procedural?.kind ?? '--';
+    };
+    document.getElementById('p-proc').addEventListener('change', (e) => {
+      const m = materials[ui.paint.current];
+      const k = e.target.value;
+      if (k === '--') delete m.procedural;
+      else m.procedural = volScale({ ...PROCEDURAL_DEFAULTS, ...(m.procedural ?? {}), kind: k });
+      saveMaterial(m);
+      syncPalette();
+      swatchSig = '';
+      redraw();
+    });
+    // the palette for the terminal's text panel (bin/term-palette.mjs): what it shows, and a change as the panel would make it
+    globalThis.__palette = () => ({
+      current: ui.paint.current,
+      items: materials.map((m) => ({ name: m.name, color: m.color, alpha: m.alpha ?? 1, metal: m.metal ?? 0 })),
+      props: PROPS.map((k) => {
+        const el = document.getElementById(`p-${k}`);
+        return { key: k, value: Number(materials[ui.paint.current]?.[k] ?? 0), min: Number(el.min), max: Number(el.max), step: Number(el.step) };
+      }),
+    });
+    globalThis.__paletteSet = (a) => {
+      if (Number.isInteger(a?.current) && materials[a.current]) ui.paint.current = a.current;
+      if (a?.key && PROPS.includes(a.key)) {
+        const el = document.getElementById(`p-${a.key}`);
+        el.value = a.value;
+        el.dispatchEvent(new Event('input'));
+        el.dispatchEvent(new Event('change'));
+      }
+      return globalThis.__palette();
+    };
+    for (const k of PROPS) {
+      document.getElementById(`p-${k}`).addEventListener('input', (e) => {
+        const m = materials[ui.paint.current];
+        m[k] = Number(e.target.value);
+        document.getElementById(`v-${k}`).textContent = m[k].toFixed(2);
+        syncPalette();
+      });
+      document.getElementById(`p-${k}`).addEventListener('change', () => saveMaterial(materials[ui.paint.current]));
+    }
+    const urlEl = document.getElementById('p-url');
+    const cleanUrl = (v) => {
+      const t = v.trim();
+      if (!t) return '';
+      return /^https?:\/\//i.test(t) ? t : /^[a-z][a-z0-9+.-]*:/i.test(t) ? '' : `https://${t}`; // only http(s): no javascript: or data:
+    };
+    // a .3draft (or .json) address is a scene screen (a 3Draft scene played on the face, relative to the page is fine); anything else a page
+    const sceneAddr = (v) => {
+      const t = v.trim();
+      if (!/\.(?:3draft|json)(?:[?#].*)?$/i.test(t)) return '';
+      return /^[a-z][a-z0-9+.-]*:/i.test(t) && !/^https?:\/\//i.test(t) ? '' : t;
+    };
+    // a picture's address (.png .jpg .jpeg .webp .gif .avif .svg; relative to the page is fine) is an image screen
+    const imageAddr = (v) => {
+      const t = v.trim();
+      if (!/\.(?:png|jpe?g|webp|gif|avif|svg)(?:[?#].*)?$/i.test(t)) return '';
+      return /^[a-z][a-z0-9+.-]*:/i.test(t) && !/^https?:\/\//i.test(t) ? '' : t;
+    };
+    urlEl.addEventListener('input', () => {
+      const m = materials[ui.paint.current];
+      const sc = sceneAddr(urlEl.value);
+      const im = sc ? '' : imageAddr(urlEl.value);
+      const u = sc || im ? '' : cleanUrl(urlEl.value);
+      if (u) m.url = u;
+      else delete m.url;
+      if (sc) m.scene = sc;
+      else delete m.scene;
+      if (im) m.image = im;
+      else delete m.image;
+      syncPalette();
+    });
+    urlEl.addEventListener('change', () => saveMaterial(materials[ui.paint.current]));
+    urlEl.addEventListener('keydown', (e) => e.stopPropagation()); // typing an address is not a command
+    document.getElementById('custom').addEventListener('input', (e) => {
+      if (!/^#[0-9a-f]{6}$/i.test(e.target.value)) return; // a half-typed colour waits
+      materials[ui.paint.current].color = e.target.value;
+      showPalette();
+      syncPalette();
+    });
+    document.getElementById('custom').addEventListener('change', () => saveMaterial(materials[ui.paint.current]));
+    // the colour picker: HSV <-> hex, writing into the hex field and telling the palette through its own events
+    const hexEl = document.getElementById('custom');
+    const svEl = document.getElementById('pickSV');
+    const dotEl = document.getElementById('pickDot');
+    const hueEl = document.getElementById('pickHue');
+    const hsv = { h: 0, s: 1, v: 1 };
+    const hsvToHex = ({ h, s, v }) => {
+      const f = (n) => {
+        const k = (n + h / 60) % 6;
+        return v - v * s * Math.max(0, Math.min(k, 4 - k, 1));
+      };
+      return '#' + [f(5), f(3), f(1)].map((c) => Math.round(c * 255).toString(16).padStart(2, '0')).join('');
+    };
+    const hexToHsv = (hex) => {
+      const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
+      const max = Math.max(r, g, b);
+      const d = max - Math.min(r, g, b);
+      const h = d === 0 ? hsv.h : 60 * (max === r ? ((g - b) / d + 6) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4);
+      return { h, s: max === 0 ? 0 : d / max, v: max };
+    };
+    const drawPicker = () => {
+      svEl.style.setProperty('--hue', hsv.h);
+      dotEl.style.left = `${hsv.s * 100}%`;
+      dotEl.style.top = `${(1 - hsv.v) * 100}%`;
+      hueEl.value = Math.round(hsv.h);
+    };
+    pickerSet = (hex) => {
+      if (/^#[0-9a-f]{6}$/i.test(hex)) Object.assign(hsv, hexToHsv(hex));
+      drawPicker();
+    };
+    const pickerWrite = (commit) => {
+      hexEl.value = hsvToHex(hsv);
+      drawPicker();
+      hexEl.dispatchEvent(new Event(commit ? 'change' : 'input'));
+    };
+    const svMove = (e) => {
+      const r = svEl.getBoundingClientRect();
+      hsv.s = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+      hsv.v = 1 - Math.min(1, Math.max(0, (e.clientY - r.top) / r.height));
+      pickerWrite(false);
+    };
+    svEl.addEventListener('pointerdown', (e) => {
+      svEl.setPointerCapture(e.pointerId);
+      svMove(e);
+    });
+    svEl.addEventListener('pointermove', (e) => svEl.hasPointerCapture(e.pointerId) && svMove(e));
+    svEl.addEventListener('pointerup', () => pickerWrite(true));
+    hueEl.addEventListener('input', () => ((hsv.h = Number(hueEl.value)), pickerWrite(false)));
+    hueEl.addEventListener('change', () => pickerWrite(true));
+    hexEl.addEventListener('keydown', (e) => e.stopPropagation()); // typing a colour is not a key command
+    hexEl.addEventListener('input', (e) => {
+      if (e.isTrusted) pickerSet(hexEl.value.startsWith('#') ? hexEl.value : `#${hexEl.value}`);
+    });
+    const scrim = document.getElementById('scrim');
+    const helpEl = document.getElementById('helpPanel');
+    const helpDoc = document.getElementById('helpDoc');
+    const storyPanelEl = document.getElementById('storyPanel');
+    const sidePanels = [paletteEl, helpEl, storyPanelEl, document.getElementById('charPanel'), document.getElementById('svgPanel')];
+    const syncScrim = () => (scrim.hidden = keyPanel.hidden);
+    const closeModals = () => toggleKeys(false);
+    const closeSide = () => {
+      for (const el of sidePanels) el.hidden = true;
+    };
+    // one side panel at a time (and not under the phone's scene menu)
+    const openSide = (el, on = el.hidden) => {
+      for (const p of sidePanels) p.hidden = p !== el || !on;
+    };
+    document.getElementById('palClose').addEventListener('click', closeSide);
+    document.getElementById('helpClose').addEventListener('click', closeSide);
+    let helpLoaded = false;
+    const toggleHelp = async () => {
+      openSide(helpEl);
+      if (!helpEl.hidden) await ensureHelp();
+    };
+    // The help: help/index.md lists the sections (one markdown file each); the panel shows a row of them and one section.
+    // All are read once (the /help command searches them all).
+    let helpIndex = [], helpMd = {}, helpAt = 'index.md';
+    const helpLink = (h) => (/^(https?:|#|mailto:)/.test(h) || h.endsWith('.html') || /\.md(#|$)/.test(h) ? h : `help/${h}`); // (a picture beside the files)
+    const helpNav = document.createElement('nav');
+    helpNav.id = 'helpNav';
+    helpDoc.before(helpNav);
+    const showHelp = (file = helpAt, anchor = '') => {
+      if (!helpMd[file]) file = 'index.md';
+      helpAt = globalThis.__helpAt = file; // (the terminal's help view follows the page's section)
+      helpDoc.innerHTML = toHtml(helpMd[file], { link: helpLink });
+      if (file === 'index.md') {
+        const brand = Object.assign(document.createElement('img'), { src: 'media/spider-paint-logo.svg', alt: 'spider-paint logo — animated spider', decoding: 'async' });
+        brand.className = 'brand';
+        brand.onerror = () => (brand.src = 'favicon.svg');
+        helpDoc.prepend(brand);
+      }
+      helpNav.replaceChildren(
+        ...[{ file: 'index.md', title: 'Help' }, ...helpIndex].map((x) => Object.assign(document.createElement('button'), { type: 'button', textContent: x.title.replace(/\s*\(.*\)$/, ''), className: x.file === file ? 'on' : '', onclick: () => showHelp(x.file) })),
+      );
+      const target = anchor && helpDoc.querySelector(`#${CSS.escape(anchor)}`);
+      if (target) target.scrollIntoView({ block: 'start' });
+      else helpEl.scrollTop = 0;
+    };
+    const ensureHelp = async () => {
+      if (helpLoaded) return;
+      try {
+        const get = async (f) => {
+          const res = await fetch(`help/${f}`);
+          if (!res.ok) throw new Error(`${f}: ${res.status}`);
+          return res.text();
+        };
+        helpMd['index.md'] = await get('index.md');
+        helpIndex = helpSections(helpMd['index.md']);
+        await Promise.all(helpIndex.map(async (x) => (helpMd[x.file] = await get(x.file).catch((e) => `# ${x.title}\n\nThis section could not be loaded (${e.message}).`))));
+        // an optional part's own section (help/import.md beside /import): in the row only where the part is
+        if (await globalThis.__importReady) {
+          const md = await get('import.md').catch(() => null);
+          if (md) (helpMd['import.md'] = md), helpIndex.push({ file: 'import.md', title: 'Free models' });
+        }
+        helpLoaded = true;
+        showHelp('index.md');
+      } catch (err) {
+        helpDoc.textContent = `The help could not be loaded (${err.message}).`;
+      }
+    };
+    helpDoc.addEventListener('click', (e) => {
+      const a = e.target.closest('a[href]');
+      if (!a) return;
+      const href = a.getAttribute('href');
+      if (href === '#keys') return void (e.preventDefault(), toggleKeys(true)); // the keyboard map is a modal over the page
+      const md = /^([\w./-]+\.md)?(?:#(.+))?$/.exec(href);
+      if (md && (md[1] || md[2])) (e.preventDefault(), showHelp(md[1] ?? helpAt, md[2] ?? '')); // another section, or a heading in this one
+    });
+    const paletteBtn = document.getElementById('paletteBtn');
+    const syncPaletteSwitch = () => {
+      paletteBtn.classList.toggle('on', !paletteEl.hidden);
+      document.body.classList.toggle('pal', !paletteEl.hidden);
+    };
+    new MutationObserver(syncPaletteSwitch).observe(paletteEl, { attributes: true, attributeFilter: ['hidden'] });
+    syncPaletteSwitch();
+    paletteBtn.addEventListener('click', () => togglePalette());
+    const togglePalette = () => {
+      openSide(paletteEl);
+      if (!paletteEl.hidden) showPalette();
+    };
+    document.getElementById('addColor').addEventListener('click', () => {
+      // a new material starts as a copy of the selected one
+      let n = materials.length;
+      while (materials.some((m) => m.name === `m${n}`)) n++;
+      const m = { ...materials[ui.paint.current], name: `m${n}`, color: document.getElementById('custom').value };
+      materials.push(m);
+      ui.paint.current = materials.length - 1;
+      saveMaterial(m);
+      showPalette();
+      syncPalette();
+    });
+    // ---- Two scenes, two engines: the build (this page) and the store (loose objects, the timber stock), which is this same page loaded
+    // in an iframe (?store) on the left, a third of the width, while B has it open. Each engine has its own objects, undo steps and
+    // camera, so nothing is copied between them; the keys go to the one the pointer is over (it takes the keyboard focus, the clicked
+    // one too). In the store: target an object (T) and press M, and the model goes to the build as the brush M puts down.
+    const sceneName = EMBED ? 'store' : 'build';
+    const sceneBtn = document.getElementById('sceneBtn');
+    const baseCentre = (mesh) => {
+      const lo = [Infinity, Infinity, Infinity];
+      const hi = [-Infinity, -Infinity, -Infinity];
+      for (const q of mesh.positions) q.forEach((c, i) => ((lo[i] = Math.min(lo[i], c)), (hi[i] = Math.max(hi[i], c))));
+      return [(lo[0] + hi[0]) / 2, lo[1], (lo[2] + hi[2]) / 2];
+    };
+    const seedStore = () => {
+      const wood = materials.find((m) => m.name === 'wood');
+      // loose on the floor: name, size (m), where
+      for (const [name, size, at] of [
+        ['lath', [2, 0.03, 0.05], [-0.2, 0, -1.5]],
+        ['board', [2, 0.025, 0.2], [0.3, 0, -0.9]],
+        ['plank', [2, 0.05, 0.3], [0, 0, -0.2]],
+        ['beam', [2, 0.1, 0.1], [-0.4, 0, 0.5]],
+        ['plywood', [2.44, 0.012, 1.22], [0.2, 0, 1.6]],
+      ]) {
+        const mesh = box({ size, at: [at[0], size[1] / 2, at[2]], color: wood?.color });
+        mesh.faces.forEach((f) => (f.mat = 'wood'));
+        create(name, mesh);
+      }
+      history.splice(0); // the stock is not an undo step
+    };
+    let storeFrame = null;
+    const focusPane = (store) => {
+      if (store) storeFrame?.contentWindow?.focus();
+      else {
+        storeFrame?.blur();
+        window.focus();
+      }
+      document.body.classList.toggle('focusStore', Boolean(store));
+    };
+    const toggleStore = (on = !document.body.classList.contains('split')) => {
+      if (EMBED) return void parent.postMessage({ type: 'store-toggle' }, location.origin); // 7 in the store closes it
+      if (editing && on) leaveEdit();
+      if (on && !storeFrame) {
+        const u = new URL(location.href);
+        u.hash = '';
+        u.searchParams.set('store', '1');
+        storeFrame = document.createElement('iframe');
+        storeFrame.id = 'storePane';
+        storeFrame.title = 'store';
+        storeFrame.src = u.href;
+        storeFrame.addEventListener('load', () => document.body.classList.contains('focusStore') && focusPane(true)); // focus given before it loaded is lost
+        document.body.append(storeFrame);
+      }
+      document.body.classList.toggle('split', on);
+      if (storeFrame) storeFrame.hidden = !on;
+      sceneBtn.classList.toggle('on', on);
+      focusPane(on);
+      redraw();
+    };
+    if (!EMBED) {
+      // the keyboard follows the pointer: over the store it goes there, over the build it comes back
+      document.addEventListener('pointermove', () => {
+        if (storeFrame && document.activeElement === storeFrame) focusPane(false);
+      });
+      window.addEventListener('message', (e) => {
+        if (e.origin !== location.origin || e.source !== storeFrame?.contentWindow) return;
+        const d = e.data ?? {};
+        if (d.type === 'focus') focusPane(true);
+        else if (d.type === 'store-toggle') {
+          toggleStore(false);
+          focusPane(false);
+        } else if (d.type === 'drag-start' && Array.isArray(d.mesh?.positions) && Array.isArray(d.mesh?.faces)) {
+          useBrush({ name: String(d.name).slice(0, 40), mesh: d.mesh });
+          document.body.classList.add('dropping');
+          pointer = { x: d.x, y: d.y };
+          redraw();
+        } else if (d.type === 'drag-move') {
+          pointer = { x: d.x, y: d.y };
+          redraw();
+        } else if (d.type === 'drag-end' || d.type === 'drag-cancel') {
+          document.body.classList.remove('dropping');
+          const over = d.type === 'drag-end' && stage.getBoundingClientRect().left <= d.x && d.x <= innerWidth && d.y >= stage.getBoundingClientRect().top;
+          dropBrush(d.x, d.y, over);
+          focusPane(false);
+        } else if (d.type === 'brush-place' && Array.isArray(d.mesh?.positions) && Array.isArray(d.mesh?.faces)) {
+          placeBrush({ name: String(d.name).slice(0, 40), mesh: d.mesh }); // gg in the store: a copy floats here, to be stuck down
+        } else if (d.type === 'brush' && Array.isArray(d.mesh?.positions) && Array.isArray(d.mesh?.faces)) {
+          useBrush({ name: String(d.name).slice(0, 40), mesh: d.mesh });
+          const label = sceneBtn.querySelector('span');
+          label.textContent = `M: ${brush.name}`;
+          setTimeout(() => (label.textContent = 'store'), 1400);
+        }
+      });
+    } else {
+      const claim = () => parent.postMessage({ type: 'focus' }, location.origin); // the parent hands the keyboard over
+      document.addEventListener('pointermove', () => document.hasFocus() || claim());
+      document.addEventListener('pointerdown', claim);
+    }
+    // The brush: the model that M puts down in the build scene. Target an object in the store (T) and it becomes the brush, either when
+    // you press M there or when you switch to the build; M then places a copy of it (base middle at the cross), every time. The chip
+    // next to the place button names it; a click on the chip goes back to the plain prism.
+    let brush = null; // { name, mesh } with the base middle at the origin
+    const brushChip = document.getElementById('brush');
+    const brushOf = (o, origin = baseCentre(o.mesh)) => ({ name: o.name.replace(/-[a-z0-9]{4}$/, ''), mesh: shifted(o.mesh, origin.map((c) => -c)) });
+    const setBrush = (o) => useBrush(o ? brushOf(o) : null);
+    const useBrush = (b) => {
+      brush = b;
+      brushChip.hidden = !brush;
+      brushChip.textContent = brush ? `${brush.name} ✕` : '';
+      document.getElementById('place').title = brush ? `Put down a copy of ${brush.name} (M)` : 'Place a prism (M)';
+    };
+    brushChip.addEventListener('click', () => setBrush(null));
+    const putBrush = () => {
+      // on the surface under the cross, else on the cursor ray a little way out
+      let at = hit ? [...hit.point] : null;
+      if (!at && pointer && cam?.at) {
+        const { origin, dir } = ray(cam, cam.at.x, cam.at.y);
+        const d = orbitDist(fit.radius) * 0.6;
+        at = origin.map((c, i) => c + dir[i] * d);
+      }
+      // the base middle lies on the surface, and the model's up turns to the surface's normal (the shortest turn, so it keeps its heading)
+      let mesh = brush.mesh;
+      const n = hit?.normal;
+      if (n && Math.hypot(...n) > 0.5) {
+        const [kx, ky, kz] = [n[2], 0, -n[0]]; // up x normal
+        const sn = Math.hypot(kx, kz);
+        const cs = n[1];
+        const turn = (v) => {
+          if (sn < 1e-6) return cs > 0 ? v : [v[0], -v[1], -v[2]]; // already flat, or upside down: flip about x
+          const k = [kx / sn, 0, kz / sn];
+          const cr = [k[1] * v[2] - k[2] * v[1], k[2] * v[0] - k[0] * v[2], k[0] * v[1] - k[1] * v[0]];
+          const d = (k[0] * v[0] + k[1] * v[1] + k[2] * v[2]) * (1 - cs);
+          return v.map((c, i) => c * cs + cr[i] * sn + k[i] * d);
+        };
+        mesh = { ...mesh, positions: mesh.positions.map(turn) };
+      }
+      const foot = at ?? [...fit.center];
+      const made = create(`${brush.name}-${shortId()}`, shifted(mesh, foot));
+      // an imported model's brush: the copy is an instance of the same prototype (it stays one while it is only moved, turned
+      // about up or sized), and it keeps where it came from
+      if (brush.inst) Object.assign(live(made) ?? made, { inst: { ...brush.inst, at: [...foot], scale: 1, level: 0 }, ...(brush.asset ? { asset: brush.asset } : {}) });
+      redraw();
+      return { obj: made, foot, n: n && Math.hypot(...n) > 0.5 ? n.map((c) => c / Math.hypot(...n)) : [0, 1, 0] };
+    };
+    // a model let go over the build (from the store): it is put down under the pointer and waits in place mode (G R S, Enter keeps it)
+    const dropBrush = (x, y, over = true) => {
+      pointer = { x, y };
+      if (over && brush) {
+        draw(); // the surface under the drop point
+        const put = putBrush();
+        if (put?.obj) {
+          startPlace(put.obj, { foot: put.foot, n: put.n, dist: Math.max(0.05, Math.hypot(...vsub(put.foot, gcam.eye))), created: true, name: brush.name });
+          placing.phase = 'stick'; // it landed on a surface: it sticks there
+          placeRun('grab');
+        }
+      }
+      if (!xf?.place) pointer = null; // (placing: the pointer is over the build and carries on from here)
+      redraw();
+    };
+    sceneBtn.addEventListener('click', () => toggleStore());
+    // Pick material (the eyedropper): the material of the face under the cross becomes the selected one. A face that only
+    // has a colour selects the entry with that colour, or starts a new entry from it.
+    let picking = false;
+    const pickBtn = document.getElementById('pickMat');
+    const armPick = (on) => {
+      picking = on;
+      pickBtn.classList.toggle('on', on);
+      stage.style.cursor = on ? 'copy' : '';
+    };
+    const pickMaterial = () => {
+      const face = hit && scene.faces[hit.face];
+      if (!face) return false;
+      let i = face.mat !== undefined ? materials.findIndex((m) => m.name === face.mat) : -1;
+      if (i < 0 && face.color) i = materials.findIndex((m) => m.color.toLowerCase() === face.color.toLowerCase());
+      if (i < 0) {
+        let n = materials.length;
+        while (materials.some((m) => m.name === `m${n}`)) n++;
+        const m = { ...materials[ui.paint.current], name: `m${n}`, color: face.color ?? '#c8c8c8' };
+        materials.push(m);
+        saveMaterial(m);
+        i = materials.length - 1;
+        syncPalette();
+      }
+      ui.paint.current = i;
+      if (paletteEl.hidden) paletteEl.hidden = false;
+      showPalette();
+      return true;
+    };
+    pickBtn.addEventListener('click', () => armPick(!picking));
+    const paintFaces = (obj, faces) => {
+      const m = materials[ui.paint.current];
+      const base = owners.find((o) => o.obj === obj).start;
+      const before = obj.mesh;
+      history.push(() => has(obj) && change(obj, before));
+      change(obj, { ...obj.mesh, faces: obj.mesh.faces.map((f, i) => (!faces || faces.has(i + base) ? { ...f, color: m.color, mat: m.name } : f)) });
+      redraw();
+    };
+    // /: only the model under the cross stays in the picture; / again brings the whole scene back.
+    // The camera pose from before the isolation is remembered; leaving it flies back exactly there.
+    let beforeSolo = null;
+    const isolate = () => {
+      if (solo) {
+        solo = null;
+        rebuild();
+        const v = beforeSolo;
+        beforeSolo = null;
+        if (v) {
+          focused = v.focused;
+          goTo({ center: v.center, radius: v.radius, dist: v.dist, yaw: v.yaw, pitch: v.pitch });
+          fly = v.fly; // goTo leaves the fly mode; a flown pose goes back to it
+        } else {
+          focused = false;
+          goTo({ ...overview(), yaw, pitch });
+        }
+        return;
+      }
+      if (!hitObj()) return;
+      beforeSolo = { center: [...fit.center], radius: fit.radius, dist: fit.dist, yaw, pitch, fly, focused };
+      solo = hitObj().id;
+      rebuild();
+      focused = false;
+      goTo({ ...overview(), yaw, pitch }); // frame the isolated object, keep the viewing direction
+    };
+    // Ctrl (Cmd) + press: the face under the cross (the palette must be on). Ctrl + double click: its whole model.
+    // Alt + Ctrl (Cmd) with the palette open: no click, every face the pointer passes over takes the selected material, in edit mode too.
+    // One stroke (until a key is let go) is one undo step.
+    let scrubWant = false;
+    const stroke = new Map();
+    // painting by hand (Ctrl / Cmd + click, Alt + Ctrl / Cmd + drag) with the palette open, or with the HUD (its swatches and its
+    // material setter are its palette)
+    const paintArmed = () => !viewOnly && (!paletteEl.hidden || document.body.classList.contains('hud'));
+    const scrub = () => {
+      if (!hit || !paintArmed()) return;
+      const obj = owner(hit.face);
+      const base = owners.find((o) => o.obj === obj)?.start;
+      if (!obj || base === undefined) return;
+      const i = hit.face - base;
+      const f = obj.mesh.faces[i];
+      const m = materials[ui.paint.current];
+      if (!f || (f.color === m.color && f.mat === m.name)) return;
+      if (!stroke.has(obj.id)) stroke.set(obj.id, { obj, before: obj.mesh });
+      change(obj, { ...obj.mesh, faces: obj.mesh.faces.map((g, k) => (k === i ? { ...g, color: m.color, mat: m.name } : g)) });
+      redraw();
+    };
+    const endStroke = () => {
+      if (!stroke.size) return;
+      const items = [...stroke.values()];
+      stroke.clear();
+      history.push(() => items.forEach(({ obj, before }) => has(obj) && change(obj, before)));
+    };
+    window.addEventListener('keyup', (e) => ['Alt', 'Control', 'Meta'].includes(e.key) && endStroke());
+    window.addEventListener('blur', endStroke);
+    const paintFace = (force = false) => {
+      if ((!paintArmed() && !force) || !hit) return;
+      paintFaces(owner(hit.face), new Set([hit.face]));
+    };
+    const paintModel = (force = false) => {
+      if ((!paintArmed() && !force) || !hit) return;
+      paintFaces(owner(hit.face), null); // the whole object
+    };
+
+    // H: the move gizmo (the helper). H puts it on the object under the cross (world axes), the next H turns it to the
+    // object's own axes, the third takes it off; there is only one.
+    // Drag one of its three arrows to slide the object along that axis.
+    let gizmo = null; // the object that carries it
+    // ui.edit.gizmoLocal: false: the world axes, true: the object's own axes
+    let gTurn = { mesh: null, angle: 0 }; // cached: the object's own turn around y
+    let gHover = null; // the axis under the pointer
+    let gdrag = null; // { obj, axis, from, mesh0, dir, unit, d }
+    const AXES = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    const GCOLORS = ['#e03131', '#2f9e44', '#1c7ed6'];
+    const gizmoFrame = () => {
+      if (editing) return null; // no gizmo while editing: G moves the selection, S scales it
+      if (!gizmo || !has(gizmo)) return (gizmo = null);
+      const lo = [Infinity, Infinity, Infinity];
+      const hi = [-Infinity, -Infinity, -Infinity];
+      for (const q of gizmo.mesh.positions) q.forEach((c, i) => ((lo[i] = Math.min(lo[i], c)), (hi[i] = Math.max(hi[i], c))));
+      const c = lo.map((v, i) => (v + hi[i]) / 2);
+      const L = Math.max(...hi.map((v, i) => v - lo[i]), fit.radius * 0.1) * 0.6;
+      let axes = AXES;
+      if (ui.edit.gizmoLocal) {
+        // objects carry no transform, so "own" axes are found from the shape: y stays up, x and z follow the turn
+        // around y that gives the smallest footprint box
+        if (gTurn.mesh !== gizmo.mesh) {
+          let best = Infinity;
+          let angle = 0;
+          for (let deg = 0; deg < 90; deg++) {
+            const a = (deg * Math.PI) / 180;
+            const co = Math.cos(a);
+            const si = Math.sin(a);
+            let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+            for (const q of gizmo.mesh.positions) {
+              const u = q[0] * co + q[2] * si;
+              const w = -q[0] * si + q[2] * co;
+              if (u < x0) x0 = u;
+              if (u > x1) x1 = u;
+              if (w < z0) z0 = w;
+              if (w > z1) z1 = w;
+            }
+            const area = (x1 - x0) * (z1 - z0);
+            if (area < best - 1e-9) ((best = area), (angle = a));
+          }
+          gTurn = { mesh: gizmo.mesh, angle };
+        }
+        const co = Math.cos(gTurn.angle);
+        const si = Math.sin(gTurn.angle);
+        axes = [[co, 0, si], [0, 1, 0], [-si, 0, co]];
+      }
+      return { c, L, axes };
+    };
+    const gizmoHandles = () => {
+      const g = gizmoFrame();
+      if (!g) return null;
+      return g.axes.map((a, axis) => {
+        const tip = g.c.map((v, i) => v + a[i] * g.L);
+        const side = g.axes[(axis + 1) % 3];
+        const up = g.axes[(axis + 2) % 3];
+        const h = g.L * 0.12;
+        const back = tip.map((v, i) => v - a[i] * h * 2);
+        const lines = [[g.c, tip]];
+        for (const [u, sgn] of [[side, 1], [side, -1], [up, 1], [up, -1]]) lines.push([tip, back.map((v, i) => v + u[i] * h * sgn)]);
+        return { axis, color: GCOLORS[axis], lines, from: g.c, to: tip, L: g.L, dir: a };
+      });
+    };
+    const toPanel = (e) => ({ x: e.clientX - drawing.left, y: e.clientY - drawing.top });
+    const nearAxis = (e) => {
+      const hs = gizmoHandles();
+      if (!hs || !gcam) return null;
+      const q = toPanel(e);
+      let best = null;
+      for (const h of hs) {
+        const a = project(gcam, h.from);
+        const b = project(gcam, h.to);
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const len2 = dx * dx + dy * dy || 1;
+        const t = Math.max(0, Math.min(1, ((q.x - a.x) * dx + (q.y - a.y) * dy) / len2));
+        const d = Math.hypot(q.x - (a.x + dx * t), q.y - (a.y + dy * t));
+        if (d < 12 && (!best || d < best.d)) best = { h, d, a, b };
+      }
+      return best;
+    };
+    const toggleGizmo = () => {
+      // H cycles: world axes -> the object's own axes -> off
+      if (gizmo && !ui.edit.gizmoLocal) ui.edit.gizmoLocal = true;
+      else if (gizmo) gizmo = null;
+      else if (hitObj()) ((gizmo = hitObj()), (ui.edit.gizmoLocal = false));
+      gHover = null;
+      redraw();
+    };
+    const dragGizmo = (e) => {
+      const g = gdrag;
+      const q = toPanel(e);
+      const s = ((q.x - g.from.x) * g.unit.x + (q.y - g.from.y) * g.unit.y) / g.perUnit;
+      g.d = s;
+      g.obj.mesh = g.verts === null ? shifted(g.mesh0, g.dir.map((c) => c * s)) : { ...g.mesh0, positions: g.mesh0.positions.map((q, k) => (g.verts.includes(k) ? q.map((c, i) => c + g.dir[i] * s) : q)) };
+      rebuild();
+      redraw();
+    };
+    const toPanelXY = () => ({ x: pointer.x - drawing.left, y: pointer.y - drawing.top });
+    const dropGizmo = () => {
+      const g = gdrag;
+      gdrag = null;
+      if (!g || Math.abs(g.d) < 1e-9) return;
+      const { obj, mesh0 } = g;
+      // a moved vertex turns the polygons it touches into triangles, so every face stays planar
+      const mesh = g.verts === null ? obj.mesh : moveVertexSet(mesh0, g.verts.map((i) => [i, obj.mesh.positions[i]]));
+      obj.mesh = mesh0;
+      change(obj, mesh); // one write for the whole drag
+      history.push(() => has(obj) && change(obj, mesh0));
+    };
+
+    // Edit mode (Q): draw on the object under the cross. V puts points on its surface (or on a vertex that is already
+    // there: they snap) and joins them with lines; two points on one face cut it along the line, so the surface gets
+    // detail where you draw. Points in the air extend the model: Enter closes a loop of lines into a face.
+    // A vertex can be dragged (or moved with the gizmo arrows) and everything that uses it follows.
+    let editing = null; // the object being edited
+    globalThis.__editing = () => (editing ? { name: String(editing.name ?? editing.id ?? ''), mode: ui.edit.mode } : null); // (the terminal's info line)
+        let sawPts = []; // saw mode: up to 3 points { p, n } (n: the face normal where it was put, when known)
+    // What the mouse does in edit mode, as in Blender: V draws lines (nothing can be moved while drawing); 1 moves points,
+    // 2 moves lines (edges), 3 moves faces.
+    // ui.edit.mode: 'idle' (the default: nothing chosen yet, V and a drag do not draw) | 'draw' (5: sketch lines) | 'vertex' | 'edge' | 'face' | 'saw' (4) | 'lathe'
+    let sketchFrom = null; // draw mode: the point the next V continues from
+    let snapV = -1; // the vertex the pointer snaps to (drawing, moving points)
+    let snapE = null; // the edge under the pointer (moving lines)
+    let snapF = -1; // the face under the pointer (moving faces)
+    // The selection, as in Blender: points, lines or faces (the mode keys 1 2 3); Shift+click adds or takes one away.
+    // vertex: an index · edge: [a, b] with a < b · face: its vertex indices, sorted (so it survives a re-triangulation).
+    let sel = { kind: null, items: [] };
+    const emptySel = () => ({ kind: null, items: [] });
+    const selOn = () => sel.items.length > 0;
+    const itemKey = (it) => (Array.isArray(it) ? it.join(',') : String(it));
+    const selVerts = () => [...new Set(sel.items.flatMap((it) => (Array.isArray(it) ? it : [it])))];
+    const faceKey = (f) => [...f.v].sort((a, b) => a - b);
+    const faceAt = (key) => editing.mesh.faces.findIndex((f) => f.v.length === key.length && faceKey(f).join() === key.join());
+    const toggleSel = (kind, item, add) => {
+      const k = itemKey(item);
+      const same = sel.kind === kind;
+      const on = same && sel.items.some((x) => itemKey(x) === k);
+      if (!add) sel = { kind, items: [item] };
+      else if (on) sel = { kind, items: sel.items.filter((x) => itemKey(x) !== k) };
+      else sel = { kind, items: [...(same ? sel.items : []), item] };
+    };
+    // No selection needed anywhere in edit mode: a command that finds nothing selected takes what is under the cross, in the select mode
+    // that is on (1: the nearest point, 2: the nearest line, 3: the face under the cross); before 1 / 2 / 3 (the sketch mode) the face
+    // under the cross, and the mode turns to faces. It becomes the selection, so the command acts on it and it stays selected after.
+    // want: the kinds the command can take. Returns false when there is nothing under the cross either.
+    const cursorItem = (want) => {
+      if (sel.items.length && want.includes(sel.kind)) return true;
+      if (!editing || !gcam || !panelPointer) return false;
+      const m = editing.mesh;
+      const P = m.positions;
+      const w = hit && owner(hit.face) === editing ? owners.find((o) => o.obj === editing) : null;
+      const under = w ? m.faces[hit.face - w.start] : null;
+      let kind = ['vertex', 'edge', 'face'].includes(ui.edit.mode) ? ui.edit.mode : 'face';
+      if (!want.includes(kind)) kind = want.includes('face') ? 'face' : want[0];
+      const px = (i) => { const a = project(gcam, P[i]); return Math.hypot(a.x - panelPointer.x, a.y - panelPointer.y); };
+      let item = null;
+      if (kind === 'face') item = under ? faceKey(under) : null;
+      else if (kind === 'edge') {
+        const e = findEdge(Infinity);
+        item = e ? [...e].sort((a, b) => a - b) : null;
+      } else {
+        const v = findSnap();
+        item = v >= 0 ? v : under ? under.v.reduce((b, i) => (px(i) < px(b) ? i : b), under.v[0]) : null;
+      }
+      if (item === null) return false;
+      ui.edit.mode = kind;
+      sel = { kind, items: [item] };
+      showBar();
+      return true;
+    };
+    const selectAll = () => {
+      if (!['vertex', 'edge', 'face'].includes(ui.edit.mode)) return noteEdit('select with 1 (points), 2 (lines) or 3 (faces) first');
+      const m = editing.mesh;
+      if (ui.edit.mode === 'vertex') sel = { kind: 'vertex', items: m.positions.map((_, i) => i) };
+      else if (ui.edit.mode === 'face') sel = { kind: 'face', items: m.faces.map(faceKey) };
+      else {
+        const seen = new Set();
+        const items = [];
+        for (const f of m.faces) f.v.forEach((v, k) => {
+          const w = f.v[(k + 1) % f.v.length];
+          const e = v < w ? [v, w] : [w, v];
+          if (!seen.has(e.join())) (seen.add(e.join()), items.push(e));
+        });
+        sel = { kind: 'edge', items };
+      }
+      redraw();
+    };
+    let lastA = 0; // A selects everything, a quick second A (A A) clears the selection
+    let panelPointer = null; // the pointer in panel pixels, as of the last frame
+    const bar = document.getElementById('editbar');
+    const barText = document.getElementById('editText');
+    let barNote = '';
+    let posing = null; // pose mode (J): { objs, ids, bind: [mesh], rig, name, pose, lift, bones, anim: 'walk' | 'run' | null, phase, last, joints: [Vec3] }
+    // In a GPU view the posed figure is a skin: its bind meshes are uploaded once and bent by the GPU (only the joints' matrices change
+    // per frame); the scene leaves it out. In the SVG view the bent meshes are made on the CPU (posed) and put on the objects.
+    // how tall the skeleton is on the screen (CSS pixels); under RIG_HIDE_PX the skeleton is not drawn
+    const RIG_HIDE_PX = 180;
+    const rigPixels = (J) => {
+      if (!gcam || !J?.length) return Infinity;
+      let lo = Infinity;
+      let hi = -Infinity;
+      const c = [0, 0, 0];
+      for (const q of J) ((lo = Math.min(lo, q[1])), (hi = Math.max(hi, q[1])), q.forEach((v, k) => (c[k] += v / J.length)));
+      const dist = gcam.ortho ? 1 : Math.max(1e-6, vdot(vsub(c, gcam.eye), gcam.f));
+      return ((hi - lo) * gcam.k) / dist;
+    };
+    const skinned = () => Boolean(posing && ui.render.mode === 'gpu' && gpu);
+    const skinNow = () => storySkin ?? (skinned() ? { meshes: posing.bind, weights: posing.rig.skin, bones: posing.bones } : undefined);
+    let poseHint = ''; // a note of pose mode, or why J did nothing
+    let objNote = ''; // a line for the object selection (outside edit mode)
+    const noteObj = (text) => {
+      objNote = text;
+      showBar();
+    };
+    const noteEdit = (text) => {
+      barNote = text;
+      showBar();
+    };
+    const helpBtn = document.getElementById('editHelp');
+    const helpText = document.getElementById('editHelpText');
+    helpBtn.addEventListener('click', () => {
+      helpText.hidden = !helpText.hidden; // the help is off at the start
+      helpBtn.classList.toggle('on', !helpText.hidden);
+      helpBtn.setAttribute('aria-pressed', String(!helpText.hidden));
+    });
+    const showBar = () => {
+      bar.hidden = !editing && !xf && !posing && !poseHint && !objNote;
+      document.body.classList.toggle('editing', Boolean(editing));
+      if (!editing && !xf && (posing || poseHint)) {
+        // pose mode: what the figure does now and the keys; outside it, why J did nothing
+        barText.innerHTML = posing
+          ? `pose ${hudText(posing.objs[0].name ?? '')} · ${hudText(posing.anim ?? posing.name)} · <span class="note">${hudText(poseHint || '1–5 pose · 6 walk · 7 run · ⏎ keep · J done')}</span>`
+          : `<span class="note">${hudText(poseHint)}</span>`;
+        return;
+      }
+      if (!editing && !xf && objNote) return void (barText.innerHTML = `<span class="note">${hudText(objNote)}</span>`); // selecting objects, the bool button
+      if (!editing) {
+        if (xf) barText.innerHTML = xf.place ? hudText(barNote) : `move ${hudText(xf.obj.name ?? '')}${barNote ? `<span class="note">${hudText(barNote)}</span>` : ''}`; // G outside edit mode (placing: its own line)
+        return;
+      }
+      // in edit mode the bar only carries notes (why a key did nothing); the console shows the mode
+      bar.hidden = !barNote;
+      barText.innerHTML = barNote ? `<span class="note">${hudText(barNote)}</span>` : '';
+    };
+    const vsub = (a, b) => a.map((c, i) => c - b[i]);
+    const vadd = (a, b) => a.map((c, i) => c + b[i]);
+    const vdot = (a, b) => a.reduce((t, c, i) => t + c * b[i], 0);
+    // where the pointer ray meets the plane through p0 that faces the camera: free drawing in the air, vertex dragging
+    // where the pointer's ray meets the plane through p0 (the plane facing the eye, or the one with the normal n: a surface a placed
+    // model slides on; seen almost edge on, that falls back to the plane facing the eye)
+    const planePoint = (p0, n = null) => {
+      if (!gcam || !panelPointer) return null;
+      const r = ray(gcam, panelPointer.x, panelPointer.y);
+      let m = n ?? gcam.f;
+      if (n && Math.abs(vdot(r.dir, n)) < 0.12) m = gcam.f;
+      const den = vdot(r.dir, m);
+      if (Math.abs(den) < 1e-6) return null;
+      const t = vdot(vsub(p0, r.origin), m) / den;
+      if (n && t <= 0) return null;
+      return r.origin.map((c, i) => c + r.dir[i] * t);
+    };
+    // the vertex of the edited object near the pointer (the visible ones: not far behind the surface under it)
+    const findSnap = () => {
+      if (!editing || !gcam || !panelPointer) return -1;
+      const limit = hit ? project(gcam, hit.point).depth + fit.radius * 0.03 : Infinity;
+      let best = -1;
+      let bestD = 12;
+      editing.mesh.positions.forEach((q, i) => {
+        const a = project(gcam, q);
+        if (a.depth <= 0 || a.depth > limit) return;
+        const d = Math.hypot(a.x - panelPointer.x, a.y - panelPointer.y);
+        if (d < bestD) ((bestD = d), (best = i));
+      });
+      return best;
+    };
+    // the edge (a mesh edge or a line) of the edited object near the pointer
+    const findEdge = (maxPx = 10) => {
+      if (!editing || !gcam || !panelPointer) return null;
+      const P = editing.mesh.positions;
+      const seen = new Set();
+      const edges = [];
+      const add = (a, b) => {
+        const key = a < b ? `${a},${b}` : `${b},${a}`;
+        if (a !== b && !seen.has(key)) (seen.add(key), edges.push([a, b]));
+      };
+      for (const f of editing.mesh.faces) f.v.forEach((v, k) => add(v, f.v[(k + 1) % f.v.length]));
+      for (const [a, b] of editing.wire ?? []) if (a < P.length && b < P.length) add(a, b);
+      const limit = hit ? project(gcam, hit.point).depth + fit.radius * 0.03 : Infinity;
+      let best = null;
+      let bestD = maxPx;
+      for (const [a, b] of edges) {
+        const pa = project(gcam, P[a]);
+        const pb = project(gcam, P[b]);
+        if (pa.depth <= 0 || pb.depth <= 0 || Math.min(pa.depth, pb.depth) > limit) continue;
+        const dx = pb.x - pa.x;
+        const dy = pb.y - pa.y;
+        const t = Math.max(0, Math.min(1, ((panelPointer.x - pa.x) * dx + (panelPointer.y - pa.y) * dy) / (dx * dx + dy * dy || 1)));
+        const d = Math.hypot(panelPointer.x - (pa.x + dx * t), panelPointer.y - (pa.y + dy * t));
+        if (d < bestD) ((bestD = d), (best = [a, b]));
+      }
+      return best;
+    };
+    // The bench: the local origin of the edited object is the middle of its base (lowest point, centre of x and z).
+    // Nothing moves: the grid sits there and the camera looks at it; leaving edit mode brings the camera back.
+    const benchOrigin = (o) => {
+      const lo = [Infinity, Infinity, Infinity];
+      const hi = [-Infinity, -Infinity, -Infinity];
+      for (const q of o.mesh.positions) q.forEach((c, i) => ((lo[i] = Math.min(lo[i], c)), (hi[i] = Math.max(hi[i], c))));
+      return [(lo[0] + hi[0]) / 2, lo[1], (lo[2] + hi[2]) / 2];
+    };
+    let wasEmpty = false; // the scene was empty when the edit began (the first cube): coming back must frame it, not the empty stage
+    // a quad sphere: each of a cube's six faces an n x n grid, bent onto the sphere (equal angles: tan), the shared edges welded;
+    // quads only, outward
+    const quadSphere = (center, r, n, color) => {
+      const positions = [];
+      const index = new Map();
+      const at = (p) => {
+        const k = p.map((v) => Math.round(v * 1e6)).join(',');
+        if (!index.has(k)) (index.set(k, positions.length), positions.push(p.map((v, i) => center[i] + v * r)));
+        return index.get(k);
+      };
+      const faces = [];
+      // each face: its normal axis and sign, and two in-plane axes with u x v = the normal (so the quads wind outward)
+      const sides = [[0, 1, 1, 2], [0, -1, 2, 1], [1, 1, 2, 0], [1, -1, 0, 2], [2, 1, 0, 1], [2, -1, 1, 0]];
+      const point = ([ax, sg, ua, va], i, j) => {
+        const q = [0, 0, 0];
+        q[ax] = sg;
+        q[ua] = Math.tan((i / n - 0.5) * (Math.PI / 2));
+        q[va] = Math.tan((j / n - 0.5) * (Math.PI / 2));
+        const l = Math.hypot(...q);
+        return q.map((v) => v / l);
+      };
+      for (const side of sides)
+        for (let i = 0; i < n; i++)
+          for (let j = 0; j < n; j++) faces.push({ v: [at(point(side, i, j)), at(point(side, i + 1, j)), at(point(side, i + 1, j + 1)), at(point(side, i, j + 1))], color });
+      return { positions, faces };
+    };
+    // Q Q (a second Q within 400 ms of the Q that made a new cube): the cube becomes a quad sphere of 1 m across (a cube's
+    // faces bent onto the sphere, 16 x 16 quads each, about the globe's detail), same material, same place; Q Q stays in edit
+    let qFresh = null; // { t, id, at }: the cube the last Q made
+    const qqSphere = () => {
+      const f = qFresh;
+      qFresh = null;
+      if (!f || !editing || editing.id !== f.id || performance.now() - f.t > 400) return false;
+      const m = materials[ui.paint.current];
+      const mesh = quadSphere(f.at, 0.5, 16, m.color);
+      mesh.faces.forEach((x) => (x.mat = m.name));
+      change(editing, mesh, []);
+      sel = emptySel();
+      noteEdit('Q Q: a quad sphere (6 x 16 x 16 quads)');
+      redraw();
+      return true;
+    };
+    const enterEdit = () => {
+      if (viewOnly) return void sceneNote('view only: nothing to edit here');
+      let o = hitObj() ?? lockedObject() ?? null;
+      if (!o) {
+        // nothing under the cursor and no target: a new 1 x 1 x 1 m cube of the selected material in front of the camera, toward
+        // the cursor (without one: straight ahead), as far as the view's middle is (2 to 8 m); where that ray meets the ground
+        // nearer, the cube stands on it (a quick second Q, Q Q, makes it a quad sphere: see qqSphere)
+        wasEmpty = !scene.positions.length;
+        const m = materials[ui.paint.current];
+        const cam = gcam ?? makeCamera(orbit_({ yaw, pitch }), nothing, 100, fit);
+        const r = panelPointer && gcam ? ray(gcam, panelPointer.x, panelPointer.y) : { origin: eyeNow(), dir: cam.f };
+        const d = Math.min(8, Math.max(2, Math.hypot(...fit.center.map((v, i) => v - r.origin[i]))));
+        const tg = r.dir[1] < -1e-6 ? -r.origin[1] / r.dir[1] : Infinity; // (the ground, y = 0)
+        const mid = tg > 0 && tg < d ? [r.origin[0] + r.dir[0] * tg, 0.5, r.origin[2] + r.dir[2] * tg] : r.origin.map((v, i) => v + r.dir[i] * d);
+        const mesh = box({ size: [1, 1, 1], at: mid, color: m.color });
+        mesh.faces.forEach((f) => (f.mat = m.name));
+        const made = create(`prism-${shortId()}`, mesh);
+        o = live(made) ?? made;
+        qFresh = { t: performance.now(), id: o.id, at: mid };
+      }
+      // an eye inside the object (in its bounding box, e.g. flying in a hull): the camera stays where it is, now and on leaving
+      const eye = eyeNow();
+      const P = o.mesh.positions;
+      const inside = P.length > 0 && [0, 1, 2].every((k) => {
+        let lo = Infinity;
+        let hi = -Infinity;
+        for (const q of P) ((lo = Math.min(lo, q[k])), (hi = Math.max(hi, q[k])));
+        return eye[k] >= lo && eye[k] <= hi;
+      });
+      bench = { fresh: wasEmpty, stay: inside, seen: [o.id], origin: benchOrigin(o), base: history.length, cam: { center: [...fit.center], radius: fit.radius, dist: fit.dist, yaw, pitch } };
+      wasEmpty = false;
+      gizmo = null;
+      locked = null;
+      editing = live(o) ?? o;
+      sel = emptySel();
+      sawPts = [];
+      sketchFrom = null;
+      xf = null;
+      ui.edit.mode = 'idle';
+      barNote = '';
+      bench.pinBefore = pin;
+      if (!bench.stay) {
+        goTo({ center: benchLook(), radius: benchRadius(), yaw, pitch });
+        setPin({ center: benchLook(), radius: benchRadius() / 1.4 }, 'edit', false); // the orbit mode round it (the goTo frames it)
+      }
+      showBar();
+      redraw();
+    };
+    const leaveEdit = () => {
+      const b = bench;
+      editing = null;
+      sawPts = [];
+      sketchFrom = null;
+      sel = emptySel();
+      xf = null;
+      ui.edit.mode = 'idle';
+      bench = null;
+      if (pin?.by === 'edit') pin = b?.pinBefore ?? null; // (the edit's orbit ends with it; one from before comes back)
+      if (b?.fresh) focused = false;
+      if (b && !b.stay) goTo(b.fresh ? { ...overview(), yaw: b.cam.yaw, pitch: b.cam.pitch } : { ...b.cam });
+      rebuild();
+      showBar();
+      redraw();
+    };
+    // the edited object is gone (an undo, a delete): carry on with another one from the bench, or leave
+    const refocusEdit = () => {
+      if (!editing || has(editing)) return;
+      const next = bench && bench.seen.map((id) => allObjects().find((o) => o.id === id)).reverse().find(Boolean); // the latest edited one that still exists
+      if (!next) return leaveEdit();
+      editing = next;
+      bench.origin = benchOrigin(next);
+      sel = emptySel();
+      sawPts = [];
+      sketchFrom = null;
+      xf = null;
+      showBar();
+    };
+    // one undo step for whatever a single key press changed
+    const commit = (mesh, wire) => {
+      const obj = editing;
+      const before = { mesh: obj.mesh, wire: obj.wire ?? [] }; // (undefined would mean "keep the lines")
+      change(obj, mesh, wire);
+      history.push(() => has(obj) && change(obj, before.mesh, before.wire));
+    };
+    // Draw mode (the default): V sketches lines on the surface, as many as you like. They are only marks for now: the mesh does
+    // not change and the lines are not saved. A point is a vertex (the pointer snaps to it) or a spot on the surface.
+    // 6: the lathe. With a face selected, 6 makes its plane the drawing board and its bottom line the axis. V puts the points of a contour
+    // (the pointer is followed onto the plane), Enter ends the contour and asks for the segments (4 or more; Enter again = 7), and the
+    // contour is turned round the axis into a new, closed model (both ends closed), independent of the one being edited.
+    let lathePlan = null; // { frame, axisLen, pts: [[u, r]] }
+    const lathePoint = ([u, r]) => lathePlan.frame.origin.map((c, i) => c + lathePlan.frame.right[i] * u + lathePlan.frame.up[i] * r);
+    const latheHere = () => {
+      if (!lathePlan || !gcam || !panelPointer) return null;
+      const { frame } = lathePlan;
+      const r = ray(gcam, panelPointer.x, panelPointer.y);
+      const den = vdot(r.dir, frame.normal);
+      if (Math.abs(den) < 1e-6) return null;
+      const q = r.origin.map((c, i) => c + r.dir[i] * (vdot(vsub(frame.origin, r.origin), frame.normal) / den));
+      const d = vsub(q, frame.origin);
+      const rr = vdot(d, frame.up);
+      return [vdot(d, frame.right), rr < frame.height * 0.03 ? 0 : rr]; // near the axis is on it (a tip); below it is on it too
+    };
+    const startLathe = () => {
+      if (!cursorItem(['face'])) return noteEdit('lathe: put the cross on a face (its plane is the drawing board, its bottom line the axis), then 6');
+      const fr = faceFrame(editing.mesh, faceAt(sel.items[0]));
+      const P = editing.mesh.positions;
+      const f = editing.mesh.faces[faceAt(sel.items[0])];
+      const axisLen = Math.max(...f.v.map((i) => vdot(vsub(P[i], fr.origin), fr.right)));
+      lathePlan = { frame: fr, axisLen: Math.max(axisLen, fr.height), pts: [] };
+      ui.edit.mode = 'lathe';
+      sel = emptySel();
+      sawPts = [];
+      sketchFrom = null;
+      noteEdit('lathe: V puts the contour points on the face plane above its bottom line (the green axis), Enter ends it, Esc takes the last point back');
+      showBar();
+      redraw();
+    };
+    const addLathePoint = () => {
+      const q = latheHere();
+      if (!q) return noteEdit('lathe: look at the plane from the side to draw on it');
+      lathePlan.pts = [...lathePlan.pts, q];
+      noteEdit(`lathe: ${lathePlan.pts.length} point${lathePlan.pts.length === 1 ? '' : 's'}${lathePlan.pts.length > 1 ? ' · Enter ends the contour' : ''}`);
+      redraw();
+    };
+    const latheEnter = () => {
+      if (!lathePlan || lathePlan.pts.length < 2) return noteEdit('lathe: V puts at least 2 points first');
+      askText({ lathe: true, text: '' });
+    };
+    const buildLathe = (n) => {
+      const plan = lathePlan;
+      const m = materials[ui.paint.current];
+      let mesh;
+      try {
+        mesh = lathe(plan.pts, plan.frame, n, { mat: m.name, color: m.color });
+      } catch (err) {
+        return noteEdit(`lathe: ${err.message}`);
+      }
+      const made = create(`lathe-${shortId()}`, mesh);
+      lathePlan = null;
+      ui.edit.mode = 'idle';
+      showBar();
+      noteEdit(`lathe: ${n} segments, ${mesh.faces.length} faces`);
+      redraw();
+      return made;
+    };
+    const sketch = () => {
+      const q = sawHere()?.p;
+      if (!q) return (sketchFrom = null), redraw();
+      if (!sketchFrom) {
+        sketchFrom = q;
+        return redraw();
+      }
+      const obj = editing;
+      const before = obj.lines ?? [];
+      obj.lines = [...before, [sketchFrom, q]];
+      history.push(() => (obj.lines = before));
+      sketchFrom = q; // the chain goes on from here
+      redraw();
+    };
+    // 4: the saw. V puts up to three points (on a vertex, or on the surface). Two points are a line drawn on a face: the
+    // cut plane contains the line and stands square on that face. Three points are a triangle: the cut plane is its plane.
+    // Enter cuts: the object becomes two (or more) closed solids, the new faces take the selected material. One U undoes it.
+    const onPlane = (a, q, n, tol) => Math.abs(vdot(vsub(q, a), n)) <= tol;
+    const sawPlane = () => {
+      if (sawPts.length < 2) return null;
+      const [a, b, c] = sawPts;
+      if (sawPts.length === 3) return { ...planeThroughTriangle(a.p, b.p, c.p), face: sawPts.find((q) => q.f !== undefined)?.f };
+      const tol = 2e-3 * bounds(editing.mesh).radius;
+      // the face both points lie on: the normal found at either point
+      const q = [b, a].find((m) => m.n && onPlane(a.p, b.p, m.n, tol) && onPlane(b.p, a.p, m.n, tol));
+      if (!q) throw new Error('the two points are not on one face: put them on one face, or use three points');
+      return { ...planeThroughLine(a.p, b.p, q.n), face: q.f };
+    };
+    const sawHere = () => {
+      const P = editing.mesh.positions;
+      const onIt = hit && owner(hit.face) === editing;
+      const f = onIt ? hit.face - owners.find((o) => o.obj === editing).start : undefined; // the face under the cross
+      if (snapV >= 0) return { p: P[snapV], n: onIt ? hit.normal : null, f };
+      if (onIt) return { p: hit.point, n: hit.normal, f };
+      return null;
+    };
+    const addSawPoint = () => {
+      const q = sawHere();
+      if (!q) return noteEdit('put the point on the object');
+      if (sawPts.length >= 3) sawPts = [];
+      sawPts = [...sawPts, q];
+      let note = `saw: ${sawPts.length} point${sawPts.length === 1 ? '' : 's'}`;
+      if (sawPts.length >= 2) {
+        try {
+          sawPlane();
+          note += ' · Enter cuts' + (sawPts.length === 2 ? ' (or V for a third point)' : '');
+        } catch (err) {
+          note = err.message;
+        }
+      }
+      noteEdit(note);
+      redraw();
+    };
+    const applySaw = () => {
+      let plane;
+      try {
+        plane = sawPlane();
+      } catch (err) {
+        return noteEdit(err.message);
+      }
+      if (!plane) return noteEdit('saw: put two or three points first (V)');
+      const obj = editing;
+      // the new faces get the material of the face that was sawn (the one the points were put on)
+      const m = materials[ui.paint.current];
+      const src = obj.mesh.faces[plane.face];
+      let cut;
+      try {
+        cut = saw(obj.mesh, plane, src ? { color: src.color ?? m.color, mat: src.mat } : { color: m.color, mat: m.name });
+      } catch (err) {
+        return noteEdit(`not cut: ${err.message}`);
+      }
+      const pieces = [...cut.front, ...cut.back];
+      let made = [];
+      asOneStep(() => {
+        erase(obj);
+        history.push(() => has(obj) || restore(obj));
+        made = pieces.map((mesh) => {
+          const piece = create(`${obj.name.startsWith('prism-') ? 'prism' : obj.name}-${shortId()}`, mesh);
+          return piece;
+        });
+      });
+      sawPts = [];
+      sel = emptySel();
+      editing = live(made[0]) ?? made[0];
+      if (bench) (bench.origin = benchOrigin(editing)), bench.seen.push(editing.id);
+      // stay in edit mode, on the first piece: the next cut can follow at once
+      noteEdit(`cut into ${pieces.length}; now editing ${editing.name}`);
+      redraw();
+    };
+    // G grabs, S scales, E extrudes: the selected points, lines or faces, as in Blender. The move happens while the pointer moves;
+    // a click or Enter confirms, Esc or a right click cancels. X, Y or Z locks it to that world axis (the same key again lets go);
+    // a typed number is exact: metres for a grab, a factor for a scale (G X 0.25 Enter moves a quarter of a metre along x).
+    const AXIS = { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
+    let xf = null; // { kind, obj, mesh0, orig, ids, from, c, p0, s0, sc, dist0, base, lock, axisVec, typed, changed }
+    const fmt = (v) => (Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(3));
+    // ---- M in edit mode: mirror. M, then (- for the minus side) X, Y or Z: the selected faces (and lines) get a mirrored copy across a
+    // plane square to that axis, which starts at the selection's edge on that side; moving the pointer (or a number) shifts the plane.
+    // Enter welds what meets: copied points that land on points of the object become those points, faces that end up on top of each
+    // other (a face lying in the plane and its mirror) go. What does not close is left for editing.
+    let mirrorWait = null; // { neg } after M, until the axis key
+    const startMirror = (k, neg) => {
+      const m = editing.mesh;
+      const ids = selVerts().filter((i) => i < m.positions.length);
+      const on = new Set(ids);
+      const faces = m.faces.map((f, i) => (f.v.every((v) => on.has(v)) ? i : -1)).filter((i) => i >= 0);
+      const wire = (editing.wire ?? []).filter(([a, b]) => on.has(a) && on.has(b));
+      if (!faces.length && !wire.length) return noteEdit('mirror: nothing whole is selected (select faces, or the lines and points of a shape)');
+      const coord = ids.map((i) => m.positions[i][k]);
+      const d0 = neg ? Math.min(...coord) : Math.max(...coord);
+      const c = ids.reduce((t, i) => t.map((v, j) => v + m.positions[i][j] / ids.length), [0, 0, 0]);
+      c[k] = d0;
+      const axis = [0, 0, 0];
+      axis[k] = 1;
+      startXf('mirror', { ids, c, axisVec: axis, wire0: (editing.wire ?? []).map((w) => [...w]), mirror: { k, neg, d0, d: d0, faces, wire } });
+    };
+    // the preview (and the result before welding): the selected faces are cut at the plane first, so nothing reaches over it (what
+    // was over it is gone); the kept part is copied across, its points on the plane shared by both halves, so the halves meet exactly
+    const mirrorPreview = (x, d) => {
+      const { k, neg, faces, wire } = x.mirror;
+      const m = x.mesh0;
+      const P = m.positions.map((q) => [...q]);
+      const R = Math.max(bounds(m).radius, 1e-9);
+      const eps = R * 1e-7;
+      const side = (q) => (neg ? d - q[k] : q[k] - d); // > 0: over the plane (the copy's side), cut away
+      const cut = new Map(); // edge "a,b" -> the new point on the plane
+      const at = (a, b) => {
+        const key = a < b ? `${a},${b}` : `${b},${a}`;
+        if (!cut.has(key)) {
+          const sa = side(P[a]);
+          const sb = side(P[b]);
+          const t = sa / (sa - sb);
+          const q = P[a].map((c, j) => c + (P[b][j] - c) * t);
+          q[k] = d;
+          cut.set(key, P.push(q) - 1);
+        }
+        return cut.get(key);
+      };
+      const sel = new Set(faces);
+      const kept = [];
+      const outFaces = [];
+      m.faces.forEach((f, fi) => {
+        if (!sel.has(fi)) return void outFaces.push(f);
+        // Sutherland-Hodgman against one plane: keep the side under it
+        const out = [];
+        f.v.forEach((a, i) => {
+          const b = f.v[(i + 1) % f.v.length];
+          const sa = side(P[a]);
+          const sb = side(P[b]);
+          if (sa <= eps) out.push(a);
+          if ((sa < -eps && sb > eps) || (sa > eps && sb < -eps)) out.push(at(a, b));
+        });
+        const v = out.filter((x, i) => x !== out[(i + 1) % out.length]);
+        if (new Set(v).size >= 3) {
+          const nf = { ...f, v };
+          outFaces.push(nf);
+          kept.push(nf);
+        }
+      });
+      // lines: the part under the plane
+      const keptWire = [];
+      for (const [a, b] of wire) {
+        const sa = side(P[a]);
+        const sb = side(P[b]);
+        if (sa <= eps && sb <= eps) keptWire.push([a, b]);
+        else if (sa <= eps) keptWire.push([a, at(a, b)]);
+        else if (sb <= eps) keptWire.push([at(a, b), b]);
+      }
+      // the copy: points on the plane stay themselves (shared), the rest are mirrored
+      const map = new Map();
+      const twin = (i) => {
+        if (Math.abs(P[i][k] - d) <= eps) return i;
+        if (!map.has(i)) {
+          const q = [...P[i]];
+          q[k] = 2 * d - q[k];
+          map.set(i, P.push(q) - 1);
+        }
+        return map.get(i);
+      };
+      const copies = kept.map((f) => ({ ...f, v: f.v.map(twin).reverse() })); // reversed: a mirror turns the winding, so it faces out again
+      const lines = keptWire.map(([a, b]) => [twin(a), twin(b)]);
+      const keptSet = new Set(wire.map(([a, b]) => `${a},${b}`));
+      const otherWire = (x.wire0 ?? []).filter(([a, b]) => !keptSet.has(`${a},${b}`));
+      return { mesh: { positions: P, faces: [...outFaces, ...copies] }, wire: [...otherWire, ...keptWire, ...lines] };
+    };
+    // Enter: points on top of each other become one, faces on top of each other (back to back) go, unused points are dropped
+    const mirrorWeld = (mesh, wire, k, d) => {
+      const P = mesh.positions;
+      const R = Math.max(bounds(mesh).radius, 1e-9);
+      const eps = R * 1e-6;
+      const key = (q) => q.map((c) => Math.round(c / eps)).join();
+      const seen = new Map();
+      const same = P.map((q, i) => {
+        // (nearby cells too: two points a hair apart can round into neighbouring cells)
+        const r = q.map((c) => Math.round(c / eps));
+        for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
+          const j = seen.get([r[0] + dx, r[1] + dy, r[2] + dz].join());
+          if (j !== undefined) return j;
+        }
+        seen.set(key(q), i);
+        return i;
+      });
+      let faces = mesh.faces
+        .map((f) => ({ ...f, v: f.v.map((v) => same[v]).filter((v, i, a) => v !== a[(i + 1) % a.length]) }))
+        .filter((f) => new Set(f.v).size >= 3);
+      const sets = new Map();
+      faces.forEach((f, i) => {
+        const s = [...f.v].sort((a, b) => a - b).join();
+        sets.set(s, [...(sets.get(s) ?? []), i]);
+      });
+      const gone = new Set([...sets.values()].filter((l) => l.length > 1).flat()); // a face and its mirror on the plane: inside now
+      faces = faces.filter((_, i) => !gone.has(i));
+      const lines = wire.map(([a, b]) => [same[a], same[b]]).filter(([a, b]) => a !== b);
+      // drop the points nothing uses any more
+      const used = new Set([...faces.flatMap((f) => f.v), ...lines.flat()]);
+      const keep = P.map((_, i) => i).filter((i) => used.has(i));
+      const re = new Map(keep.map((i, n) => [i, n]));
+      const welded = P.length - new Set(same).size;
+      let out = { positions: keep.map((i) => P[i]), faces: faces.map((f) => ({ ...f, v: f.v.map((v) => re.get(v)) })) };
+      let outWire = lines.map(([a, b]) => [re.get(a), re.get(b)]);
+      // a face and its mirror lying in one plane and meeting on the mirror plane become one face (a split top joins up again)
+      const onPlane = (i) => Math.abs(out.positions[i][k] - d) <= eps * 10;
+      const before = out.faces.length;
+      out = mergeFlat(out, { edge: (u, v) => onPlane(u) && onPlane(v) });
+      const joined = before - out.faces.length;
+      if (joined) {
+        // and a point left in the middle of a straight side, on the plane, used by nothing else, goes
+        const users = new Map();
+        out.faces.forEach((f, fi) => f.v.forEach((v) => users.set(v, [...(users.get(v) ?? []), fi])));
+        const lineUse = new Set(outWire.flat());
+        const straight = (f, i) => {
+          const a = out.positions[f.v[(i + f.v.length - 1) % f.v.length]];
+          const b = out.positions[f.v[i]];
+          const c = out.positions[f.v[(i + 1) % f.v.length]];
+          const u = vsub(b, a);
+          const w = vsub(c, b);
+          const cr = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+          return Math.hypot(...cr) <= 1e-9 * (Math.hypot(...u) * Math.hypot(...w) + 1e-30) && vdot(u, w) > 0;
+        };
+        const drop = new Set(
+          [...users].filter(([v, fs]) => onPlane(v) && !lineUse.has(v) && fs.every((fi) => straight(out.faces[fi], out.faces[fi].v.indexOf(v)))).map(([v]) => v),
+        );
+        if (drop.size) {
+          const faces2 = out.faces.map((f) => ({ ...f, v: f.v.filter((v) => !drop.has(v)) }));
+          const used2 = new Set([...faces2.flatMap((f) => f.v), ...outWire.flat()]);
+          const keep2 = out.positions.map((_, i) => i).filter((i) => used2.has(i));
+          const re2 = new Map(keep2.map((i, n) => [i, n]));
+          out = { positions: keep2.map((i) => out.positions[i]), faces: faces2.map((f) => ({ ...f, v: f.v.map((v) => re2.get(v)) })) };
+          outWire = outWire.map(([a, b]) => [re2.get(a), re2.get(b)]);
+        }
+      }
+      return { mesh: out, wire: outWire, welded, dropped: gone.size, joined };
+    };
+    // ---- Selected objects (B box, B B lasso): G, G G, R, S then move them together. A group is a stand-in object (`groupObj`) whose
+    // mesh is all of theirs; the transform moves its points rigidly and spreads them back to each object.
+    let picked = []; // ids of the selected objects, in the order they were taken
+    const pickedObjs = () => picked.map((id) => allObjects().find((o) => o.id === id)).filter(Boolean);
+    const groupObj = (objs) => ({ id: 'group', name: `${objs.length} objects`, mesh: merge(...objs.map((o) => o.mesh)), members: objs });
+    const movedRigid = (mesh, moves) => {
+      const at = new Map(moves);
+      return { ...mesh, positions: mesh.positions.map((q, i) => at.get(i) ?? q) };
+    };
+    const spreadGroup = (group, mesh) => {
+      for (const g of group) {
+        const o = live(g.obj) ?? g.obj;
+        g.obj = o;
+        o.mesh = { ...g.mesh0, positions: mesh.positions.slice(g.start, g.start + g.n) };
+      }
+    };
+    // B: drag a box round objects; B B: draw a lasso. An object is taken when the middle of its bounding box falls inside (on screen).
+    // A plain drag replaces the selection, with Shift it adds; a drag that takes nothing clears it. Esc stops, or clears the selection.
+    let selecting = null; // { kind: 'box' | 'lasso', pts: [{ x, y }] (client), add }
+    let lastB = 0;
+    const selEl = document.getElementById('selArea');
+    const startSelect = () => {
+      const t = performance.now();
+      if (selecting && !selecting.pts.length && t - lastB < 450) selecting.kind = 'lasso';
+      else selecting = { kind: 'box', pts: [], add: false };
+      lastB = t;
+      stage.classList.add('selecting');
+      const what = editing ? { vertex: 'points', edge: 'lines', face: 'faces' }[ui.edit.mode] : 'objects';
+      (editing ? noteEdit : noteObj)(selecting.kind === 'box' ? `B: drag a box round ${what} (Shift adds) · B again: lasso · Esc` : `B B: draw round ${what} with the lasso (Shift adds) · Esc`);
+      drawSelect();
+    };
+    const drawSelect = () => {
+      if (!selecting || !selecting.pts.length) return void (selEl.innerHTML = '');
+      const r = selEl.getBoundingClientRect();
+      const P = selecting.pts.map((q) => ({ x: q.x - r.left, y: q.y - r.top }));
+      if (selecting.kind === 'box') {
+        const [a, b] = [P[0], P[P.length - 1]];
+        selEl.innerHTML = `<path d="M${a.x},${a.y}H${b.x}V${b.y}H${a.x}Z"/>`; // (a path: the stage hides svg rects in a GPU view)
+      } else selEl.innerHTML = `<path d="M${P.map((q) => `${q.x.toFixed(1)},${q.y.toFixed(1)}`).join('L')}Z"/>`;
+    };
+    const insidePoly = (poly, q) => {
+      let c = false;
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const a = poly[i];
+        const b = poly[j];
+        if (a.y > q.y !== b.y > q.y && q.x < ((b.x - a.x) * (q.y - a.y)) / (b.y - a.y) + a.x) c = !c;
+      }
+      return c;
+    };
+    const endSelect = (sh) => {
+      const sl = selecting;
+      selecting = null;
+      stage.classList.remove('selecting');
+      selEl.innerHTML = '';
+      (editing ? noteEdit : noteObj)('');
+      if (!sl || !sh || sl.pts.length < 2 || !gcam) return redraw();
+      let poly = sl.pts.map((q) => ({ x: q.x - drawing.left, y: q.y - drawing.top })); // (panel pixels, like project())
+      if (sl.kind === 'box') {
+        const [a, b] = [poly[0], poly[poly.length - 1]];
+        poly = [{ x: a.x, y: a.y }, { x: b.x, y: a.y }, { x: b.x, y: b.y }, { x: a.x, y: b.y }];
+      }
+      if (editing && has(editing)) {
+        // points inside; a line with both ends inside; a face whose middle is inside (through the model, like an x-ray)
+        const m = editing.mesh;
+        const sp = m.positions.map((q) => project(gcam, q));
+        const isIn = (i) => sp[i].depth > 0 && insidePoly(poly, sp[i]);
+        let items = [];
+        if (ui.edit.mode === 'vertex') items = m.positions.map((_, i) => i).filter(isIn);
+        else if (ui.edit.mode === 'edge') {
+          const seen = new Set();
+          const pairs = [...m.faces.flatMap((f) => f.v.map((a, i) => [a, f.v[(i + 1) % f.v.length]])), ...(editing.wire ?? [])];
+          for (const [a, b] of pairs) {
+            const e = a < b ? [a, b] : [b, a];
+            const k = e.join();
+            if (seen.has(k)) continue;
+            seen.add(k);
+            if (isIn(a) && isIn(b)) items.push(e);
+          }
+        } else
+          items = m.faces
+            .filter((f) => {
+              const c = f.v.reduce((t, v) => t.map((x, j) => x + m.positions[v][j] / f.v.length), [0, 0, 0]);
+              const pr = project(gcam, c);
+              return pr.depth > 0 && insidePoly(poly, pr);
+            })
+            .map((f) => faceKey(f));
+        const keep = sh.add && sel.kind === ui.edit.mode ? sel.items : [];
+        const have = new Set(keep.map(itemKey));
+        sel = { kind: ui.edit.mode, items: [...keep, ...items.filter((it) => !have.has(itemKey(it)))] };
+        noteEdit(sel.items.length ? `${sel.items.length} selected` : '');
+        return redraw();
+      }
+      const took = allObjects().filter((o) => {
+        if (!o.mesh?.positions?.length) return false;
+        const lo = [0, 1, 2].map((k) => Math.min(...o.mesh.positions.map((q) => q[k])));
+        const hi = [0, 1, 2].map((k) => Math.max(...o.mesh.positions.map((q) => q[k])));
+        const pr = project(gcam, lo.map((c, k) => (c + hi[k]) / 2));
+        return pr.depth > 0 && insidePoly(poly, pr);
+      });
+      const ids = took.map((o) => o.id);
+      picked = sh.add ? [...picked, ...ids.filter((id) => !picked.includes(id))] : ids;
+      noteObj(picked.length ? `${picked.length} selected · G, G G, R, S move them together · Esc clears` : '');
+      redraw();
+    };
+    const startGroup = (kind) => {
+      const objs = withCarried(pickedObjs());
+      if (!objs.length) return false;
+      const fake = groupObj(objs);
+      startXf(kind, { obj: fake, ids: fake.mesh.positions.map((_, i) => i), group: objs, axisVec: kind === 'rotate' ? [0, 1, 0] : null }); // (R turns round the up axis)
+      return true;
+    };
+    const startXf = (kind, extra = {}) => {
+      const obj = extra.obj ?? editing; // outside edit mode G grabs a whole object
+      if (!obj || !gcam) return;
+      if (!panelPointer) panelPointer = { x: gcam.size / 2, y: gcam.size / 2 };
+      const ids = extra.ids ?? selVerts().filter((i) => i < obj.mesh.positions.length);
+      if (!ids.length) return noteEdit('select something first (1 points, 2 lines, 3 faces, then click; Shift+click adds)');
+      const P = obj.mesh.positions;
+      const c = extra.c ?? ids.reduce((t, i) => t.map((v, k) => v + P[i][k] / ids.length), [0, 0, 0]);
+      const sc = project(gcam, c);
+      const dist0 = Math.hypot(panelPointer.x - sc.x, panelPointer.y - sc.y);
+      // a group (several selected objects) is moved as one stand-in object whose mesh is all of theirs; every update spreads it back
+      let offset = 0;
+      const group = extra.group
+        ? extra.group.map((o) => {
+            const g = { obj: o, orig: extra.groupOrig?.get(o.id) ?? o.mesh, mesh0: o.mesh, start: offset, n: o.mesh.positions.length };
+            offset += g.n;
+            return g;
+          })
+        : null;
+      xf = { group, mirror: extra.mirror ?? null, kind, obj, mesh0: obj.mesh, orig: extra.orig ?? obj.mesh, ids, from: ids.map((i) => P[i]), c, p0: planePoint(c, extra.place?.n) ?? c, place: extra.place ?? null, s0: { ...panelPointer }, sc: { x: sc.x, y: sc.y }, dist0, base: Math.max(dist0, 40), lock: null, axisVec: extra.axisVec ?? null, typed: '', changed: false, a0: Math.atan2(panelPointer.y - sc.y, panelPointer.x - sc.x), accum: 0, loop: extra.loop ?? null, sel0: sel, shells: extra.shells ?? null, eps: extra.eps ?? 0, wire0: extra.wire0, fixFaces: extra.fixFaces ?? null, dirs: extra.dirs ?? null, pull: 0 };
+      xfUpdate();
+    };
+    // how far (in world units) the pointer has moved along an axis, measured on the screen
+    const axisDistance = (x, A) => {
+      const L = Math.max(fit.radius * 0.1, 1e-6);
+      const a = project(gcam, x.c);
+      const b = project(gcam, x.c.map((c, i) => c + A[i] * L));
+      const sx = b.x - a.x;
+      const sy = b.y - a.y;
+      const sl = Math.hypot(sx, sy);
+      if (sl < 3) {
+        const q = planePoint(x.p0); // the axis points at the eye: fall back on the plane that faces the camera
+        return q ? vdot(vsub(q, x.p0), A) : 0;
+      }
+      return ((panelPointer.x - x.s0.x) * sx + (panelPointer.y - x.s0.y) * sy) / sl / (sl / L);
+    };
+    function xfUpdate() {
+      const x = xf;
+      if (!x) return;
+      if (pointer) panelPointer = toPanelXY();
+      const A = x.lock ? AXIS[x.lock] : x.axisVec;
+      const typed = x.typed !== '' && !Number.isNaN(parseFloat(x.typed)) ? parseFloat(x.typed) : null;
+      if (x.kind === 'loop') {
+        const n = typed !== null ? Math.min(32, Math.max(1, Math.round(typed))) : 1;
+        const lo = 0.02 - 1 / (n + 1);
+        const hi = 0.98 - n / (n + 1);
+        const slide = Math.min(hi, Math.max(lo, axisDistance(x, x.loop.dir) / x.loop.len));
+        const r = loopMesh(x.mesh0, x.loop.ring, n, slide);
+        x.changed = true;
+        x.obj.mesh = r.mesh;
+        sel = { kind: 'edge', items: r.cuts };
+        ui.edit.mode = 'edge';
+        rebuild();
+        barNote = `loop cut · ${n} cut${n > 1 ? 's' : ''}${typed === null ? '' : '_'} · slide ${Math.round(slide * 100)}% · type a number, move along the line, ⏎ ok, Esc cancels`;
+        showBar();
+        return redraw();
+      }
+      if (x.kind === 'mirror') {
+        const typed = x.typed === '' || x.typed === '-' ? null : Number(x.typed);
+        const shift = typed ?? axisDistance(x, x.axisVec);
+        const d = x.mirror.d0 + shift;
+        x.mirror.d = d;
+        const r = mirrorPreview(x, d);
+        x.obj.mesh = r.mesh;
+        x.obj.wire = r.wire;
+        x.changed = true;
+        rebuild();
+        barNote = `mirror ${x.mirror.neg ? '−' : '+'}${'XYZ'[x.mirror.k]} · plane at ${'xyz'[x.mirror.k]} = ${fmt(d)}${typed !== null ? ` (${x.typed}_)` : ''} · move it, or type a shift · ⏎ welds, Esc cancels`;
+        showBar();
+        return redraw();
+      }
+      if (x.kind === 'bevel') {
+        // the width follows the pointer away from where it started (on the plane facing the eye); a typed number is metres
+        const q = planePoint(x.p0);
+        const w = Math.max(1e-4, typed !== null ? Math.abs(typed) : q ? Math.hypot(...vsub(q, x.p0)) : 0);
+        try {
+          const r = bevel(x.mesh0, x.lines, w, x.segments);
+          x.obj.mesh = r.mesh;
+          x.obj.wire = (x.wire0 ?? []).map(([a, b]) => [r.remap.get(a), r.remap.get(b)]).filter(([a, b]) => a !== undefined && b !== undefined && a !== b);
+          x.changed = true;
+          x.width = r.width;
+          sel = emptySel();
+          rebuild();
+          barNote = `bevel · ${fmt(r.width)} m${r.width < w - 1e-9 ? ' (as wide as it can go)' : ''}${typed !== null ? '_' : ''} · ${x.segments} segment${x.segments > 1 ? 's' : ''} · wheel or ↑↓ for segments, type a width, ⏎ ok, Esc cancels`;
+        } catch (err) {
+          x.obj.mesh = x.mesh0;
+          x.changed = false;
+          rebuild();
+          barNote = `bevel: ${err.message}`;
+        }
+        showBar();
+        return redraw();
+      }
+      let moves;
+      let text;
+      if (x.kind === 'grab') {
+        let delta;
+        if (x.dirs && !x.lock) {
+          // an extruded curved region: every point along its own normal; the pointer's distance from the selection's middle on the
+          // screen, against where it started, is the push (away: out, toward: in)
+          const sc = project(gcam, x.c);
+          const perPx = Math.max(sc.depth, 1e-9) / gcam.k / zoomNow;
+          const v = typed ?? (Math.hypot(panelPointer.x - sc.x, panelPointer.y - sc.y) - x.dist0) * perPx;
+          x.pull = v;
+          text = `${fmt(v)} m along the normals`;
+          moves = x.ids.map((i, k) => [i, x.from[k].map((c, j) => c + x.dirs[k][j] * v)]);
+        } else if (A) {
+          const v = typed ?? axisDistance(x, A);
+          delta = A.map((c) => c * v);
+          text = `${fmt(v)} m`;
+        } else {
+          // a placed model sticks to the surfaces: its foot goes to the surface under the pointer and its up turns to the normal there
+          // (round a ball it keeps turning, as it slides); off every surface it slides on the plane it was last on
+          const floating = x.place?.phase === 'float';
+          const on = x.place && !floating && gcam && panelPointer ? pick(x.place.rest, gcam, panelPointer.x, panelPointer.y) : null;
+          if (floating) {
+            // in front of the eye, its foot on the pointer's ray
+            const q = rayPoint(x.place.dist);
+            delta = q ? vsub(q, x.c) : [0, 0, 0];
+            text = 'floating, click sticks it';
+            x.turnN = null;
+          } else if (on && typed === null) {
+            const turn = turnBetween(x.place.n, on.normal);
+            x.delta = vsub(on.point, x.c);
+            x.turnN = on.normal;
+            x.changed = true;
+            moves = x.ids.map((i, k) => [i, vadd(on.point, turn(vsub(x.from[k], x.c)))]);
+            text = `on the surface`;
+          } else {
+            const q = planePoint(x.p0, x.place?.n);
+            delta = q ? vsub(q, x.p0) : [0, 0, 0];
+            text = `${fmt(Math.hypot(...delta))} m`;
+            x.turnN = null;
+          }
+        }
+        if (delta) x.delta = delta;
+        moves ??= x.ids.map((i, k) => [i, x.from[k].map((c, j) => c + delta[j])]);
+      } else if (x.kind === 'rotate') {
+        // the angle follows the pointer round the pivot on the screen (clockwise on screen is the right-hand turn about an axis pointing
+        // away from the eye); a typed number is degrees
+        const a = Math.atan2(panelPointer.y - x.sc.y, panelPointer.x - x.sc.x);
+        let da = a - x.a0;
+        da = Math.atan2(Math.sin(da), Math.cos(da)); // the shortest way, so the turn does not jump at the half circle
+        x.a0 = a;
+        x.accum += da;
+        const toward = vdot(A, gcam.f) < 0;
+        const theta = typed !== null ? (typed * Math.PI) / 180 : toward ? -x.accum : x.accum;
+        const cs = Math.cos(theta);
+        const sn = Math.sin(theta);
+        text = `${((theta * 180) / Math.PI).toFixed(1)}°`;
+        moves = x.ids.map((i, k) => {
+          const d = vsub(x.from[k], x.c);
+          const cr = [A[1] * d[2] - A[2] * d[1], A[2] * d[0] - A[0] * d[2], A[0] * d[1] - A[1] * d[0]];
+          const ad = vdot(A, d) * (1 - cs);
+          return [i, x.c.map((c, j) => c + d[j] * cs + cr[j] * sn + A[j] * ad)];
+        });
+      } else {
+        const f = typed ?? (Math.hypot(panelPointer.x - x.sc.x, panelPointer.y - x.sc.y) - x.dist0 + x.base) / x.base;
+        text = `×${f.toFixed(3)}`;
+        moves = x.ids.map((i, k) => {
+          const v = x.from[k];
+          const d = vsub(v, x.c);
+          if (!A) return [i, x.c.map((c, j) => c + d[j] * f)];
+          const t = vdot(d, A) * (f - 1);
+          return [i, v.map((c, j) => c + A[j] * t)];
+        });
+      }
+      x.changed = true;
+      let moved;
+      if (x.fixFaces) {
+        // the faces made by extruding lines start flat, so they are kept out of the reshape (it would cut them into triangles) and turned
+        // to show their front to the eye
+        const quads = x.fixFaces.map((i) => x.mesh0.faces[i]);
+        moved = reshape({ ...x.mesh0, faces: x.mesh0.faces.filter((_, i) => !x.fixFaces.includes(i)) }, moves);
+        moved = faceTheCamera({ ...moved, faces: [...moved.faces, ...quads] }, quads.map((_, k) => moved.faces.length + k));
+      } else {
+        let base0 = x.mesh0;
+        const inward = x.kind === 'grab' && x.eps && moves.length && (x.dirs && !x.lock ? x.pull < 0 : x.axisVec && vdot(vsub(moves[0][1], x.from[0]), x.axisVec) < 0);
+        if (inward) {
+          // a closed shell pulled the other way (inward, against the face's normal) would be inside out: its faces are turned round
+          const flip = new Set((x.shells ?? []).flat());
+          // (and the pulled-out cap starts on the inner side, so the sides do not fold through zero height on the way)
+          const cap = new Set(x.ids);
+          const dirAt = new Map(x.ids.map((id, k) => [id, x.dirs && !x.lock ? x.dirs[k] : x.axisVec]));
+          base0 = { positions: base0.positions.map((q, i) => (cap.has(i) ? q.map((c, k) => c - 2 * x.eps * dirAt.get(i)[k]) : q)), faces: base0.faces.map((f, i) => (flip.has(i) ? { ...f, v: [...f.v].reverse() } : f)) };
+        }
+        moved = x.group ? movedRigid(base0, moves) : reshape(base0, moves);
+      }
+      x.obj.mesh = moved;
+      if (x.group) spreadGroup(x.group, moved);
+      rebuild();
+      barNote = x.place
+        ? `place ${x.place.name} · ${x.kind === 'grab' ? (x.place.phase === 'float' ? 'float' : 'stuck') : x.kind === 'rotate' ? 'turn' : 'size'}${x.lock ? ` ${x.lock.toUpperCase()}` : x.kind === 'rotate' ? ' round its foot' : ''} · ${typed !== null ? `${x.typed}_` : text} · click ${x.kind !== 'grab' ? 'takes it' : x.place.phase === 'float' ? 'sticks' : 'unsticks'} · G R S, X Y Z, a number · Ctrl+D copy · ⏎ keeps, Esc step back`
+        : `${x.kind}${x.lock ? ` ${x.lock.toUpperCase()}` : x.kind === 'rotate' ? ' about its axis' : x.axisVec ? ' along the normal' : ''} · ${typed !== null ? `${x.typed}_` : text} · ⏎ ok, Esc cancels`;
+      showBar();
+      redraw();
+    }
+    const xfConfirm = () => {
+      const x = xf;
+      xf = null;
+      if (!x) return;
+      if (x.place && placing === x.place) placing = null; // (place mode ended some other way)
+      if (x.group) {
+        // one undo step for the whole group
+        const done = x.group.map((g) => ({ g, o: live(g.obj) ?? g.obj }));
+        if (x.changed) {
+          done.forEach(({ g, o }) => {
+            const final = o.mesh;
+            o.mesh = g.orig;
+            if (final !== g.orig) change(o, final);
+          });
+          history.push(() => done.forEach(({ g, o }) => has(o) && change(o, g.orig)));
+        }
+        rebuild();
+        noteEdit('');
+        return redraw();
+      }
+      let weldNote = '';
+      if (x.kind === 'mirror' && x.changed) {
+        const w = mirrorWeld(x.obj.mesh, x.obj.wire ?? [], x.mirror.k, x.mirror.d);
+        x.obj.mesh = w.mesh;
+        x.obj.wire = w.wire;
+        const v = validate(w.mesh);
+        weldNote = `mirrored · ${w.welded} point${w.welded === 1 ? '' : 's'} welded${w.dropped ? `, ${w.dropped} inner faces gone` : ''}${w.joined ? `, ${w.joined} faces joined` : ''}${v.closed ? ' · closed' : ' · not closed: edit on (F fills a hole)'}`;
+        sel = emptySel();
+      }
+      const final = x.obj.mesh;
+      x.obj.mesh = x.orig;
+      if (x.changed && final !== x.orig) {
+        change(x.obj, final); // one write, one undo step
+        history.push(() => has(x.obj) && change(x.obj, x.orig, x.wire0 ?? x.obj.wire));
+      } else rebuild();
+      noteEdit(weldNote);
+      redraw();
+    };
+    const xfCancel = () => {
+      const x = xf;
+      xf = null;
+      if (!x) return;
+      if (x.place && placing === x.place) placing = null; // (place mode ended some other way)
+      if (x.group) x.group.forEach((g) => ((live(g.obj) ?? g.obj).mesh = g.orig));
+      x.obj.mesh = x.orig;
+      if (x.wire0) x.obj.wire = x.wire0;
+      if (x.kind === 'loop' || x.kind === 'bevel') sel = x.sel0;
+      rebuild();
+      noteEdit('cancelled');
+      redraw();
+    };
+    // F: fill. The selected points (or the points of the selected lines) become one new face: ordered round their middle in their own
+    // plane, wound so that it faces away from the object, in the material of a neighbouring face (else the palette's).
+    const fill = () => {
+      const P = editing.mesh.positions;
+      const ids = selVerts().filter((i) => i < P.length);
+      if (sel.kind === 'face' || ids.length < 3) return noteEdit('F fills a hole: select 3 or more points (1) or the lines round it (2), then F');
+      const sub = (a, b) => a.map((c, i) => c - b[i]);
+      const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+      const unit = (v) => {
+        const l = Math.hypot(...v);
+        return l > 1e-12 ? v.map((c) => c / l) : null;
+      };
+      // the plane: the two farthest points, and the point farthest from the line between them
+      let [a, b] = [ids[0], ids[1]];
+      let far = -1;
+      for (const i of ids) for (const j of ids) if (i < j) {
+        const d = Math.hypot(...sub(P[i], P[j]));
+        if (d > far) ((far = d), (a = i), (b = j));
+      }
+      const u = unit(sub(P[b], P[a]));
+      let n = null;
+      let best = 0;
+      if (u) for (const i of ids) {
+        const m = cross(u, sub(P[i], P[a]));
+        const l = Math.hypot(...m);
+        if (l > best) ((best = l), (n = m.map((c) => c / l)));
+      }
+      if (!n) return noteEdit('F: those points lie on a line, there is nothing to fill');
+      const c = ids.reduce((t, i) => t.map((v, k) => v + P[i][k] / ids.length), [0, 0, 0]);
+      const w = cross(n, u);
+      const angle = (i) => {
+        const d = sub(P[i], c);
+        return Math.atan2(d[0] * w[0] + d[1] * w[1] + d[2] * w[2], d[0] * u[0] + d[1] * u[1] + d[2] * u[2]);
+      };
+      // The outline. A concave shape (an L, a V) cannot be ordered by angle round the middle, so the lines are followed instead: the
+      // selected lines (or, for selected points, the open lines of the mesh between them) make a graph, and the walk goes along it; where
+      // several lines meet it continues in the direction that turns the least (the tangent changes the least), as Rustroke's fill does.
+      // Without a closed walk it falls back to the angle order (right for any convex outline).
+      const inSel = new Set(ids);
+      const key = (a, b) => (a < b ? `${a},${b}` : `${b},${a}`);
+      const lines = new Map();
+      if (sel.kind === 'edge') for (const [a, b] of sel.items) lines.set(key(a, b), [a, b]);
+      else {
+        const used = new Map();
+        for (const f of editing.mesh.faces) f.v.forEach((a, i) => used.set(key(a, f.v[(i + 1) % f.v.length]), (used.get(key(a, f.v[(i + 1) % f.v.length])) ?? 0) + 1));
+        for (const [k, cnt] of used) if (cnt === 1) {
+          const [a, b] = k.split(',').map(Number);
+          if (inSel.has(a) && inSel.has(b)) lines.set(k, [a, b]);
+        }
+        for (const [a, b] of editing.wire ?? []) if (inSel.has(a) && inSel.has(b)) lines.set(key(a, b), [a, b]);
+      }
+      let order = lines.size ? outlineOf(P, [...lines.values()], ids) : null;
+      const walked = !!order;
+      order ??= [...ids].sort((p, q) => angle(p) - angle(q));
+      // outward: away from the middle of the whole object (the walk has its own winding, so its own normal is the test)
+      const mid = P.reduce((t, q) => t.map((v, k) => v + q[k] / P.length), [0, 0, 0]);
+      const nOut = walked ? newell(order.map((i) => P[i])) : n;
+      const cOut = order.reduce((t, i) => t.map((v, k) => v + P[i][k] / order.length), [0, 0, 0]);
+      if (nOut[0] * (cOut[0] - mid[0]) + nOut[1] * (cOut[1] - mid[1]) + nOut[2] * (cOut[2] - mid[2]) < 0) order = order.reverse();
+      const set = new Set(ids);
+      const near = editing.mesh.faces.find((f) => f.v.filter((i) => set.has(i)).length >= 2);
+      const m = materials[ui.paint.current];
+      const face = { v: order, color: near?.color ?? m.color, mat: near?.mat ?? m.name };
+      const orig = editing.mesh;
+      const obj = editing;
+      change(obj, { ...orig, faces: [...orig.faces, face] });
+      history.push(() => has(obj) && change(obj, orig));
+      sel = emptySel();
+      ui.edit.mode = 'face';
+      noteEdit(`filled ${order.length} points`);
+      redraw();
+    };
+    // R: rotate. About the middle of the selected points or faces; with a selected line the line is the axis (the other selected parts turn
+    // about it, or the whole object when the line is all that is selected). X / Y / Z turn it about that world axis through the pivot.
+    const startRotate = () => {
+      if (!editing || !gcam) return;
+      const P = editing.mesh.positions;
+      const all = P.map((_, i) => i);
+      const unit = (v) => {
+        const l = Math.hypot(...v);
+        return l > 1e-9 ? v.map((c) => c / l) : null;
+      };
+      cursorItem(['vertex', 'edge', 'face']);
+      let ids = selVerts().filter((i) => i < P.length);
+      if (!ids.length) return noteEdit('R rotates: put the cross on the object, or select points, lines or faces (1 / 2 / 3)');
+      let c = ids.reduce((t, i) => t.map((v, k) => v + P[i][k] / ids.length), [0, 0, 0]);
+      let axis = null;
+      if (sel.kind === 'edge') {
+        const [a, b] = sel.items[0];
+        axis = unit(vsub(P[b], P[a]));
+        c = P[a].map((v, k) => (v + P[b][k]) / 2); // any point of the line will do
+        ids = ids.filter((i) => i !== a && i !== b);
+        if (!ids.length) ids = all; // only the line is selected: it turns the whole object
+      } else if (sel.kind === 'face') {
+        const n = [0, 0, 0];
+        for (const key of sel.items) {
+          const [p, q, r] = key.slice(0, 3).map((i) => P[i]);
+          const u = vsub(q, p);
+          const v = vsub(r, p);
+          n[0] += u[1] * v[2] - u[2] * v[1];
+          n[1] += u[2] * v[0] - u[0] * v[2];
+          n[2] += u[0] * v[1] - u[1] * v[0];
+        }
+        axis = unit(n);
+      }
+      axis ??= gcam.f.slice(); // points (or faces that cancel out): turn about the viewing direction
+      startXf('rotate', { ids, c, axisVec: axis });
+    };
+    // E: every selected face is pushed out a hair (side faces join it to the solid), then the new faces are grabbed along their normal
+    const newell = (pts) => {
+      const n = [0, 0, 0];
+      pts.forEach((p, i) => {
+        const q = pts[(i + 1) % pts.length];
+        n[0] += (p[1] - q[1]) * (p[2] + q[2]);
+        n[1] += (p[2] - q[2]) * (p[0] + q[0]);
+        n[2] += (p[0] - q[0]) * (p[1] + q[1]);
+      });
+      return n;
+    };
+    const faceTheCamera = (mesh, which) => {
+      const faces = mesh.faces.map((f, i) => {
+        if (!which.includes(i)) return f;
+        const n = newell(f.v.map((v) => mesh.positions[v]));
+        return Math.hypot(...n) > 1e-12 && vdot(n, gcam.f) > 0 ? { ...f, v: [...f.v].reverse() } : f;
+      });
+      return { ...mesh, faces };
+    };
+    // E on points and lines: a point is extruded into a line, a line into a face (a four-sided one); then it is a grab at once, so the
+    // pointer pulls the new points away. Chains share their new points, so selected neighbours make one strip.
+    const extrudeLoose = () => {
+      const orig = editing.mesh;
+      const wire0 = (editing.wire ?? []).map((w) => [...w]);
+      const P = orig.positions.map((q) => [...q]);
+      const copy = new Map();
+      const dup = (i) => copy.get(i) ?? (P.push([...P[i]]), copy.set(i, P.length - 1), P.length - 1);
+      const faces = [...orig.faces];
+      let wire = wire0.map((w) => [...w]);
+      const made = [];
+      const fix = [];
+      const m = materials[ui.paint.current];
+      for (const it of sel.items) {
+        if (sel.kind === 'vertex') {
+          const n = dup(it);
+          wire.push([it, n]);
+          made.push(n);
+        } else {
+          const [a, b] = it;
+          const a2 = dup(a);
+          const b2 = dup(b);
+          const near = faces.find((f) => f.v.includes(a) && f.v.includes(b));
+          fix.push(faces.length);
+          faces.push({ v: [a, b, b2, a2], color: near?.color ?? m.color, mat: near?.mat ?? m.name });
+          wire = wire.filter(([x, y]) => !((x === a && y === b) || (x === b && y === a))); // the line is now an edge of the new face
+          made.push([a2, b2].sort((x, y) => x - y));
+        }
+      }
+      if (!made.length) return;
+      editing.mesh = { ...orig, positions: P, faces };
+      editing.wire = wire;
+      rebuild();
+      sel = { kind: sel.kind, items: made };
+      startXf('grab', { orig, wire0, fixFaces: fix.length ? fix : null });
+    };
+    // Sketch mode (5): V draws on the surface, Enter (or 5 again) turns the drawing into the mesh. A chain of lines that comes back to where
+    // it began, near enough (a third of a stroke), is a closed outline and becomes a face; an open chain becomes lines. The new faces
+    // are selected, so E can pull them out at once.
+    const buildSketch = () => {
+      const lines = editing.lines ?? [];
+      if (!lines.length) return noteEdit('sketch: draw with V first (points on the surface), then Enter');
+      const same = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) < 1e-9;
+      const chains = [];
+      for (const [p, q] of lines) {
+        const last = chains[chains.length - 1];
+        if (last && same(last[last.length - 1], p)) last.push(q);
+        else chains.push([p, q]);
+      }
+      const orig = editing.mesh;
+      const origWire = editing.wire ?? [];
+      const P = orig.positions.map((q) => [...q]);
+      const eps = 1e-4 * (bounds(orig).radius || 1);
+      const vert = (q) => {
+        const i = P.findIndex((r) => Math.hypot(r[0] - q[0], r[1] - q[1], r[2] - q[2]) < eps);
+        if (i >= 0) return i;
+        P.push([...q]);
+        return P.length - 1;
+      };
+      const mid = P.reduce((t, q) => t.map((v, k) => v + q[k] / P.length), [0, 0, 0]);
+      const m = materials[ui.paint.current];
+      const faces = [...orig.faces];
+      const wire = origWire.map((w) => [...w]);
+      const made = [];
+      let lineCount = 0;
+      for (const pts of chains) {
+        const segs = pts.slice(1).map((q, i) => Math.hypot(...q.map((c, k) => c - pts[i][k])));
+        const mean = segs.reduce((t, v) => t + v, 0) / segs.length;
+        const gap = Math.hypot(...pts[pts.length - 1].map((c, k) => c - pts[0][k]));
+        const closed = pts.length >= 4 && gap <= Math.max(mean / 3, eps);
+        if (closed) {
+          const ring = pts.slice(0, -1);
+          const n = newell(ring);
+          const c = ring.reduce((t, q) => t.map((v, k) => v + q[k] / ring.length), [0, 0, 0]);
+          const nl = Math.hypot(...n);
+          if (nl < 1e-12) continue;
+          const out = vdot(n, vsub(c, mid)) < 0 ? -1 : 1; // outward, away from the middle of the object
+          // a hair above the surface (a new point each, so the surface itself stays as it was), in the selected material
+          const lift = 0.004 * (bounds(orig).radius || 1);
+          const ids = ring.map((q) => (P.push(q.map((v, k) => v + (n[k] / nl) * out * lift)), P.length - 1));
+          if (out < 0) ids.reverse();
+          faces.push({ v: ids, color: m.color, mat: m.name });
+          made.push(faceKey(faces[faces.length - 1]));
+        } else {
+          const ids = pts.map(vert);
+          for (let i = 0; i + 1 < ids.length; i++) if (ids[i] !== ids[i + 1]) (wire.push([ids[i], ids[i + 1]]), lineCount++);
+        }
+      }
+      const was = editing.lines;
+      const obj = editing;
+      asOneStep(() => {
+        commit({ ...orig, positions: P, faces }, wire);
+        obj.lines = [];
+        history.push(() => (obj.lines = was));
+      });
+      if (made.length) ((ui.edit.mode = 'face'), (sel = { kind: 'face', items: made }));
+      sketchFrom = null;
+      noteEdit(`sketch: ${made.length} face${made.length === 1 ? '' : 's'}, ${lineCount} line${lineCount === 1 ? '' : 's'}`);
+      redraw();
+    };
+    // E on faces: the selected faces are pushed out together, as one region (Blender's extrude region): the lines they share stay inside
+    // (no walls between them), only the region's outline gets side faces. Every point moves along its own normal, the average of the
+    // selected faces round it (kept at an even thickness), so a band of faces round a barrel rises from it as a hoop. A flat region (all
+    // its faces facing one way) moves along that one normal, and X / Y / Z can lock it as before. Pull the pointer away from the
+    // selection to push it out, toward it to push it in; a typed number is metres.
+    const extrude = (keepBack = false) => {
+      if (sel.kind === 'vertex' || sel.kind === 'edge') return selOn() ? extrudeLoose() : noteEdit('E: select a point (1), a line (2) or a face (3) first');
+      if (sel.kind !== 'face' || !selOn()) return noteEdit('E extrudes: select a point (1), a line (2) or a face (3), then E');
+      const orig = editing.mesh;
+      const P = orig.positions;
+      const eps = 1e-4 * (bounds(orig).radius || 1);
+      const picked = [...new Set(sel.items.map((key) => orig.faces.findIndex((f) => f.v.length === key.length && faceKey(f).join() === key.join())).filter((fi) => fi >= 0))];
+      if (!picked.length) return;
+      const chosen = new Set(picked);
+      const unit = (v) => { const l = Math.hypot(...v) || 1; return v.map((c) => c / l); };
+      const fn = new Map(picked.map((fi) => [fi, unit(faceNormal(orig.faces[fi].v.map((v) => P[v])))]));
+      // the points of the region and their normals
+      const sum = new Map();
+      for (const fi of picked) for (const v of orig.faces[fi].v) sum.set(v, vadd(sum.get(v) ?? [0, 0, 0], fn.get(fi)));
+      const avg = unit([...fn.values()].reduce((t, n) => vadd(t, n), [0, 0, 0]));
+      const flat = Math.hypot(...[...fn.values()].reduce((t, n) => vadd(t, n), [0, 0, 0])) > 1e-9 && [...fn.values()].every((n) => vdot(n, avg) > 0.9998);
+      const dirOf = new Map();
+      for (const [v, t] of sum) {
+        if (flat) { dirOf.set(v, avg); continue; }
+        const d = unit(t);
+        // even thickness: a point between faces at an angle goes a little further, so every face moves out by the same distance
+        let c = 0, k = 0;
+        for (const fi of picked) if (orig.faces[fi].v.includes(v)) ((c += vdot(d, fn.get(fi))), k++);
+        const cos = Math.max(0.35, k ? c / k : 1);
+        dirOf.set(v, d.map((x) => x / cos));
+      }
+      // which lines are the region's outline: used once by the selected faces (a line two selected faces share stays inside)
+      const ek = (a, b) => (a < b ? `${a},${b}` : `${b},${a}`);
+      const useIn = new Map();
+      for (const fi of picked) { const v = orig.faces[fi].v; for (let k = 0; k < v.length; k++) { const e = ek(v[k], v[(k + 1) % v.length]); useIn.set(e, (useIn.get(e) ?? 0) + 1); } }
+      // a region hanging free (none of its lines is shared with a face outside it, e.g. a sketch outline on a surface) keeps its old self
+      // as the back, so what is pulled out is a closed shell and can be sawn / used in a boolean; Ctrl+E keeps the back anyway
+      const outside = new Set();
+      orig.faces.forEach((f, fi) => { if (chosen.has(fi)) return; const v = f.v; for (let k = 0; k < v.length; k++) outside.add(ek(v[k], v[(k + 1) % v.length])); });
+      const free = [...useIn.keys()].every((e) => !outside.has(e));
+      const positions = [...P];
+      const twin = new Map(); // old point -> its pushed-out copy
+      for (const v of sum.keys()) twin.set(v, positions.push(vadd(P[v], dirOf.get(v).map((c) => c * eps))) - 1);
+      const faces = orig.faces.map((f, fi) => (chosen.has(fi) ? { ...f, v: f.v.map((v) => twin.get(v)) } : f));
+      const first = faces.length;
+      for (const fi of picked) {
+        const f = orig.faces[fi];
+        const v = f.v;
+        const surface = { color: f.color, ...(f.mat !== undefined ? { mat: f.mat } : {}) };
+        for (let k = 0; k < v.length; k++) {
+          const a = v[k], b = v[(k + 1) % v.length];
+          if (useIn.get(ek(a, b)) === 1) faces.push({ v: [a, b, twin.get(b), twin.get(a)], ...surface });
+        }
+      }
+      const shells = [];
+      if (free || keepBack) {
+        for (const fi of picked) faces.push({ ...orig.faces[fi], v: [...orig.faces[fi].v].reverse() }); // Ctrl+E: the starting side keeps a face too
+        shells.push([...picked, ...Array.from({ length: faces.length - first }, (_, k) => first + k)]); // caps, sides, backs: one closed shell
+      }
+      const mesh = { ...orig, positions, faces };
+      editing.mesh = mesh;
+      rebuild();
+      sel = { kind: 'face', items: picked.map((fi) => faceKey(faces[fi])) };
+      const ids = [...twin.values()];
+      startXf('grab', { orig, ids, axisVec: flat ? avg : null, dirs: flat ? null : [...twin.keys()].map((v) => dirOf.get(v)), shells, eps });
+    };
+    // Ctrl+R: loop cut. The ring of four-sided faces through the line nearest the cursor (loopLine) is cut across: every face on the ring splits into strips, with
+    // new points on the ring's lines. Then it is modal like G: move the pointer along the line to slide the cuts, type a number for how
+    // many cuts (1 by default), Enter confirms, Esc cancels. The new loop stays selected.
+    const loopRing = (mesh, a0, b0) => {
+      const faces = mesh.faces;
+      const slot = (f, a, b) => (f.v.length === 4 ? f.v.findIndex((x, i) => (x === a && f.v[(i + 1) % 4] === b) || (x === b && f.v[(i + 1) % 4] === a)) : -1);
+      const seen = new Set();
+      const ring = [];
+      // e = [A, B]: the line, A being where the slide starts; the face's far line is [A', B'], A' next to A
+      const step = (fi, e) => {
+        const f = faces[fi];
+        const i = slot(f, e[0], e[1]);
+        const flip = f.v[i] !== e[0];
+        const [p, q, r, t] = [0, 1, 2, 3].map((j) => f.v[(i + j) % 4]);
+        seen.add(fi);
+        ring.push({ fi, flip, A: e[0], B: e[1], A2: flip ? r : t, B2: flip ? t : r });
+        const last = ring[ring.length - 1];
+        return [last.A2, last.B2];
+      };
+      const walk = (e) => {
+        for (;;) {
+          const fi = faces.findIndex((f, i) => !seen.has(i) && slot(f, e[0], e[1]) >= 0);
+          if (fi < 0) return;
+          e = step(fi, e);
+        }
+      };
+      const first = faces.findIndex((f) => slot(f, a0, b0) >= 0);
+      if (first < 0) return null;
+      const next = step(first, [a0, b0]);
+      walk(next);
+      walk([a0, b0]);
+      return ring;
+    };
+    // L: select the loop. A selected line takes all the lines of its ring (the lines the loop cut would cross, round and round until it
+    // closes or ends); a selected face takes the faces of its ring. One face has two rings (two ways round): L again takes the other one;
+    // two faces that touch go the way their shared line says.
+    // Alt+N: flip normals. The selected faces (3) turn round: their winding is reversed, so the side they face is the other one
+    // (a screen shown on the back of its face, a face that came out inside out). With no faces selected, the whole object.
+    const flipNormals = () => {
+      if (!editing || !has(editing)) return;
+      const m = editing.mesh;
+      const keys = sel.kind === 'face' && sel.items.length ? new Set(sel.items.map((k) => k.join())) : null;
+      let n = 0;
+      const faces = m.faces.map((f) => (keys && !keys.has(faceKey(f).join()) ? f : (n++, { ...f, v: [...f.v].reverse() })));
+      if (!n) return noteEdit('nothing to flip');
+      const obj = live(editing) ?? editing;
+      history.push(() => has(obj) && change(obj, m));
+      change(obj, { ...m, faces });
+      noteEdit(`flipped ${n} face${n > 1 ? 's' : ''}${keys ? '' : ' (the whole object)'}`);
+      rebuild();
+      redraw();
+    };
+    let lastLoop = null; // the face loop L made last: { keys, n, f0 (its first face), way (0 / 1: which of its two loops) }
+    const selectLoop = () => {
+      const m = editing.mesh;
+      cursorItem(['edge', 'face']);
+      if (sel.kind === 'edge' && sel.items.length) {
+        const lines = new Map();
+        for (const [a, b] of sel.items)
+          for (const r of loopRing(m, a, b) ?? [])
+            for (const e of [[r.A, r.B], [r.A2, r.B2]]) {
+              const k = [...e].sort((x, y) => x - y);
+              lines.set(k.join(), k);
+            }
+        if (!lines.size) return noteEdit('L: no loop here (it runs through four-sided faces)');
+        sel = { kind: 'edge', items: [...lines.values()] };
+        noteEdit(`loop: ${lines.size} lines`);
+      } else if (sel.kind === 'face' && sel.items.length) {
+        // L again on the loop L just made: the same first face, the other way round
+        const again = lastLoop && sel.items.length === lastLoop.n && sel.items.every((k) => lastLoop.keys.has(k.join())) && faceAt(lastLoop.f0) >= 0;
+        const f0 = m.faces[faceAt(again ? lastLoop.f0 : sel.items[0])];
+        if (!f0 || f0.v.length !== 4) return noteEdit('L: the loop runs through four-sided faces');
+        let tries = [[f0.v[0], f0.v[1]], [f0.v[1], f0.v[2]]];
+        if (again) tries = [tries[1 - lastLoop.way], tries[lastLoop.way]];
+        else if (sel.items.length > 1) {
+          const f1 = m.faces[faceAt(sel.items[1])];
+          const shared = f1 && f0.v.map((v, i) => [v, f0.v[(i + 1) % 4]]).find(([a, b]) => f1.v.some((x, j) => (x === a && f1.v[(j + 1) % f1.v.length] === b) || (x === b && f1.v[(j + 1) % f1.v.length] === a)));
+          if (shared) tries = [shared];
+        }
+        const now = new Set(sel.items.map((k) => k.join()));
+        const rings = tries.map((e) => loopRing(m, e[0], e[1]) ?? []).map((r) => r.map((x) => faceKey(m.faces[x.fi])));
+        const pick = rings.find((r) => r.length && !(r.length === now.size && r.every((k) => now.has(k.join())))) ?? rings[0];
+        if (!pick?.length) return noteEdit('L: no loop here');
+        const way = tries.length > 1 ? ([[f0.v[0], f0.v[1]], [f0.v[1], f0.v[2]]].findIndex((e) => e[0] === tries[rings.indexOf(pick)][0] && e[1] === tries[rings.indexOf(pick)][1])) : 0;
+        lastLoop = { keys: new Set(pick.map((k) => k.join())), n: pick.length, f0: faceKey(f0), way: Math.max(0, way) };
+        sel = { kind: 'face', items: pick };
+        noteEdit(`loop: ${pick.length} faces${tries.length > 1 ? ' (L again: the other way round)' : ''}`);
+      } else return noteEdit('L selects the loop: put the cross on a face (3) or near a line (2)');
+      redraw();
+    };
+    const loopMesh = (mesh, ring, n, slide) => {
+      const P = mesh.positions.map((q) => [...q]);
+      const ts = Array.from({ length: n }, (_, k) => (k + 1) / (n + 1) + slide);
+      const on = new Map();
+      const at = (A, B, k) => {
+        if (k === 0) return A;
+        if (k === n + 1) return B;
+        const key = `${A}_${B}_${k}`;
+        if (!on.has(key)) (P.push(P[A].map((c, j) => c + (P[B][j] - c) * ts[k - 1])), on.set(key, P.length - 1));
+        return on.get(key);
+      };
+      const byFace = new Map(ring.map((r) => [r.fi, r]));
+      const faces = [];
+      const cuts = [];
+      mesh.faces.forEach((f, fi) => {
+        const r = byFace.get(fi);
+        if (!r) return faces.push(f);
+        const { v, ...rest } = f;
+        for (let j = 0; j <= n; j++) {
+          const m0 = at(r.A, r.B, j);
+          const m1 = at(r.A, r.B, j + 1);
+          const n0 = at(r.A2, r.B2, j);
+          const n1 = at(r.A2, r.B2, j + 1);
+          faces.push({ ...rest, v: r.flip ? [m1, m0, n0, n1] : [m0, m1, n1, n0] });
+          if (j > 0) cuts.push([m0, n0].sort((x, y) => x - y));
+        }
+      });
+      return { mesh: { ...mesh, positions: P, faces }, cuts };
+    };
+    // Ctrl+B: bevel the selected lines (Blender's): each becomes a strip of the given width and number of segments, the corners are filled.
+    // The pointer sets the width, the wheel or the arrows the segments.
+    const startBevel = () => {
+      if (!cursorItem(['edge'])) return noteEdit('Ctrl+B bevels lines: put the cross near a line, or select lines (2)');
+      const P = editing.mesh.positions;
+      const lines = sel.items.filter(([a, b]) => a < P.length && b < P.length);
+      const c = lines.reduce((t, [a, b]) => t.map((v, k) => v + (P[a][k] + P[b][k]) / (2 * lines.length)), [0, 0, 0]);
+      startXf('bevel', { ids: [...new Set(lines.flat())], c, wire0: (editing.wire ?? []).map((w) => [...w]) });
+      if (xf) ((xf.lines = lines), (xf.segments = 1), xfUpdate());
+    };
+    const bevelSegments = (d) => {
+      if (xf?.kind !== 'bevel') return false;
+      xf.segments = Math.min(16, Math.max(1, xf.segments + d));
+      xfUpdate();
+      return true;
+    };
+    stage.addEventListener('wheel', (e) => {
+      e.preventDefault(); // (and a trackpad pinch, which comes as a wheel with Ctrl, does not zoom the page)
+      if (xf?.kind === 'bevel') return bevelSegments(e.deltaY < 0 ? 1 : -1);
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+      if (drive()) return; // (the car takes the wheel on the window, below)
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return orbitPointer(e.deltaX * unit * 0.005); // sideways: round the point under the cursor
+      const step = e.deltaY * unit;
+      zoomGoal = Math.min(30, Math.max(0.25, zoomGoal * Math.exp(-step * (e.ctrlKey ? 0.01 : 0.0015))));
+      redraw();
+    }, { passive: false });
+    // the sideways wheel: the whole view turns round the vertical line through the point under the cursor (like A / D round a
+    // target, but no target is needed); that point stays under the cursor. Over empty space it turns round the middle of the view.
+    const orbitPointer = (a) => {
+      if (ui.view.frozen || !a) return;
+      travel = null;
+      const pivot = hit?.point ?? fit.center;
+      const cs = Math.cos(a);
+      const sn = Math.sin(a);
+      const dx = fit.center[0] - pivot[0];
+      const dz = fit.center[2] - pivot[2];
+      fit.center = [pivot[0] + dx * cs - dz * sn, fit.center[1], pivot[2] + dx * sn + dz * cs];
+      yaw += a;
+      redraw();
+    };
+    const resetZoom = () => {
+      zoomGoal = 1;
+      redraw();
+    };
+    // the line Ctrl+R cuts across: the one nearest the cursor, on the face under the cross when there is one (a line that has a
+    // four-sided face, so a ring runs across it); off the object the nearest line on the screen; else a selected line (2)
+    const loopLine = () => {
+      const m = editing.mesh;
+      const P = m.positions;
+      if (hit && owner(hit.face) === editing && gcam && panelPointer) {
+        const f = m.faces[hit.face - owners.find((o) => o.obj === editing).start];
+        let best = null;
+        let bestD = Infinity;
+        for (let k = 0; f && k < f.v.length; k++) {
+          const a = f.v[k], b = f.v[(k + 1) % f.v.length];
+          if (!loopRing(m, a, b)) continue;
+          const pa = project(gcam, P[a]);
+          const pb = project(gcam, P[b]);
+          const dx = pb.x - pa.x;
+          const dy = pb.y - pa.y;
+          const t = Math.max(0, Math.min(1, ((panelPointer.x - pa.x) * dx + (panelPointer.y - pa.y) * dy) / (dx * dx + dy * dy || 1)));
+          const d = Math.hypot(panelPointer.x - (pa.x + dx * t), panelPointer.y - (pa.y + dy * t));
+          if (d < bestD) ((bestD = d), (best = [a, b]));
+        }
+        if (best) return best;
+      }
+      const near = findEdge(Infinity);
+      if (near && loopRing(m, near[0], near[1])) return near;
+      return sel.kind === 'edge' && sel.items.length ? sel.items[0] : null;
+    };
+    const loopCut = () => {
+      const [a0, b0] = loopLine() ?? [];
+      if (a0 === undefined) return noteEdit('Ctrl+R cuts a loop: put the cross near a line of four-sided faces');
+      const ring = loopRing(editing.mesh, a0, b0);
+      if (!ring) return noteEdit('Ctrl+R: that line has no four-sided face');
+      const P = editing.mesh.positions;
+      const d = vsub(P[b0], P[a0]);
+      const len = Math.hypot(...d) || 1;
+      startXf('loop', { ids: [a0], c: P[a0].map((q, i) => (q + P[b0][i]) / 2), loop: { ring, dir: d.map((q) => q / len), len } });
+    };
+    // ---- Pose mode (J). A figure is moved by the skeleton the engine reads off its shape (humanoidRig): nothing is stored in the
+    // model, so a figure edited here, or loaded from anywhere, can be posed. While the mode is on the pose is only a picture (the
+    // objects carry the moved meshes, nothing is written); Enter keeps it (one write per object, one undo step), J / Esc puts the
+    // figure back as it was.
+    let poseHintTimer = 0;
+    const hintPose = (text) => {
+      poseHint = text;
+      clearTimeout(poseHintTimer);
+      if (text) poseHintTimer = setTimeout(() => ((poseHint = ''), showBar()), 5000);
+      showBar();
+    };
+    const POSE_KEYS = { 1: 'bind', 2: 'tpose', 3: 'wave', 4: 'sit', 5: 'phone' };
+    // the body and what it wears: the other objects that lie inside its box (hair, a hat, glasses)
+    const figureOf = (body) => {
+      const boxOf = (m) => {
+        const lo = [Infinity, Infinity, Infinity];
+        const hi = [-Infinity, -Infinity, -Infinity];
+        for (const q of m.positions) q.forEach((c, i) => ((lo[i] = Math.min(lo[i], c)), (hi[i] = Math.max(hi[i], c))));
+        return { lo, hi };
+      };
+      const b = boxOf(body.mesh);
+      const pad = 0.12 * (b.hi[1] - b.lo[1]);
+      const worn = allObjects().filter((o) => {
+        if (o.id === body.id || !o.mesh.positions.length || o.inst) return false;
+        const w = boxOf(o.mesh);
+        return [0, 1, 2].every((i) => w.lo[i] >= b.lo[i] - pad && w.hi[i] <= b.hi[i] + pad);
+      });
+      return [body, ...worn];
+    };
+    const showPose = (pose) => {
+      const p = posing;
+      p.pose = pose;
+      const bent = (p.bent = p.turn ? mc.compose.turnedPose(pose, p.turn) : pose); // (a turned modular character: the pose seen from it)
+      p.lift = poseLift(p.bind, p.rig, bent); // the feet stay on the floor the figure stands on
+      p.bones = boneMatrices(p.rig, bent, { move: [0, p.lift, 0] });
+      p.joints = posedJoints(p.rig, bent, { move: [0, p.lift, 0] });
+      p.objs = p.objs.map((o) => live(o) ?? o); // a db snapshot hands out new instances
+      if (skinned()) {
+        // the GPU bends the figure: the objects keep their bind meshes, nothing is rebuilt
+        if (p.objs.some((o, i) => o.mesh !== p.bind[i])) (p.objs.forEach((o, i) => (o.mesh = p.bind[i])), rebuild());
+        else if (p.skinScene !== placedVer) rebuild();
+        p.skinScene = placedVer;
+      } else {
+        p.objs.forEach((o, i) => (o.mesh = posedMesh(i)));
+        p.skinScene = -1;
+        rebuild();
+      }
+      redraw();
+    };
+    // the CPU's bent meshes (the SVG view, and what Enter keeps)
+    const posedMesh = (i) => {
+      const p = posing;
+      if (p.cpu?.pose !== p.bent) p.cpu = { pose: p.bent, meshes: posed(p.bind, p.rig, p.bent, { move: [0, p.lift, 0] }) };
+      return p.cpu.meshes[i];
+    };
+    const poseTick = (now) => {
+      const p = posing;
+      if (!p?.anim) return;
+      if (!ui.view.frozen) {
+        const run = p.anim === 'run';
+        p.phase = (p.phase + (now - p.last) / (run ? 700 : 1100)) % 1;
+        showPose(walkPose(p.phase, run ? { run: true, stride: 0.9 } : {}));
+      }
+      p.last = now;
+      requestAnimationFrame(poseTick);
+    };
+    const enterPose = () => {
+      if (posing) return;
+      if (editing || xf) return hintPose('J poses a figure: leave edit mode (Q) first');
+      const body = pointedObject();
+      if (!body) return hintPose('J poses a figure: put the cross on it, or target it (T), first');
+      let objs, rig, turn = 0;
+      if (body.modular) {
+        // a modular character (the character panel): the library's skeleton for its body, its members as the meshes
+        if (!mc) {
+          hintPose('J: loading the modular character library…');
+          return void mcReady().then(() => enterPose()).catch((e) => hintPose(`J: ${e.message}`));
+        }
+        const members = charMembers(body.modular.name);
+        if (!members.every((o) => o.inst)) return hintPose('J: this character was posed or edited since it was made: apply it in the character panel (char) first, then J');
+        try {
+          const fr = charFrame(members);
+          const sc = mc.compose.characterScene(mc.lib, body.modular.spec, { at: fr.at, yaw: fr.yaw, scale: fr.scale });
+          objs = sc.objects.map((o) => members.find((m) => m.inst.key === o.proto));
+          if (objs.some((o) => !o) || objs.length !== members.length) throw new Error('its parts do not match its selection');
+          ({ turn, ...rig } = mc.compose.characterRig(mc.lib, sc));
+        } catch (err) {
+          return hintPose(`J: ${String(err?.message ?? err)}`);
+        }
+      } else {
+        objs = figureOf(body);
+        try {
+          rig = humanoidRig(objs.map((o) => o.mesh));
+        } catch (err) {
+          return hintPose(`J: ${String(err?.message ?? err)}`);
+        }
+      }
+      posing = { turn, objs, ids: new Set(objs.map((o) => o.id)), bind: objs.map((o) => o.mesh), rig, name: 'bind', pose: HUMANOID_POSES.bind ?? {}, lift: 0, bones: null, cpu: null, skinScene: -1, anim: null, phase: 0, last: 0, joints: rig.joints.map((j) => j.at) };
+      document.body.classList.add('posing');
+      showPose(posing.pose);
+      hintPose('');
+      redraw();
+    };
+    const leavePose = (keep) => {
+      const p = posing;
+      if (!p) return;
+      const objs = p.objs.map((o) => live(o) ?? o);
+      const final = keep ? objs.map((_, i) => posedMesh(i)) : p.bind;
+      posing = null;
+      objs.forEach((o, i) => (o.mesh = p.bind[i]));
+      if (keep && final.some((m, i) => m !== p.bind[i])) {
+        asOneStep(() =>
+          objs.forEach((o, i) => {
+            change(o, final[i]);
+            history.push(() => has(o) && change(o, p.bind[i]));
+          }),
+        );
+      } else rebuild();
+      document.body.classList.remove('posing');
+      hintPose('');
+      redraw();
+    };
+    const poseKey = (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return false;
+      const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+      const p = posing;
+      const done = () => (e.preventDefault(), true);
+      if (POSE_KEYS[k]) {
+        if (!e.repeat) {
+          p.anim = null;
+          p.name = POSE_KEYS[k];
+          showPose(HUMANOID_POSES[p.name]);
+          showBar();
+        }
+        return done();
+      }
+      if (k === '6' || k === '7') {
+        if (!e.repeat) {
+          const want = k === '6' ? 'walk' : 'run';
+          const going = Boolean(p.anim);
+          p.name = `${want}, standing still`;
+          p.anim = p.anim === want ? null : want; // again: stand still in that step
+          p.last = performance.now();
+          if (p.anim && !going) requestAnimationFrame(poseTick);
+          showBar();
+        }
+        return done();
+      }
+      if (k === 'Enter') return leavePose(true), done();
+      if (k === 'Escape' || k === 'j') return leavePose(false), done();
+      // what would change the figure under the pose waits until the mode is left
+      if (['q', 'u', 'Backspace', 'g', 'x', 'Delete', 'm', 'o', 'v', 'h'].includes(k)) {
+        if (!e.repeat) hintPose('pose mode: ⏎ keeps the pose, J or Esc leaves it, then that key works again');
+        return done();
+      }
+      return false;
+    };
+    // a point turned about y by `yaw` and scaled by `s` (round the origin)
+    const yawTurn = (p, yaw, s = 1) => [s * (p[0] * Math.cos(yaw) + p[2] * Math.sin(yaw)), s * p[1], s * (-p[0] * Math.sin(yaw) + p[2] * Math.cos(yaw))];
+
+    // ---- the character panel: modular characters (src/modular-characters/: library.json + compose.mjs). A character is a
+    // selection: one module per part slot (body, head, face, hair, accessory, top, bottom, shoes) and one colour set per colour
+    // slot (skin, hair colour, outfit). Placed, it is a GROUP of INSTANCES of the library's prototypes: one object per module,
+    // grouped under the character's name, so a crowd shares a few meshes. G / R / S / G G keep them instances (fitInst) and a
+    // save writes them as prototypes. Every member carries `modular`: { spec, name } (saved too), read back by edit selected.
+    const charPanelEl = document.getElementById('charPanel');
+    const charViewEl = document.getElementById('charView');
+    const charNoteEl = document.getElementById('charNote');
+    const charControls = document.getElementById('charControls');
+    const MC_BASE = './src/modular-characters/';
+    const MC_LIB_KEY = 'spider-modular-characters';
+    const MC_GROUPS = [['figure', [['body', 'body'], ['head', 'head'], ['face', 'face']]], ['hair', [['hair', 'style'], ['hairColor', 'colour'], ['accessory', 'extra']]], ['clothes', [['top', 'top'], ['bottom', 'bottom'], ['shoes', 'shoes'], ['outfit', 'colours']]], ['skin', [['skin', 'skin']]]];
+    let mc = null; // { lib, compose } once loaded
+    let mcLoad = null;
+    let charSpec = null;
+    const charView = { yaw: -0.4, pitch: 0.08, drag: null };
+    let charTarget = null; // the placed character being edited (its group name)
+    const charNote = (t) => (charNoteEl.textContent = t);
+    const mcReady = () =>
+      (mcLoad ??= Promise.all([import(MC_BASE + 'compose.mjs'), fetch(MC_BASE + 'library.json').then((r) => (r.ok ? r.json() : Promise.reject(Error(`library.json: HTTP ${r.status}`))))])
+        .then(([compose, lib]) => {
+          mc = { compose, lib };
+          charSpec ??= { ...lib.defaults };
+          return mc;
+        })
+        .catch((e) => {
+          mcLoad = null;
+          throw e;
+        }));
+    // the library's materials go into the palette when missing (a palette edit restyles every character made of them)
+    const mcMats = () => {
+      let added = false;
+      for (const m of mc.lib.palette) {
+        if (materials.some((x) => x.name === m.name)) continue;
+        materials.push({ ...m });
+        saveMaterial(materials[materials.length - 1]);
+        added = true;
+      }
+      if (added) syncPalette();
+    };
+    const mcBuild = () => {
+      const { lib } = mc;
+      charControls.innerHTML = MC_GROUPS.map(([title, slots]) => `<div class="cgroup"><b>${title}</b>${slots.map(([key, label]) => `<span class="lab">${label}</span><select data-key="${key}">${lib.options[key].map((o) => `<option value="${o.id}">${o.label ?? o.id}</option>`).join('')}</select>`).join('')}</div>`).join('');
+    };
+    const charToControls = () => {
+      for (const sel of charControls.querySelectorAll('select[data-key]')) sel.value = charSpec[sel.dataset.key];
+    };
+    // the selection as one mesh (the preview), standing at the origin
+    const mcMesh = (spec, place = {}) => {
+      const sc = mc.compose.characterScene(mc.lib, spec, place);
+      return { sc, mesh: merge(...sc.objects.map((o) => instantiate(sc.prototypes[o.proto].lods[0], placement(o)))) };
+    };
+    const charGl = { canvas: document.createElement('canvas'), gl: null, tried: false };
+    const charGlReady = () => {
+      if (!charGl.tried) {
+        charGl.tried = true;
+        createGl(charGl.canvas).then((g) => ((charGl.gl = g), charShow())).catch(() => {});
+      }
+      return charGl.gl;
+    };
+    const charShow = () => {
+      if (charPanelEl.hidden || !mc || !charSpec) return;
+      let mesh;
+      try {
+        mesh = mcMesh(charSpec).mesh;
+      } catch (e) {
+        return charNote(e.message);
+      }
+      const H = mc.lib.reference.height;
+      const size = Math.round(Math.max(200, Math.min(charViewEl.clientWidth || 380, charViewEl.clientHeight || 340)));
+      const view = orbitView({ yaw: charView.yaw, pitch: charView.pitch });
+      const charFit = { center: [0, H * 0.5, 0], radius: H * 0.52 };
+      const g = charGlReady();
+      if (g) {
+        g.render(mesh, view, { size, palette: paletteMap, studio: true, background: [0.106, 0.11, 0.09], fit: charFit });
+        charGl.canvas.style.width = charGl.canvas.style.height = `${size}px`;
+        if (charGl.canvas.parentNode !== charViewEl) charViewEl.replaceChildren(charGl.canvas);
+      } else charViewEl.innerHTML = renderView(mesh, view, { palette: paletteMap, points: false, occlude: true, stroke: 'none', background: '#1b1c17', size, fit: charFit });
+      const target = charTarget && charMembers(charTarget).length;
+      document.getElementById('charApply').disabled = !target;
+      document.getElementById('charApply').textContent = target ? `apply to ${charTarget}` : 'apply to selected';
+    };
+    const charChoose = (spec) => {
+      charSpec = mc.compose.selectionOf(mc.lib, spec);
+      charToControls();
+      charShow();
+    };
+    charControls.addEventListener('input', (e) => {
+      const k = e.target.dataset.key;
+      if (k && mc) charChoose({ ...charSpec, [k]: e.target.value });
+    });
+    // random: every slot at random, humans with human parts and robots with robot parts (the library's options name them robot-…)
+    document.getElementById('charRandom').addEventListener('click', () => {
+      if (!mc) return;
+      charChoose(mc.compose.randomSelection(mc.lib));
+      charNameEl.value = '';
+    });
+    document.getElementById('charDesigner').addEventListener('click', () => window.open(MC_BASE, '_blank', 'noopener'));
+    charViewEl.addEventListener('pointerdown', (e) => ((charView.drag = { x: e.clientX, y: e.clientY, yaw: charView.yaw, pitch: charView.pitch }), charViewEl.setPointerCapture(e.pointerId)));
+    charViewEl.addEventListener('pointermove', (e) => {
+      const d = charView.drag;
+      if (!d) return;
+      charView.yaw = d.yaw - (e.clientX - d.x) * 0.012;
+      charView.pitch = Math.max(-0.6, Math.min(1.2, d.pitch + (e.clientY - d.y) * 0.008));
+      charShow();
+    });
+    charViewEl.addEventListener('pointerup', () => (charView.drag = null));
+    // the library: named selections in this browser
+    const charLib = () => {
+      try {
+        return JSON.parse(localStorage.getItem(MC_LIB_KEY) ?? '{}') ?? {};
+      } catch {
+        return {};
+      }
+    };
+    const charLibEl = document.getElementById('charLib');
+    const charLibShow = () => {
+      const lib = charLib();
+      charLibEl.replaceChildren(Object.assign(document.createElement('option'), { value: '', textContent: Object.keys(lib).length ? 'open saved…' : 'none saved yet' }), ...Object.keys(lib).sort().map((n) => Object.assign(document.createElement('option'), { value: n, textContent: n })));
+    };
+    const charNameEl = document.getElementById('charName');
+    document.getElementById('charSave').addEventListener('click', () => {
+      if (!charSpec) return;
+      const name = charNameEl.value.trim() || `character-${shortId()}`;
+      const lib = charLib();
+      lib[name] = { spec: charSpec };
+      try {
+        localStorage.setItem(MC_LIB_KEY, JSON.stringify(lib));
+        charNameEl.value = name;
+        charNote(`saved “${name}”`);
+      } catch (err) {
+        charNote(`could not save: ${err.message}`);
+      }
+      charLibShow();
+    });
+    charLibEl.addEventListener('change', () => {
+      const rec = charLib()[charLibEl.value];
+      if (!rec?.spec || !mc) return;
+      try {
+        charChoose(rec.spec);
+        charNameEl.value = charLibEl.value;
+        charNote(`opened “${charLibEl.value}”`);
+      } catch (e) {
+        charNote(e.message);
+      }
+      charLibEl.value = '';
+    });
+    document.getElementById('charForget').addEventListener('click', () => {
+      const lib = charLib();
+      const name = charNameEl.value.trim();
+      if (!(name in lib)) return charNote('type the name of a saved character to forget it');
+      delete lib[name];
+      localStorage.setItem(MC_LIB_KEY, JSON.stringify(lib));
+      charLibShow();
+      charNote(`forgot “${name}”`);
+    });
+    // the members of a placed character (its group); the frame (foot, yaw, size) of a placed character, from its body instance
+    const charMembers = (group) => allObjects().filter((o) => o.modular && o.group === group);
+    const charFrame = (members) => {
+      const i = members.find((o) => o.inst)?.inst;
+      if (i) return { at: [...i.at], yaw: i.rot?.[1] ?? 0, scale: i.scale };
+      return { at: baseCentre(merge(...members.map((o) => o.mesh))), yaw: 0, scale: 1 };
+    };
+    // the objects of a character: one instance per module, grouped under `group` (no undo step of its own: in asOneStep)
+    const mcCreate = (spec, group, frame) => {
+      mcMats();
+      const sc = mc.compose.characterScene(mc.lib, spec, { at: frame.at.map((v) => +v.toFixed(5)), yaw: +frame.yaw.toFixed(5), scale: frame.scale });
+      return sc.objects.map((o) => {
+        const made = create(`${group}.${o.name.split('/')[1]}`, instantiate(sc.prototypes[o.proto].lods[0], placement(o)));
+        Object.assign(live(made) ?? made, { group, modular: { spec: sc.metadata.modularCharacter.spec, name: group }, inst: { ...o, key: o.proto, proto: sc.prototypes[o.proto], level: 0 } });
+        return live(made) ?? made;
+      });
+    };
+    const charGroupName = () => {
+      const base = (charNameEl.value.trim() || 'character').replace(/\s+/g, '-').toLowerCase();
+      return `${base}-${shortId()}`;
+    };
+    // place: a new character at the cross (on the surface under it), facing the eye; one undo step
+    const placeCharacter = (spec = charSpec, at = null, yaw = null, name = null) => {
+      let foot = at;
+      if (!foot) {
+        foot = hit ? [...hit.point] : null;
+        if (!foot && cam?.at) {
+          const { origin, dir } = ray(cam, cam.at.x, cam.at.y);
+          foot = origin.map((c, i) => c + dir[i] * orbitDist(fit.radius) * 0.6);
+        }
+        foot ??= [...fit.center];
+      }
+      const eye = eyeNow();
+      const face = yaw ?? Math.atan2(eye[0] - foot[0], eye[2] - foot[2]);
+      const group = name ?? charGroupName();
+      const members = asOneStep(() => mcCreate(mc.compose.selectionOf(mc.lib, spec), group, { at: foot, yaw: face, scale: 1 }));
+      redraw();
+      charTarget = group;
+      charShow();
+      return { group, members };
+    };
+    // place: in an empty scene it stands at the origin; otherwise it floats in place mode (as G G), a click stands it on a surface,
+    // Enter keeps it, Esc takes it away
+    document.getElementById('charPlace').addEventListener('click', () => {
+      if (!mc || !charSpec) return;
+      const empty = !allObjects().some((x) => x.pickable !== false && !x.skyLine);
+      const { group, members } = placeCharacter(charSpec, empty ? [0, 0, 0] : null);
+      if (empty || !gcam) return charNote(`placed ${group} at 0, 0, 0 (${members.length} instances) · U takes it back`);
+      const g = groupObj(members);
+      const foot = baseCentre(g.mesh);
+      startPlace(g, { foot, n: [0, 1, 0], dist: Math.max(0.05, Math.hypot(...vsub(foot, gcam.eye))), created: true });
+      document.activeElement?.blur?.(); // the keys (Enter, Esc, G R S) go to the view, not the place button
+      charNote(`${group} floats under the pointer: click a surface to stand it there, Enter keeps it, Esc takes it away`);
+    });
+    // edit a placed one: its selection into the panel; apply: that character is rebuilt in place (one undo step)
+    const charEditPlaced = (o = pointedObject()) => {
+      if (!o?.modular) return charNote('put the cross on a placed character (or target it, T), then edit');
+      charTarget = o.modular.name;
+      try {
+        charChoose(o.modular.spec);
+      } catch (e) {
+        return charNote(e.message);
+      }
+      charNameEl.value = charTarget.replace(/-[a-z0-9]{4}$/, '');
+      charNote(`editing ${charTarget}: change it, then apply`);
+    };
+    document.getElementById('charPick').addEventListener('click', () => charEditPlaced());
+    const charApplyTo = (group, spec = charSpec) => {
+      const old = charMembers(group);
+      if (!old.length) return false;
+      const frame = charFrame(old);
+      asOneStep(() => {
+        for (const o of old) {
+          erase(o);
+          history.push(() => has(o) || restore(o));
+        }
+        mcCreate(mc.compose.selectionOf(mc.lib, spec), group, frame);
+      });
+      redraw();
+      return true;
+    };
+    document.getElementById('charApply').addEventListener('click', () => {
+      if (charTarget && charApplyTo(charTarget)) charNote(`${charTarget} changed · U takes it back`);
+    });
+    const openCharacters = () => {
+      openSide(charPanelEl);
+      if (charPanelEl.hidden) return;
+      charLibShow();
+      charNote(mc ? '' : 'loading the modular character library…');
+      mcReady()
+        .then(() => {
+          if (!charControls.children.length) mcBuild();
+          mcMats();
+          const o = pointedObject();
+          if (o?.modular && o.modular.name !== charTarget) charEditPlaced(o);
+          else charNote('');
+          charToControls();
+          requestAnimationFrame(charShow);
+        })
+        .catch((e) => charNote(`no modular character library here (${e.message})`));
+    };
+    document.getElementById('charBtn').addEventListener('click', openCharacters);
+    document.getElementById('charClose').addEventListener('click', () => closeSide());
+    // G outside edit mode: grab the target (T) or the object under the cross, whole. Ctrl+D: a copy (a new model, not an instance) that is
+    // grabbed at once.
+    const grabObject = (o, copied = false) => {
+      if (!o) return;
+      startXf('grab', { obj: o, ids: o.mesh.positions.map((_, i) => i), c: undefined });
+      if (copied) barNote = 'copy · ' + barNote;
+      showBar();
+    };
+    // ---- Place mode (gg on an object, gg in the store, Ctrl+D while placing). The model first FLOATS in front of the eye with its foot
+    // on the pointer's ray (the pointer sees through it); a click STICKS it to the surface under the pointer: its foot goes there and
+    // its up turns to the normal, and as the pointer moves it slides over the surfaces, following them (round a ball too); another click
+    // unsticks it, it floats again and a new target can be chosen. G R S (X Y Z, a number) work all along, R turning round its foot.
+    // Esc takes back the last step (the last click or G R S switch; with none left it puts the model back, a new one goes);
+    // Enter keeps it (one undo step); Ctrl+D keeps it and carries on with a floating copy.
+    let placing = null; // { obj, orig, created, steps, foot, n, phase: 'float' | 'stick', dist, name, rest }
+    let lastG = null; // the last G outside edit mode: { t, id, point, normal } (two quickly: place mode)
+    const placeIds = (o) => new Set(o.members ? o.members.map((m) => m.id) : [o.id]);
+    const placeRest = (o) => {
+      const ids = placeIds(o);
+      return { positions: scene.positions, faces: scene.faces.filter((_, i) => !ids.has(owner(i)?.id)) };
+    };
+    // the model being placed takes this mesh (a group: spread back to its members)
+    const setPlaced = (pl, mesh) => {
+      pl.obj.mesh = mesh;
+      if (pl.obj.members) {
+        let at = 0;
+        pl.obj.members = pl.obj.members.map((m) => {
+          const o = live(m) ?? m;
+          const n = o.mesh.positions.length;
+          o.mesh = { ...o.mesh, positions: mesh.positions.slice(at, at + n) };
+          at += n;
+          return o;
+        });
+      }
+      rebuild();
+    };
+    // the point at distance d along the pointer's ray (the middle of the view while the pointer is elsewhere)
+    const rayPoint = (d) => {
+      if (!gcam) return null;
+      const p = panelPointer ?? { x: gcam.size / 2, y: gcam.size / 2 };
+      const r = ray(gcam, p.x, p.y);
+      return r.origin.map((c, i) => c + r.dir[i] * d);
+    };
+    // (re)start the operation in progress from the model as it is now
+    const placeRun = (kind = 'grab') => {
+      const pl = placing;
+      if (pl.obj.members) pl.obj = groupObj(pl.obj.members.map((m) => live(m) ?? m)); // (a fresh stand-in from the members as they are)
+      const o = pl.obj.members ? pl.obj : live(pl.obj) ?? pl.obj;
+      pl.obj = o;
+      xf = null;
+      startXf(kind, { obj: o, ids: o.mesh.positions.map((_, i) => i), c: pl.foot, orig: pl.orig, place: pl, axisVec: kind === 'rotate' ? pl.n : null, group: o.members, groupOrig: pl.groupOrig });
+      if (xf) xfUpdate();
+    };
+    const startPlace = (o, { foot, n, dist, created = false, name }) => {
+      if (!o) return;
+      if (xf) xfCancel();
+      placing = { obj: o, orig: o.mesh, groupOrig: o.members ? new Map(o.members.map((m) => [m.id, m.mesh])) : null, ids: placeIds(o), created, steps: [], foot, n, phase: 'float', dist, name: name ?? o.name.replace(/-[a-z0-9]{4}$/, ''), rest: placeRest(o) };
+      placeRun('grab');
+    };
+    // where gg grabbed it: the foot is the point of the bounding box opposite the grabbed point (through the box along the axis
+    // nearest the surface normal there), the up points from the foot to the grabbed side
+    const footOf = (mesh, point, normal) => {
+      const lo = [0, 1, 2].map((a) => Math.min(...mesh.positions.map((q) => q[a])));
+      const hi = [0, 1, 2].map((a) => Math.max(...mesh.positions.map((q) => q[a])));
+      const k = [0, 1, 2].reduce((m, a) => (Math.abs(normal[a]) > Math.abs(normal[m]) ? a : m), 0);
+      const sgn = normal[k] >= 0 ? 1 : -1;
+      const foot = [...point];
+      foot[k] = sgn > 0 ? lo[k] : hi[k];
+      const n = [0, 0, 0];
+      n[k] = sgn;
+      return { foot, n };
+    };
+    const placeGrabbed = (o, point, normal) => {
+      const { foot, n } = footOf(o.mesh, point, normal);
+      startPlace(o, { foot, n, dist: Math.max(0.05, Math.hypot(...vsub(point, gcam.eye))) });
+    };
+    // the state the operation in progress leaves behind (where the foot went, which way is up now)
+    const placeCarry = () => {
+      const x = xf;
+      const pl = placing;
+      pl.steps.push({ mesh: x.mesh0, foot: pl.foot, n: pl.n, phase: pl.phase, dist: pl.dist, kind: x.kind });
+      if (x.kind === 'grab' && x.delta) pl.foot = vadd(x.c, x.delta);
+      if (x.kind === 'grab' && x.turnN && pl.phase === 'stick') pl.n = x.turnN;
+    };
+    const placeStep = (k) => {
+      if (!placing || !xf) return;
+      placeCarry();
+      placeRun(k === 'g' ? 'grab' : k === 'r' ? 'rotate' : 'scale');
+    };
+    // a click: G R S in progress -> taken, back to the slide; sliding -> floats / sticks
+    const placeClick = () => {
+      if (!placing || !xf) return;
+      const kind = xf.kind;
+      placeCarry();
+      if (kind === 'grab') {
+        placing.phase = placing.phase === 'float' ? 'stick' : 'float';
+        if (placing.phase === 'float') placing.dist = Math.max(0.05, Math.hypot(...vsub(placing.foot, gcam.eye)));
+      }
+      placeRun('grab');
+    };
+    // Esc: the last step back; none left: the model goes back where it was (a new one goes away)
+    const placeUndo = () => {
+      const pl = placing;
+      if (!pl || !xf) return;
+      const s = pl.steps.pop();
+      if (s) {
+        xf = null;
+        if (!pl.obj.members) pl.obj = live(pl.obj) ?? pl.obj;
+        setPlaced(pl, s.mesh);
+        Object.assign(pl, { foot: s.foot, n: s.n, phase: s.phase, dist: s.dist });
+        return placeRun(s.kind === 'grab' ? 'grab' : s.kind);
+      }
+      xfCancel();
+      placing = null;
+      if (pl.created) {
+        for (const o of pl.obj.members ?? [pl.obj]) {
+          erase(o);
+          history.pop(); // (its create step)
+        }
+      }
+      noteEdit('placing cancelled');
+      redraw();
+    };
+    // Enter: kept as it is (one undo step)
+    const placeDone = () => {
+      if (!placing || !xf) return;
+      const pl = placing;
+      xf.orig = pl.orig;
+      xf.changed = true;
+      placing = null;
+      xfConfirm();
+      return pl;
+    };
+    // Ctrl+D: kept, and a copy of it floats on
+    const placeCopy = () => {
+      if (!placing || !xf) return;
+      placeCarry();
+      const pl = placeDone();
+      const copyOf = (src) => {
+        const m = src.mesh;
+        const c = create(`${src.name.replace(/-[a-z0-9]{4}$/, '')}-${shortId()}`, { ...m, positions: m.positions.map((q) => [...q]), faces: m.faces.map((f) => ({ ...f, v: [...f.v] })) });
+        if (src.inst || src.asset || src.group) Object.assign(live(c) ?? c, { ...(src.inst ? { inst: { ...src.inst } } : {}), ...(src.asset ? { asset: src.asset } : {}) }); // (an imported model's copy: the same prototype, the same source)
+        return c;
+      };
+      let copy;
+      if (pl.obj.members) {
+        const copies = pl.obj.members.map((m) => copyOf(live(m) ?? m));
+        picked = copies.map((c) => c.id);
+        copy = groupObj(copies);
+      } else copy = copyOf(live(pl.obj) ?? pl.obj);
+      startPlace(copy, { foot: pl.foot, n: pl.n, dist: Math.max(0.05, Math.hypot(...vsub(pl.foot, gcam.eye))), created: true, name: pl.name });
+    };
+    // a model chosen in the store with gg (its foot at the origin, up +y): a copy floats in the build
+    const placeBrush = (b) => {
+      useBrush(b);
+      const dist = Math.max(0.5, Math.hypot(...vsub(fit.center, gcam?.eye ?? [0, 0, 5])) * 0.6);
+      const at = rayPoint(dist) ?? [...fit.center];
+      const copy = create(`${b.name}-${shortId()}`, shifted(b.mesh, at));
+      startPlace(copy, { foot: at, n: [0, 1, 0], dist, created: true, name: b.name });
+    };
+    // the shortest turn that takes the unit vector a to b (about a x b); half a turn when they point opposite ways
+    const turnBetween = (a, b) => {
+      const k = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+      const sn = Math.hypot(...k);
+      const cs = vdot(a, b);
+      if (sn < 1e-9) {
+        if (cs > 0) return (v) => v;
+        const p = Math.abs(a[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+        const q = vsub(p, a.map((c) => c * vdot(p, a)));
+        const ql = Math.hypot(...q);
+        const u = q.map((c) => c / ql);
+        return (v) => vsub(u.map((c) => 2 * c * vdot(u, v)), v); // half a turn about u
+      }
+      const u = k.map((c) => c / sn);
+      return (v) => {
+        const cr = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        const d = vdot(u, v) * (1 - cs);
+        return v.map((c, i) => c * cs + cr[i] * sn + u[i] * d);
+      };
+    };
+    const pointedObject = () => lockedObject() ?? hitObj() ?? null;
+    // O: the selection, the target or the object under the cross is no longer aimed at (pickable: false) or is again; the pointer
+    // sees through it, so you can work inside it (a clear block of water or jelly). Shift+O makes every object aimable again.
+    const togglePickable = (all = false) => {
+      const list = all ? allObjects().filter((o) => o.pickable === false) : pickedObjs().length ? pickedObjs() : [lockedObject() ?? hitObj()].filter(Boolean);
+      if (!list.length) return sceneNote(all ? 'every object can be aimed at' : 'O: nothing under the cross, no target, no selection');
+      const off = all ? false : list.some((o) => o.pickable !== false);
+      const was = list.map((o) => [o, o.pickable]);
+      const set = (o, v) => {
+        const x = live(o) ?? o;
+        if (v === false) x.pickable = false;
+        else delete x.pickable;
+        if (x.host && col) save(x, () => col.doc(x.id).set(docOf(x)));
+      };
+      for (const o of list) set(o, off ? false : true);
+      history.push(() => {
+        for (const [o, v] of was) set(o, v);
+        pickCache = { scene: null };
+        redraw();
+      });
+      pickCache = { scene: null };
+      sceneNote(off ? `${list.length === 1 ? hudText(list[0].name ?? list[0].id) : `${list.length} objects`}: not aimed at (O again, or Shift+O for all)` : `${list.length} object${list.length > 1 ? 's' : ''} can be aimed at again`);
+      redraw();
+    };
+    const duplicate = () => {
+      const src = editing ?? pointedObject();
+      if (!src) return;
+      if (editing) leaveEdit();
+      const m = src.mesh;
+      const copy = create(`${src.name.replace(/-[a-z0-9]{4}$/, '')}-${shortId()}`, { ...m, positions: m.positions.map((q) => [...q]), faces: m.faces.map((f) => ({ ...f, v: [...f.v] })) });
+      if (src.wire?.length) change(copy, copy.mesh, structuredClone(src.wire));
+      if (src.text !== undefined) Object.assign(live(copy) ?? copy, { text: src.text, textFrame: structuredClone(src.textFrame) }); // a copy of a text model is a text model
+      grabObject(copy, true);
+    };
+    // Shift+X in edit mode with something selected deletes just that: a point takes the faces and lines that use it, a line the faces on
+    // it (and the line itself), a face only itself. Nothing selected: it is the object under the cross that goes.
+    const deleteSelection = () => {
+      const orig = editing.mesh;
+      const wire0 = editing.wire ?? [];
+      const hasVert = (f, set) => f.v.some((v) => set.has(v));
+      let faces = orig.faces;
+      let wire = wire0;
+      let gone = new Set();
+      if (sel.kind === 'vertex') {
+        gone = new Set(sel.items);
+        faces = faces.filter((f) => !hasVert(f, gone));
+        wire = wire.filter(([a, b]) => !gone.has(a) && !gone.has(b));
+      } else if (sel.kind === 'edge') {
+        const has2 = (f, a, b) => f.v.includes(a) && f.v.includes(b) && f.v.some((v, i) => (v === a && f.v[(i + 1) % f.v.length] === b) || (v === b && f.v[(i + 1) % f.v.length] === a));
+        faces = faces.filter((f) => !sel.items.some(([a, b]) => has2(f, a, b)));
+        wire = wire.filter(([x, y]) => !sel.items.some(([a, b]) => (x === a && y === b) || (x === b && y === a)));
+      } else {
+        const keys = new Set(sel.items.map((k) => k.join()));
+        faces = faces.filter((f) => !keys.has(faceKey(f).join()));
+      }
+      const map = [];
+      const positions = [];
+      orig.positions.forEach((q, i) => (gone.has(i) ? map.push(-1) : (map.push(positions.length), positions.push(q))));
+      const mesh = { ...orig, positions, faces: faces.map((f) => ({ ...f, v: f.v.map((v) => map[v]) })) };
+      const wires = wire.map(([a, b]) => [map[a], map[b]]);
+      const n = orig.faces.length - faces.length;
+      sel = emptySel();
+      commit(mesh, wires);
+      noteEdit(`deleted ${gone.size ? `${gone.size} point${gone.size === 1 ? '' : 's'}, ` : ''}${n} face${n === 1 ? '' : 's'}`);
+      redraw();
+    };
+    // the keys of edit mode that are not modes (a few of them are fly keys outside it: those need Shift here)
+    // T in edit mode: text. With a face selected, a new model stands out of that face (the face's lower left corner, height and
+    // direction say where the first letter goes and how big it is; the active material). On a text model: fix the words.
+    const textBox = document.getElementById('textBox');
+    let textJob = null;
+    const askText = (job) => {
+      textJob = job;
+      textBox.placeholder = job.lathe ? 'segments: 4 or more (Enter again = 7)' : 'text (Enter: make it, Esc: cancel)';
+      textBox.value = job.text;
+      textBox.hidden = false;
+      textBox.focus();
+      textBox.select();
+    };
+    const closeText = () => {
+      textJob = null;
+      textBox.hidden = true;
+      textBox.blur();
+    };
+    const startText = () => {
+      const o = editing;
+      if (!o) return;
+      if (o.text !== undefined) return askText({ fix: o, text: o.text });
+      if (!cursorItem(['face'])) return noteEdit('T: put the cross on a face: it sets where the text starts and how big it is');
+      askText({ frame: faceFrame(o.mesh, faceAt(sel.items[0])), text: '' });
+    };
+    const putText = () => {
+      const job = textJob;
+      const text = textBox.value.trim();
+      closeText();
+      if (job?.lathe) {
+        const n = text === '' ? 7 : Number(text);
+        if (!Number.isInteger(n) || n < 4) return noteEdit('lathe: the segments are a whole number, 4 or more (Enter on its own = 7)'), askText({ lathe: true, text: '' });
+        return void buildLathe(n);
+      }
+      if (!job || !text) return;
+      const m = materials[ui.paint.current];
+      if (job.fix) {
+        const o = live(job.fix) ?? job.fix;
+        const before = { mesh: o.mesh, text: o.text };
+        change(o, textMesh(text, o.textFrame, { mat: m.name, color: m.color }));
+        o.text = text;
+        history.push(() => has(o) && (change(o, before.mesh), (o.text = before.text)));
+      } else {
+        const made = create(`text-${shortId()}`, textMesh(text, job.frame, { mat: m.name, color: m.color }));
+        Object.assign(live(made) ?? made, { text, textFrame: job.frame });
+      }
+      redraw();
+    };
+    // Y (and /text) outside edit mode: text where you look. Over a face the first letter starts at the cross, on that face
+    // and in its direction (the side you see); over empty space the text stands in front of the camera, facing it, a
+    // standard distance along the cursor's ray. The letters are TEXT_PX screen pixels high where they are made (whatever
+    // the zoom or the scene's size). The same text model as T in edit mode (a double click fixes the words).
+    const TEXT_PX = 28;
+    const textFrameHere = () => {
+      if (!cam) return null;
+      const cr = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+      const unit = (a) => { const l = Math.hypot(...a) || 1; return a.map((c) => c / l); };
+      const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      const at = cam.at ?? { x: innerWidth / 2, y: innerHeight / 2 };
+      const { origin, dir } = ray(cam, at.x, at.y);
+      // the angle TEXT_PX pixels make on screen there: the letter height is that angle times the distance
+      const px = Math.acos(Math.min(1, dot(dir, ray(cam, at.x, at.y - TEXT_PX).dir)));
+      if (hit && scene.faces?.[hit.face] && !aim) {
+        const ff = faceFrame(scene, hit.face);
+        const back = dot(ff.normal, dir) > 0; // (seen from behind: the text goes on the side you see)
+        const normal = back ? ff.normal.map((c) => -c) : ff.normal;
+        const dist = Math.hypot(...hit.point.map((c, i) => c - origin[i]));
+        // a floor or a ceiling: the letters stand up away from you (the view's direction laid on the face), so they read
+        const along = dir.map((c, i) => c - normal[i] * dot(dir, normal));
+        const up = Math.abs(normal[1]) > 0.9 && Math.hypot(...along) > 1e-3 ? unit(along) : ff.up;
+        return { origin: [...hit.point], right: unit(cr(up, normal)), up, normal, height: Math.max(1e-4, px * dist) };
+      }
+      const d = orbitDist(fit.radius) * 0.5;
+      const normal = dir.map((c) => -c); // facing the eye
+      let up = cam.u.map((c, i) => c - normal[i] * dot(cam.u, normal));
+      up = unit(Math.hypot(...up) < 1e-6 ? [0, 1, 0] : up);
+      return { origin: origin.map((c, i) => c + dir[i] * d), right: unit(cr(up, normal)), up, normal, height: Math.max(1e-4, px * d) };
+    };
+    const startTextHere = (words = '') => {
+      if (editing) return startText();
+      const frame = textFrameHere();
+      if (!frame) return;
+      if (words.trim()) {
+        askText({ frame, text: words });
+        return putText();
+      }
+      askText({ frame, text: '' });
+    };
+    textBox.addEventListener('keydown', (e) => {
+      e.stopPropagation(); // typing words is not a command
+      if (e.key === 'Enter') putText();
+      else if (e.key === 'Escape') closeText();
+    });
+    const editKey = (e) => {
+      if (editing && selecting && e.key === 'Escape') {
+        e.preventDefault();
+        endSelect(null);
+        return true;
+      }
+      if (editing && !xf && !e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'b' || e.key === 'B')) {
+        // B in edit mode: a box (B B: a lasso) round points, lines or faces, whichever 1 2 3 is on
+        e.preventDefault();
+        if (e.repeat) return true;
+        if (!['vertex', 'edge', 'face'].includes(ui.edit.mode)) ((ui.edit.mode = 'face'), (sel = emptySel()), showBar()); // (before 1 2 3: faces)
+        startSelect();
+        return true;
+      }
+      if (editing && mirrorWait && !xf && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        // after M: an optional - (the copy goes to the minus side), then the axis
+        const k = e.key.toLowerCase();
+        e.preventDefault();
+        if (e.key === '-') {
+          mirrorWait.neg = !mirrorWait.neg;
+          noteEdit(`mirror ${mirrorWait.neg ? '−' : '+'}: X, Y or Z · Esc`);
+          return true;
+        }
+        const neg = mirrorWait.neg;
+        mirrorWait = null;
+        if (k === 'x' || k === 'y' || k === 'z') startMirror('xyz'.indexOf(k), neg);
+        else noteEdit('');
+        return true;
+      }
+      if (editing && !xf && !e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'm' || e.key === 'M')) {
+        e.preventDefault();
+        if (e.repeat) return true;
+        if (!(sel.items.length && ['vertex', 'edge', 'face'].includes(sel.kind)) && !cursorItem(['face'])) return (noteEdit('M mirrors: put the cross on a face, or select points, lines or faces (1 2 3)'), true);
+        mirrorWait = { neg: false };
+        noteEdit('mirror: X, Y or Z (- first: to the minus side) · Esc');
+        return true;
+      }
+      if (xf?.place && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'd') {
+        e.preventDefault(); // (not the browser's bookmark)
+        if (!e.repeat) placeCopy();
+        return true;
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !xf && e.code === 'KeyN') {
+        e.preventDefault(); // (on a Mac Option+N types a ˜)
+        if (!e.repeat) flipNormals();
+        return true;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && !xf && e.key.toLowerCase() === 'r') {
+        e.preventDefault(); // Ctrl+R would reload the page
+        if (!e.repeat) loopCut();
+        return true;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && !xf && e.key.toLowerCase() === 'b') {
+        e.preventDefault(); // Ctrl+B is the browser's bookmarks bar
+        if (!e.repeat) startBevel();
+        return true;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && !xf && e.key.toLowerCase() === 'e') {
+        e.preventDefault(); // Ctrl+E is the browser's search bar
+        if (!e.repeat) extrude(true);
+        return true;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return false;
+      if (xf) {
+        e.preventDefault();
+        if (e.repeat && e.key !== 'Backspace') return true;
+        const k = e.key.toLowerCase();
+        if (xf.place && e.key === 'Escape') placeUndo();
+        else if (xf.place && e.key === 'Enter') placeDone();
+        else if (e.key === 'Escape') xfCancel();
+        else if (e.key === 'Enter') xfConfirm();
+        else if (xf.place && (k === 'g' || k === 'r' || k === 's')) placeStep(k);
+        else if (k === 'g' && !xf.place && xf.kind === 'grab' && lastG && performance.now() - lastG.t < 450 && xf.obj.id === lastG.id) {
+          // gg: the grab becomes place mode (in the store: the model goes to the build to be placed there); a group is placed as one
+          const o = xf.obj.members ? groupObj(xf.obj.members) : xf.obj;
+          const g = lastG;
+          lastG = null;
+          xfCancel();
+          if (EMBED && !o.members) {
+            const { foot, n } = footOf(o.mesh, g.point, g.normal);
+            const turn = turnBetween(n, [0, 1, 0]);
+            const mesh = { ...o.mesh, positions: o.mesh.positions.map((q) => turn(vsub(q, foot))) };
+            parent.postMessage({ type: 'brush-place', name: o.name.replace(/-[a-z0-9]{4}$/, ''), mesh }, location.origin);
+            noteEdit(`${o.name}: place it in the build`);
+          } else placeGrabbed(o, g.point, g.normal);
+        }
+        else if (e.key === 'ArrowUp' || e.key === 'PageUp') bevelSegments(1);
+        else if (e.key === 'ArrowDown' || e.key === 'PageDown') bevelSegments(-1);
+        else if (k === 'x' || k === 'y' || k === 'z') ((xf.lock = xf.lock === k ? null : k), xfUpdate());
+        else if (/^[0-9.]$/.test(e.key)) ((xf.typed += e.key), xfUpdate());
+        else if (e.key === '-') ((xf.typed = xf.typed.startsWith('-') ? xf.typed.slice(1) : `-${xf.typed}`), xfUpdate());
+        else if (e.key === 'Backspace') ((xf.typed = xf.typed.slice(0, -1)), xfUpdate());
+        return true;
+      }
+      if (e.shiftKey) return false; // Shift+W A S D R F fly
+      const k = e.key.toLowerCase();
+      if (k === 'a') {
+        e.preventDefault();
+        if (e.repeat) return true;
+        const t = performance.now();
+        if (t - lastA < 400) ((sel = emptySel()), (lastA = 0), redraw()); // A A: nothing selected
+        else ((lastA = t), selectAll());
+        return true;
+      }
+      if (k === 'l') {
+        e.preventDefault();
+        if (!e.repeat) selectLoop();
+        return true;
+      }
+      if (k === 't') {
+        e.preventDefault();
+        if (!e.repeat) startText();
+        return true;
+      }
+      if (k === 'g' || k === 's' || k === 'e') {
+        e.preventDefault();
+        if (e.repeat) return true;
+        if (!cursorItem(['vertex', 'edge', 'face'])) return (noteEdit('put the cross on the object, or select with 1 (points), 2 (lines) or 3 (faces)'), true);
+        if (k === 'e') extrude(false);
+        else startXf(k === 'g' ? 'grab' : 'scale');
+        return true;
+      }
+      if (k === 'r') {
+        e.preventDefault();
+        if (e.repeat) return true;
+        if (!cursorItem(['vertex', 'edge', 'face'])) return (noteEdit('put the cross on the object, or select with 1 (points), 2 (lines) or 3 (faces)'), true);
+        startRotate();
+        return true;
+      }
+      if (k === 'f') {
+        e.preventDefault();
+        if (e.repeat) return true;
+        fill();
+        return true;
+      }
+      if ('wd'.includes(k) && k.length === 1) return true; // fly only with Shift while editing
+      return false;
+    };
+    let last = null; // drag origin
+    // Drag and drop from the store: Alt+press an object in the store and drag it over the build (the pointer keeps going there),
+    // let go to put a copy down under the pointer. Esc cancels. The build gets the model and the pointer position as messages.
+    let carry = null;
+    let lastCtrlPaint = 0;
+    let carryFrozen = false;
+    const carryTell = (type, e) => parent.postMessage({ type, x: e.clientX, y: e.clientY, ...(type === 'drag-start' ? { name: carry.name, mesh: carry.mesh } : {}) }, location.origin);
+    let clearOnUp = null;
+    stage.addEventListener('pointerdown', (e) => {
+      clearOnUp = null;
+      pointer = { x: e.clientX, y: e.clientY };
+      // a finger (a pen) has no hover: what is under it (the hit, the point / line / face to pick) is found now, with a frame
+      if (e.pointerType !== 'mouse' && editing && !xf && !xrState.session) draw();
+      if (selecting) {
+        e.preventDefault();
+        selecting.pts = [{ x: e.clientX, y: e.clientY }];
+        selecting.add = e.shiftKey;
+        stage.setPointerCapture(e.pointerId);
+        return drawSelect();
+      }
+      if (xf?.place) {
+        // placing: a click on a surface sticks / unsticks it (or takes G R S), the right button takes the last step back; a press on
+        // empty space (nothing to stick to) turns the view as always
+        e.preventDefault();
+        if (e.button === 2) return placeUndo();
+        const q = toPanel(e);
+        const empty = xf.kind === 'grab' && gcam && !pick(xf.place.rest, gcam, q.x, q.y);
+        if (!empty) return placeClick();
+        last = { x: e.clientX, y: e.clientY };
+        stage.setPointerCapture(e.pointerId);
+        stage.classList.add('drag');
+        return;
+      }
+      if (xf) {
+        // a grab / scale is under way: the left button confirms it, the right one cancels it
+        e.preventDefault();
+        return e.button === 2 ? xfCancel() : xfConfirm();
+      }
+      if (e.ctrlKey || e.metaKey || (shiftOn && !editing)) {
+        // Ctrl (Cmd on a Mac) + press paints the face, it never starts a rotation; twice quickly paints the whole model (counted here:
+        // on a Mac Ctrl+click is a right click and sends no dblclick)
+        const t = performance.now();
+        if (t - lastCtrlPaint < 450) {
+          lastCtrlPaint = 0;
+          return paintModel();
+        }
+        lastCtrlPaint = t;
+        return paintFace();
+      }
+      if (editing && ui.edit.mode === 'draw' && e.button === 0 && !e.shiftKey && !shiftOn) {
+        // the sketch (5): a press on the object starts a line, it follows the pointer (finger) and ends where it is let go; the
+        // chain goes on from there (a press near its end continues it). A click (a tap) without a drag is a V: a point of the chain.
+        const q = sawHere()?.p;
+        if (q) {
+          e.preventDefault();
+          stage.setPointerCapture(e.pointerId);
+          const near = sketchFrom && gcam && (() => {
+            const a = project(gcam, sketchFrom);
+            const b = panelPointer ?? a;
+            return Math.hypot(a.x - b.x, a.y - b.y) < 24;
+          })();
+          sketchDrag = { id: e.pointerId, x: e.clientX, y: e.clientY, before: sketchFrom };
+          if (!near) sketchFrom = q;
+          redraw();
+          return;
+        }
+      }
+      if (editing && ['vertex', 'edge', 'face'].includes(ui.edit.mode)) {
+        // selecting (1 points, 2 lines, 3 faces): a click picks one, Shift+click adds it or takes it away
+        const add = e.shiftKey || shiftOn;
+        const item = ui.edit.mode === 'vertex' ? (snapV >= 0 ? snapV : null) : ui.edit.mode === 'edge' ? (snapE ? [...snapE].sort((a, b) => a - b) : null) : snapF >= 0 && editing.mesh.faces[snapF] ? faceKey(editing.mesh.faces[snapF]) : null;
+        if (item !== null) toggleSel(ui.edit.mode, item, add);
+        else if (!add) clearOnUp = { x: e.clientX, y: e.clientY }; // an empty press may start an orbit: the selection goes only when the pointer did not travel
+        redraw();
+      }
+      if (picking) {
+        pickMaterial();
+        armPick(false);
+        return;
+      }
+      const grab = nearAxis(e);
+      if (grab) {
+        const dx = grab.b.x - grab.a.x;
+        const dy = grab.b.y - grab.a.y;
+        const len = Math.hypot(dx, dy) || 1;
+        const q = toPanel(e);
+        // the pointer may sit anywhere along the arrow: measure from where it was grabbed
+        const t0 = ((q.x - grab.a.x) * dx + (q.y - grab.a.y) * dy) / (len * len);
+        const target = gizmo;
+        gdrag = { obj: target, verts: null, axis: grab.h.axis, from: { x: grab.a.x + dx * t0, y: grab.a.y + dy * t0 }, mesh0: target.mesh, dir: grab.h.dir, unit: { x: dx / len, y: dy / len }, perUnit: len / grab.h.L, d: 0 };
+        stage.setPointerCapture(e.pointerId);
+        return;
+      }
+      last = { x: e.clientX, y: e.clientY };
+      stage.setPointerCapture(e.pointerId);
+      stage.classList.add('drag');
+      redraw();
+    });
+    stage.addEventListener('pointermove', (e) => {
+      pointer = { x: e.clientX, y: e.clientY };
+      scrubWant = e.altKey && (e.ctrlKey || e.metaKey) && paintArmed(); // Alt+Ctrl with the palette open (or the HUD): the faces the pointer passes are painted
+      if (carry) return carryTell('drag-move', e);
+      if (selecting?.pts.length) {
+        if (selecting.kind === 'box') selecting.pts[1] = { x: e.clientX, y: e.clientY };
+        else selecting.pts.push({ x: e.clientX, y: e.clientY });
+        return drawSelect();
+      }
+      if (xf && !(xf.place && last)) return xfUpdate(); // (placing and dragging on empty space: the view turns, the model waits)
+      if (gdrag) return dragGizmo(e);
+      if (!last) {
+        const g = nearAxis(e);
+        gHover = g ? g.h.axis : null;
+        stage.style.cursor = g ? 'grab' : '';
+        return redraw();
+      }
+      turn((e.clientX - last.x) * 0.008, (e.clientY - last.y) * 0.008);
+      last = { x: e.clientX, y: e.clientY };
+    });
+    const carryEnd = (e, drop) => {
+      if (!carry) return false;
+      carry = null;
+      if (!carryFrozen && ui.view.frozen) toggleFreeze();
+      stage.classList.remove('drag');
+      parent.postMessage({ type: drop ? 'drag-end' : 'drag-cancel', x: e.clientX, y: e.clientY }, location.origin);
+      return true;
+    };
+    stage.addEventListener('pointerup', (e) => carryEnd(e, true));
+    stage.addEventListener('pointercancel', (e) => carryEnd(e, false));
+    window.addEventListener('keydown', (e) => e.key === 'Escape' && carryEnd({ clientX: 0, clientY: 0 }, false));
+    let sketchDrag = null; // { id, x, y, before }: a line of the sketch being dragged (5)
+    const release = (e) => {
+      if (sketchDrag && e?.pointerId === sketchDrag.id) {
+        const d = sketchDrag;
+        sketchDrag = null;
+        if (e.type === 'pointerup' && editing && ui.edit.mode === 'draw') {
+          pointer = { x: e.clientX, y: e.clientY };
+          if (e.pointerType !== 'mouse') draw(); // (a finger: what is under it now)
+          if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < 6) sketchFrom = d.before; // a click: as V
+          sketch(); // the line to here (or, after a click, the point)
+        } else sketchFrom = d.before;
+        stage.classList.remove('drag');
+        return;
+      }
+      if (selecting?.pts.length) return endSelect({ add: selecting.add || e.shiftKey });
+      if (clearOnUp && e?.type === 'pointerup' && Math.hypot(e.clientX - clearOnUp.x, e.clientY - clearOnUp.y) < 5 && editing) {
+        sel = emptySel();
+        redraw();
+      }
+      clearOnUp = null;
+      dropGizmo();
+      last = null;
+      stage.classList.remove('drag');
+    };
+    stage.addEventListener('pointerup', release);
+    stage.addEventListener('pointercancel', release);
+    stage.addEventListener('pointerleave', (e) => {
+      if (last || e.pointerType === 'touch') return; // a finger leaves the screen: the cross stays where it was
+      pointer = null;
+      redraw();
+    });
+    stage.addEventListener('dblclick', (e) => {
+      if (e.ctrlKey || e.metaKey || (shiftOn && !editing)) return; // (Ctrl + double click is counted in pointerdown)
+      const t = !editing && !xf ? pointedObject() : null;
+      if (t?.text !== undefined) return askText({ fix: t, text: t.text }); // a double click on a text model: change its words
+      if (space()) return travelTo(); // in a star map the whole-scene framing would throw the ship light years away: target instead
+      reset();
+    });
+    stage.addEventListener('contextmenu', (e) => {
+      if (!editing && !e.ctrlKey) return;
+      e.preventDefault(); // a right click cancels a grab / scale; Ctrl+click (a Mac right click) paints
+      if (xf) xfCancel();
+    });
+
+    const moves = {
+      ArrowLeft: [-STEP, 0],
+      ArrowRight: [STEP, 0],
+      ArrowUp: [0, -STEP],
+      ArrowDown: [0, STEP],
+    };
+    // [ / ő: roll left, ] / ú: roll right (the starship), while held
+    const rollOf = (e) => (e.code === 'BracketLeft' || e.key === '[' || e.key === 'ő' || e.key === 'Ő' ? -1 : e.code === 'BracketRight' || e.key === ']' || e.key === 'ú' || e.key === 'Ú' ? 1 : 0);
+    window.addEventListener('keyup', (e) => {
+      const k = rollOf(e);
+      if (k) rollKeys.delete(k);
+    });
+    window.addEventListener('blur', () => rollKeys.clear());
+    const FLY_KEYS = { w: ['f', 1], s: ['f', -1], d: ['r', 1], a: ['r', -1], r: ['u', 1], f: ['u', -1] };
+    // a click on a button hands the keyboard back to the view (a keyboard activation keeps the focus)
+    document.addEventListener('click', (e) => {
+      if (e.detail > 0 && e.target instanceof HTMLButtonElement) e.target.blur();
+    });
+    // ---- Keys are data. ACTIONS is what the program can do; KEYMAP says which key does it (one table, so a mode or a user
+    // setting can swap it: `bindKey('q', 'scene')`, or `KEYMAP` replaced as a whole). The console buttons call the actions directly,
+    // so they keep working whatever the keys are. `once`: a held key does not repeat; `plain`: not with Ctrl / Cmd / Alt.
+    const ACTIONS = {
+      help: { run: () => toggleHelp(), once: true },
+      zen: { run: () => toggleZen(), once: true, plain: true },
+      isolate: { run: () => isolate(), once: true },
+      palette: { run: () => togglePalette(), once: true },
+      scene: { run: () => toggleStore(), once: true },
+      view: { run: () => toggleMode() },
+      pick: { run: () => pickMaterial(), once: true },
+      filmic: { run: () => toggleFilmic(), once: true },
+      smooth: { run: () => toggleSmooth(), once: true },
+      studio: { run: () => toggleStudio(), once: true },
+      light: { run: () => turnLight() },
+      target: { run: () => travelTo(), once: true },
+      gizmo: { run: () => toggleGizmo(), once: true },
+      clean: { run: () => (ui.view.edges = !ui.view.edges) },
+      undo: { run: () => undo() },
+      delete: { run: () => remove() },
+      pose: { run: () => enterPose(), once: true, plain: true },
+      pickable: { run: (e) => togglePickable(e?.shiftKey), once: true, plain: true },
+      orbit: { run: () => toggleOrbit(), once: true, plain: true },
+      find: { run: () => openFind(), once: true, plain: true },
+    };
+    const KEYMAP = { '?': 'help', z: 'zen', '/': 'isolate', p: 'palette', 7: 'scene', 9: 'view', i: 'pick', c: 'filmic', n: 'smooth', k: 'studio', l: 'light', t: 'target', o: 'pickable', 0: 'orbit', 'ö': 'orbit', h: 'gizmo', e: 'clean', u: 'undo', Backspace: 'undo', j: 'pose', Enter: 'find' };
+    const bindKey = (key, action) => (action ? (KEYMAP[key] = action) : delete KEYMAP[key]);
+
+    // ---- Games (format '3draft-game', examples/*.game.json): a universe scene loaded as usual (the starship flies through it)
+    // and a ship scene (the bridge) that is not added to the scene: it is drawn on its own canvas (#bridge) over the universe
+    // every frame, from the player's eye in the ship's own frame (metres), so the universe is always behind it and the open window
+    // shows it. Two modes, switched with C (the game's key map) or the button: 'ship' = the player at the helm, the usual
+    // starship flight (the bridge looks straight ahead), 'walk' = first person on the bridge (W A S D, Shift runs, a drag looks
+    // round); the ship keeps its heading and its motion (asShip) and the universe is seen through the player's eyes.
+    const bridgeCanvas = document.getElementById('bridge');
+    const gameBtn = document.getElementById('gameBtn');
+    let bridgeGl = null;
+    let gameLoading = false;
+    // the floor and the obstacles of the ship, from its faces, on a 10 cm grid: a face no higher than a step (above the floor)
+    // is floor; one that reaches between a step and head height blocks its cells
+    const shipGrid = (mesh, { step = 0.35, head = 1.8 } = {}) => {
+      const C = 0.1;
+      const P = mesh.positions;
+      let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+      for (const q of P) ((x0 = Math.min(x0, q[0])), (x1 = Math.max(x1, q[0])), (z0 = Math.min(z0, q[2])), (z1 = Math.max(z1, q[2])));
+      const W = Math.ceil((x1 - x0) / C) + 1, H = Math.ceil((z1 - z0) / C) + 1;
+      const floor = new Float32Array(W * H).fill(-Infinity), block = new Uint8Array(W * H);
+      for (const f of mesh.faces) {
+        let lo = Infinity, hi = -Infinity, a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;
+        for (const i of f.v) {
+          const q = P[i];
+          lo = Math.min(lo, q[1]); hi = Math.max(hi, q[1]);
+          a0 = Math.min(a0, q[0]); a1 = Math.max(a1, q[0]); b0 = Math.min(b0, q[2]); b1 = Math.max(b1, q[2]);
+        }
+        const flat = hi - lo < 0.05 && hi <= step;
+        if (!flat && !(hi > step && lo < head)) continue;
+        for (let i = Math.floor((a0 - x0) / C); i <= Math.floor((a1 - x0) / C); i++)
+          for (let j = Math.floor((b0 - z0) / C); j <= Math.floor((b1 - z0) / C); j++) {
+            const k = j * W + i;
+            if (flat) floor[k] = Math.max(floor[k], hi);
+            else block[k] = 1;
+          }
+      }
+      const cell = (x, z) => {
+        const i = Math.floor((x - x0) / C), j = Math.floor((z - z0) / C);
+        return i < 0 || j < 0 || i >= W || j >= H ? -1 : j * W + i;
+      };
+      return {
+        floorAt: (x, z) => { const k = cell(x, z); return k < 0 ? -Infinity : floor[k]; },
+        // free for a body of radius r standing at x, z
+        free: (x, z, r) => {
+          for (let dx = -r; dx <= r + 1e-9; dx += C) for (let dz = -r; dz <= r + 1e-9; dz += C) {
+            if (dx * dx + dz * dz > r * r + 1e-9) continue;
+            const k = cell(x + dx, z + dz);
+            if (k < 0 || block[k] || floor[k] === -Infinity) return false;
+          }
+          return true;
+        },
+      };
+    };
+    const gamePalette = (list) => Object.fromEntries([...(list ?? [])].map(({ name, ...m }) => [name, m]));
+    const loadGame = (name) =>
+      withLoader(name, async () => {
+        const doc = await readJson(await fetch(await modelUrl(`game:${name}`)));
+        if (doc?.format !== '3draft-game') throw new Error(`${name}: not a 3draft-game file`);
+        const shipData = await sceneOf(doc.ship.scene);
+        endGame();
+        gameLoading = true;
+        try {
+          startScene = null;
+          await loadScene(await sceneOf(doc.universe.scene), true);
+        } finally {
+          gameLoading = false;
+        }
+        // (a ship made of prototypes, like the LARK-4: each instance placed from its finest level)
+        const protos = shipData.prototypes ?? {};
+        const objs = (shipData.objects ?? [])
+          .map((o) => (o.proto && protos[o.proto] ? { ...o, mesh: instantiate(protos[o.proto].lods[0], placement(o)) } : o))
+          .filter((o) => o.mesh?.positions && !(doc.ship.hide ?? []).includes(o.name));
+        const mesh = merge(...objs.map((o) => o.mesh));
+        const helm = { eye: [0, 1.7, 0], yaw: 0, pitch: 0, ...doc.ship.helm };
+        const walk = { eyeHeight: 1.7, speed: 1.5, run: 3, radius: 0.25, step: 0.35, ...doc.ship.walk };
+        bridgeGl ??= await createGl(bridgeCanvas);
+        game = {
+          name, doc, mesh, palette: gamePalette(shipData.palette), grid: shipGrid(mesh, { step: walk.step }), helm, walk,
+          // the ship's objects as they are (ship coordinates, metres): the VR workshop works on them in flight (the cabin)
+          cabin: objs.map((o, i) => ({ id: `cab-${i}`, name: o.name, mesh: o.mesh })), cabinVer: 0, cabinMeshVer: 0,
+          mode: 'ship', pos: [helm.eye[0], helm.eye[2]], eyeY: helm.eye[1], look: { yaw: 0, pitch: 0 }, ship: null, keys: new Set(), last: 0,
+          keymap: Object.entries(doc.keys ?? { c: 'helm' }).map(([k, a]) => [k, KEYMAP[k]]),
+        };
+        for (const [k, a] of Object.entries(doc.keys ?? { c: 'helm' })) bindKey(k, a);
+        gameBtn.hidden = false;
+        if (ui.render.mode !== 'gpu') setMode('gpu');
+        setGameMode(doc.start?.mode === 'walk' ? 'walk' : 'ship');
+        sceneNote(`${doc.title ?? name}: C switches between the helm and walking on the bridge`);
+      });
+    // leave the game (another scene is opened): the keys it took go back, the bridge goes away
+    const endGame = () => {
+      if (!game) return;
+      if (game.mode === 'walk') setGameMode('ship');
+      for (const [k, old] of game.keymap) bindKey(k, old);
+      game = null;
+      gameBtn.hidden = true;
+      bridgeCanvas.hidden = true;
+      redraw();
+    };
+    const setGameMode = (m) => {
+      const g = game;
+      if (!g || m === g.mode && g.ship) return;
+      if (m === 'walk') {
+        if (locked) letGo(); // (the target's orbit would turn the view; the ship keeps its course)
+        g.ship = { yaw, pitch, roll };
+        g.look = { yaw: 0, pitch: 0 };
+        g.pos = [g.helm.eye[0], g.helm.eye[2]];
+        g.eyeY = g.helm.eye[1];
+      } else if (g.ship) {
+        // back at the helm: the view is the ship's heading again
+        ({ yaw, pitch, roll } = g.ship);
+      }
+      g.mode = m;
+      g.keys.clear();
+      if (m === 'ship') g.ship = null;
+      gameBtn.textContent = m === 'walk' ? 'walk → helm · C' : 'helm → walk · C';
+      gameBtn.classList.toggle('red', m === 'walk');
+      redraw();
+    };
+    ACTIONS.helm = { run: () => setGameMode(game?.mode === 'walk' ? 'ship' : 'walk'), once: true, plain: true };
+    gameBtn.addEventListener('click', () => ACTIONS.helm.run());
+    // while walking the view is the ship's heading turned by the player's look; the ship's own motion (stepFly) runs with its
+    // heading, and whatever it turns (a braking program) turns the ship, the look staying the same relative to it
+    const asShip = (fn) => {
+      const g = game;
+      if (!g || g.mode !== 'walk' || !g.ship) return fn();
+      g.look = { yaw: yaw - g.ship.yaw, pitch: Math.max(-1.3, Math.min(1.3, pitch - g.ship.pitch)) };
+      ({ yaw, pitch, roll } = g.ship);
+      try {
+        fn();
+      } finally {
+        g.ship = { yaw, pitch, roll };
+        yaw = g.ship.yaw + g.look.yaw;
+        pitch = g.ship.pitch + g.look.pitch;
+      }
+    };
+    const WALK_KEYS = { KeyW: 'f', ArrowUp: 'f', KeyS: 'b', ArrowDown: 'b', KeyA: 'l', ArrowLeft: 'l', KeyD: 'r', ArrowRight: 'r', ShiftLeft: 'run', ShiftRight: 'run' };
+    const walkKey = (down) => (e) => {
+      if (game?.mode !== 'walk' || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) return;
+      const k = WALK_KEYS[e.code];
+      const ship = ['KeyR', 'KeyF', 'Space', 'KeyQ', 'KeyE'].includes(e.code); // (the ship's keys do nothing while walking)
+      if (!k && !ship) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (k) (down ? game.keys.add(k) : game.keys.delete(k), redraw());
+    };
+    window.addEventListener('keydown', walkKey(true), true);
+    window.addEventListener('keyup', walkKey(false), true);
+    window.addEventListener('blur', () => game?.keys.clear());
+    // one step of the walk: along the look's heading, sliding along what blocks it; the eye follows the floor (the dais)
+    const gameStep = (now) => {
+      const g = game;
+      if (!g) return;
+      const dt = Math.min(0.1, g.last ? (now - g.last) / 1000 : 0);
+      g.last = now;
+      if (g.mode !== 'walk' || !g.keys.size) return;
+      const f = (g.keys.has('f') ? 1 : 0) - (g.keys.has('b') ? 1 : 0), r = (g.keys.has('r') ? 1 : 0) - (g.keys.has('l') ? 1 : 0);
+      if (!f && !r) return;
+      const ly = yaw - g.ship.yaw;
+      const sp = (g.keys.has('run') ? g.walk.run : g.walk.speed) * dt / Math.hypot(f, r);
+      const dx = (Math.sin(ly) * f + Math.cos(ly) * r) * sp, dz = (-Math.cos(ly) * f + Math.sin(ly) * r) * sp;
+      const here = g.grid.floorAt(g.pos[0], g.pos[1]);
+      const ok = (x, z) => g.grid.free(x, z, g.walk.radius) && g.grid.floorAt(x, z) <= here + g.walk.step;
+      const [x, z] = g.pos;
+      if (ok(x + dx, z + dz)) g.pos = [x + dx, z + dz];
+      else if (ok(x + dx, z)) g.pos = [x + dx, z];
+      else if (ok(x, z + dz)) g.pos = [x, z + dz];
+      const fl = g.grid.floorAt(g.pos[0], g.pos[1]);
+      g.eyeY = (Number.isFinite(fl) ? fl : 0) + g.walk.eyeHeight;
+      redraw();
+    };
+    // ---- Mechanics: groups and joints (src/joints.ts). A group (o.group, a name) moves as one: G on any of them takes them all
+    // (as a B selection). Ctrl+G groups the B selection (named group-1, group-2, …; the AI can name them over MCP), Ctrl+Shift+G
+    // ungroups the selection's groups (or the pointed one's). Joints come from a scene (the MCP connect tool): a holder (a) carries
+    // what it holds (b) rigidly: glue both ways, pivot / hinge / rail one way; a held part moves only as its joint allows: G on it
+    // turns a hinge (round its line) or a pivot (round the view's axis through it, X Y Z lock a world axis), or slides a rail, inside
+    // the limits; a click or Enter keeps it (one U step), Esc takes it back. A spring's held part is not carried: each frame it is
+    // pulled towards the rest length (springStep, damped), and the spring object is stretched between the ends.
+    const jointsOut = () =>
+      joints
+        .map((j) => {
+          const a = allObjects().find((o) => o.id === j.a), b = allObjects().find((o) => o.id === j.b);
+          if (!a || !b) return null;
+          const sp = j.spring && allObjects().find((o) => o.id === j.spring.object);
+          return { ...j, a: a.name, b: b.name, ...(j.spring ? { spring: { ...j.spring, object: sp?.name ?? j.spring.object } } : {}) };
+        })
+        .filter(Boolean);
+    const linkedNow = () => allObjects().map((o) => ({ name: o.id, group: o.group }));
+    const liveJoints = () => joints.filter((j) => has({ id: j.a }) && has({ id: j.b }));
+    // the objects that move with these when they are moved freely (their groups, what is glued to them, what they hold)
+    const withCarried = (objs) => {
+      if (!objs.length) return objs;
+      const js = liveJoints();
+      if (!js.length && !objs.some((o) => o.group)) return objs;
+      const ids = carriedBy(objs.map((o) => o.id), linkedNow(), js);
+      return ids.map((id) => allObjects().find((o) => o.id === id)).filter(Boolean);
+    };
+    let groupCount = 0;
+    const setGroup = (list, g) => {
+      const before = list.map((o) => [o, o.group]);
+      history.push(() => before.forEach(([o, was]) => { const x = live(o); if (x) { if (was) x.group = was; else delete x.group; if (x.host) save(x, () => col.doc(x.id).set(docOf(x))); } }));
+      for (const o of list) {
+        const x = live(o) ?? o;
+        if (g) x.group = g;
+        else delete x.group;
+        if (x.host) save(x, () => col.doc(x.id).set(docOf(x)));
+      }
+    };
+    const groupNow = () => {
+      const list = pickedObjs();
+      if (list.length < 2) return sceneNote('Ctrl+G: select at least two objects with B first');
+      const used = new Set(allObjects().map((o) => o.group).filter(Boolean));
+      let g;
+      do g = `group-${++groupCount}`; while (used.has(g));
+      setGroup(list, g);
+      noteObj(`${g}: ${list.length} objects move as one (G on any of them) · Ctrl+Shift+G ungroups`);
+      redraw();
+    };
+    const ungroupNow = () => {
+      const from = pickedObjs().length ? pickedObjs() : [pointedObject()].filter(Boolean);
+      const names = new Set(from.map((o) => o.group).filter(Boolean));
+      if (!names.size) return sceneNote('Ctrl+Shift+G: no group in the selection or under the cross');
+      const list = allObjects().filter((o) => names.has(o.group));
+      setGroup(list, null);
+      picked = [];
+      noteObj(`ungrouped ${[...names].join(', ')}: ${list.length} objects move on their own again`);
+      redraw();
+    };
+    // a held part: G turns or slides it as its joint allows (jdrag)
+    let jdrag = null; // { j, a, b, moved: [{ obj, mesh0 }], s0, c, a0, acc, axis, lock, value }
+    const startJointDrag = (o) => {
+      const j = holderOf(o.id, liveJoints());
+      const a = allObjects().find((x) => x.id === j.a);
+      if (!gcam || !a) return;
+      const moved = withCarried([o]).map((x) => ({ obj: x, orig: x.mesh, mesh0: x.mesh }));
+      const now = jointNow(j, a.mesh, o.mesh);
+      const centre = j.type === 'hinge' ? now.axis[0].map((v, i) => (v + now.axis[1][i]) / 2) : j.type === 'pivot' ? now.point : bounds(o.mesh).center;
+      const sc = project(gcam, centre);
+      const pp = panelPointer ?? { x: gcam.size / 2, y: gcam.size / 2 };
+      jdrag = { j, a, b: o, moved, A: a.mesh, B0: o.mesh, c: { x: sc.x, y: sc.y }, a0: Math.atan2(pp.y - sc.y, pp.x - sc.x), last: Math.atan2(pp.y - sc.y, pp.x - sc.x), acc: 0, lock: null, now0: now, value: null };
+      const what = { hinge: 'turns round its hinge', pivot: 'turns round its pivot (X Y Z lock an axis)', rail: 'slides along its rail' }[j.type];
+      noteObj(`${o.name} ${what} · click or Enter keeps it, Esc takes it back`);
+      jointDragUpdate();
+    };
+    const jointDragUpdate = () => {
+      const d = jdrag;
+      if (!d || !gcam || !panelPointer) return;
+      const { j } = d;
+      let r;
+      if (j.type === 'rail') {
+        // the rail point nearest the pointer on the screen
+        const path = d.now0.path;
+        let best = null;
+        for (let i = 0; i + 1 < path.length; i++) {
+          const p = project(gcam, path[i]), q = project(gcam, path[i + 1]);
+          if (p.depth <= 0 || q.depth <= 0) continue;
+          const dx = q.x - p.x, dy = q.y - p.y, L2 = dx * dx + dy * dy;
+          const t = L2 > 0 ? Math.max(0, Math.min(1, ((panelPointer.x - p.x) * dx + (panelPointer.y - p.y) * dy) / L2)) : 0;
+          const dist = Math.hypot(p.x + dx * t - panelPointer.x, p.y + dy * t - panelPointer.y);
+          if (!best || dist < best.dist) best = { dist, w: path[i].map((v, k) => v + (path[i + 1][k] - v) * t) };
+        }
+        if (!best) return;
+        r = railNear(j, d.A, d.B0, best.w);
+        d.value = `${r.position.toFixed(3)} along the rail`;
+      } else {
+        const ang = Math.atan2(panelPointer.y - d.c.y, panelPointer.x - d.c.x);
+        let step = ang - d.last;
+        if (step > Math.PI) step -= 2 * Math.PI;
+        if (step < -Math.PI) step += 2 * Math.PI;
+        d.acc += step;
+        d.last = ang;
+        const fwd = gcam.f; // the camera's forward: a turn on the screen is a turn round it
+        if (j.type === 'hinge') {
+          const [p0, p1] = d.now0.axis;
+          const u = p1.map((v, i) => v - p0[i]);
+          const sign = u[0] * fwd[0] + u[1] * fwd[1] + u[2] * fwd[2] > 0 ? 1 : -1; // (screen y points down)
+          r = hingeTo(j, d.A, d.B0, d.now0.angle + (sign * d.acc * 180) / Math.PI);
+          d.value = `${r.angle.toFixed(1)}°${j.limit ? ` (limit ${j.limit[0]}…${j.limit[1]})` : ''}`;
+        } else {
+          const axis = d.lock ? { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] }[d.lock] : fwd.map((v) => -v);
+          const sign = d.lock ? (axis[0] * fwd[0] + axis[1] * fwd[1] + axis[2] * fwd[2] > 0 ? 1 : -1) : -1;
+          r = pivotTurn(j, d.A, d.B0, axis, (sign * d.acc * 180) / Math.PI);
+          d.value = `x ${r.angles[0].toFixed(0)}° y ${r.angles[1].toFixed(0)}° z ${r.angles[2].toFixed(0)}°${d.lock ? ` · round ${d.lock.toUpperCase()}` : ''}`;
+        }
+      }
+      for (const m of d.moved) {
+        const x = live(m.obj);
+        if (x) x.mesh = moveMesh(m.mesh0, r.move);
+      }
+      stretchSprings();
+      rebuild();
+      noteObj(`${d.b.name}: ${d.value} · click or Enter keeps it, Esc takes it back`);
+    };
+    const endJointDrag = (keep) => {
+      const d = jdrag;
+      if (!d) return;
+      jdrag = null;
+      const finals = d.moved.map((m) => [m, live(m.obj)?.mesh ?? m.mesh0]);
+      for (const m of d.moved) { const x = live(m.obj); if (x) x.mesh = m.orig; }
+      if (keep) asOneStep(() => finals.forEach(([m, mesh]) => { if (has(m.obj)) { history.push(() => has(m.obj) && change(m.obj, m.orig)); change(m.obj, mesh); } }));
+      stretchSprings();
+      rebuild();
+      noteObj(keep ? `${d.b.name}: ${d.value ?? 'kept'}` : '');
+      redraw();
+    };
+    window.addEventListener('keydown', (e) => {
+      if (!jdrag) return;
+      const k = e.key.toLowerCase();
+      if (k === 'enter' || k === 'escape') return void (e.preventDefault(), e.stopImmediatePropagation(), endJointDrag(k === 'enter'));
+      if (jdrag.j.type === 'pivot' && ['x', 'y', 'z'].includes(k) && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        jdrag.lock = jdrag.lock === k ? null : k;
+        // (start the turn again from here round the new axis)
+        jdrag.B0 = live(jdrag.b)?.mesh ?? jdrag.B0;
+        jdrag.moved = jdrag.moved.map((m) => ({ ...m, mesh0: live(m.obj)?.mesh ?? m.mesh0 }));
+        jdrag.acc = 0;
+        redraw();
+      }
+    }, true);
+    stage.addEventListener('pointerdown', (e) => {
+      if (!jdrag || e.button !== 0) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      endJointDrag(true);
+    }, true);
+    // the spring objects follow their ends
+    const stretchSprings = () => {
+      for (const j of liveJoints()) {
+        if (!j.spring) continue;
+        const a = allObjects().find((o) => o.id === j.a), b = allObjects().find((o) => o.id === j.b), sp = allObjects().find((o) => o.id === j.spring.object);
+        if (a && b && sp) sp.mesh = springMesh(j, a.mesh, b.mesh);
+      }
+    };
+    // every frame: the joint drag follows the pointer, the springs swing
+    const springV = new Map(); // joint name -> velocity
+    let jointLast = 0;
+    const jointTick = (now) => {
+      const dt = Math.min(0.05, jointLast ? (now - jointLast) / 1000 : 0);
+      jointLast = now;
+      if (jdrag) jointDragUpdate();
+      if (ui.view.frozen || !dt) return;
+      const busy = new Set([...(xf?.group?.map((g) => g.obj.id) ?? []), ...(xf?.obj?.id ? [xf.obj.id] : []), ...(jdrag ? jdrag.moved.map((m) => m.obj.id) : [])]);
+      let any = false;
+      for (const j of liveJoints()) {
+        if (j.type !== 'spring' || busy.has(j.b)) continue;
+        const a = allObjects().find((o) => o.id === j.a), b = allObjects().find((o) => o.id === j.b);
+        const st = springStep(j, a.mesh, b.mesh, springV.get(j.name) ?? [0, 0, 0], dt);
+        springV.set(j.name, st.v);
+        if (Math.hypot(...st.move.t) < 1e-9) continue;
+        for (const x of withCarried([b])) x.mesh = moveMesh(x.mesh, st.move);
+        any = true;
+      }
+      if (any) {
+        stretchSprings();
+        rebuild();
+        redraw();
+      }
+    };
+    // the bridge over the universe: the same lens and size, the player's eye; transparent where nothing of the ship is
+    const drawBridge = (size, lens) => {
+      const g = game;
+      if (!g || !bridgeGl || !size) return void (bridgeCanvas.hidden = true);
+      if (g.cabin && g.cabinMeshVer !== g.cabinVer) ((g.mesh = g.cabin.length ? merge(...g.cabin.map((o) => o.mesh)) : { positions: [], faces: [] }), (g.cabinMeshVer = g.cabinVer)); // (what the hands did on board)
+      const walk = g.mode === 'walk' && g.ship;
+      const v = orbitView({ yaw: g.helm.yaw + (walk ? yaw - g.ship.yaw : 0), pitch: g.helm.pitch + (walk ? pitch - g.ship.pitch : 0) });
+      const eye = walk ? [g.pos[0], g.eyeY, g.pos[1]] : g.helm.eye;
+      const d = 1e-3;
+      bridgeCanvas.hidden = false;
+      bridgeCanvas.style.width = bridgeCanvas.style.height = `${size}px`;
+      bridgeGl.render(g.mesh, v, { size, transparent: true, palette: g.palette, smooth: 40, studio: true, glow: false, fit: { center: eye.map((c, i) => c - v.dir[i] * d), radius: 1, dist: d, fov: lens } });
+    };
+    const boundAction = (e) => {
+      const a = ACTIONS[KEYMAP[e.key.length === 1 ? e.key.toLowerCase() : e.key]];
+      if (!a || (a.plain && (e.ctrlKey || e.metaKey || e.altKey)) || (a.once && e.repeat)) return Boolean(a); // a held key does nothing, but is still handled
+      a.run(e);
+      return true;
+    };
+    Object.assign(window, { ACTIONS, KEYMAP, bindKey });
+    document.addEventListener('keydown', (e) => {
+      if (e.target instanceof HTMLTextAreaElement) return; // the error text can be selected and copied
+      if (e.target instanceof HTMLButtonElement) return; // Space and Enter belong to a focused button
+      // typing in a field (a panel's number, a name, a list) is not a command; Esc leaves the field, the next Esc is a command again
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target?.isContentEditable) {
+        if (e.key === 'Escape') e.target.blur();
+        return;
+      }
+      if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.metaKey && findBox.hidden && !xf && !posing && !vr) return void (e.preventDefault(), openFind(true)); // Shift+Enter: the Enter box, in Q too
+      if (vr && e.key === 'Escape') {
+        e.preventDefault();
+        return void toggleVr(false);
+      }
+      if (xf && e.key === 'Tab') return e.preventDefault();
+      if ((e.key === '=' || e.key === 'ó' || e.key === 'Ó') && !e.ctrlKey && !e.metaKey && !e.altKey && !(e.target instanceof HTMLInputElement)) {
+        e.preventDefault();
+        return void resetZoom(); // the zoom back to 1
+      }
+      if (posing && poseKey(e)) return;
+      if (e.key === 'Tab') {
+        e.preventDefault(); // Tab is the target key: the next object (with no target yet: the one under the cross, like T)
+        if (!e.repeat) nextTarget(e.shiftKey); // (the first Tab: the object nearest the middle of the view)
+        return;
+      }
+      if (e.key === 'Escape' && skyFrom) return void (e.preventDefault(), (skyFrom = null), redraw()); // forget a pending star line first
+      if (e.key === 'Escape' && pin && !editing && !picking) {
+        e.preventDefault(); // the orbit mode ends (and the target with it: the camera stays where it is)
+        clearPin();
+        if (locked) letGo();
+        return void stop();
+      }
+      if (e.key === 'Escape' && locked && !editing && !picking) {
+        e.preventDefault();
+        if (!space()) stop(); // (a starship keeps its speed)
+        return void letGo();
+      }
+      if (e.key === 'Escape' && !keyPanel.hidden) return void closeModals();
+      if (e.key === 'Escape' && !editing && !picking && !locked && !placing && sidePanels.some((el) => !el.hidden)) return void closeSide();
+      if (e.key === 'Escape' && !editing && !picking && !locked) {
+        // Esc closes what is open: the key explainer, then zen
+        if (!keyPanel.hidden) return void toggleKeys(false);
+        if (document.body.classList.contains('zen')) return void toggleZen(false);
+      }
+      if ((editing || xf) && editKey(e)) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'g' && !editing) {
+        e.preventDefault(); // (not the browser's find next)
+        if (!e.repeat) (e.shiftKey ? ungroupNow() : groupNow());
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'd') {
+        e.preventDefault(); // not the browser's bookmark
+        if (!e.repeat) duplicate();
+        return;
+      }
+      if (e.key === 'g' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !editing) {
+        e.preventDefault();
+        if (e.repeat) return;
+        const o = pointedObject();
+        const under = hitObj();
+        const h = aim ?? hit;
+        if (picked.length && pickedObjs().length) {
+          // the selection moves together (G G: placed together, held where the pointer is on one of them)
+          lastG = under && picked.includes(under.id) ? { t: performance.now(), id: 'group', point: [...h.point], normal: [...h.normal] } : null;
+          startGroup('grab');
+          return;
+        }
+        if (o && holderOf(o.id, joints)) return void startJointDrag(o); // a held part moves as its joint allows
+        const along = o ? withCarried([o]) : [];
+        if (along.length > 1) {
+          // a group, or what is glued to it / held by it: they move as one (as a B selection)
+          picked = along.map((x) => x.id);
+          lastG = under && picked.includes(under.id) ? { t: performance.now(), id: 'group', point: [...h.point], normal: [...h.normal] } : null;
+          noteObj(`${o.group ? `group ${o.group}` : `${o.name} and what is joined to it`} · ${picked.length} objects · Ctrl+Shift+G ungroups`);
+          startGroup('grab');
+          return;
+        }
+        lastG = o && under?.id === o.id ? { t: performance.now(), id: o.id, point: [...h.point], normal: [...h.normal] } : null;
+        grabObject(o);
+        return;
+      }
+      if ((e.key === 'X' && !e.ctrlKey && !e.metaKey && !e.altKey) || e.key === 'Delete') {
+        e.preventDefault(); // delete is Shift+X everywhere
+        if (!e.repeat) (editing && selOn() ? deleteSelection() : remove());
+        return;
+      }
+      if (!editing && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && picked.length && (e.key === 'r' || e.key === 's')) {
+        // with a selection R and S turn and size it (Shift+R / Shift+S still fly)
+        e.preventDefault();
+        if (!e.repeat) startGroup(e.key === 'r' ? 'rotate' : 'scale');
+        return;
+      }
+      if (!editing && !e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'b' || e.key === 'B')) {
+        e.preventDefault();
+        if (!e.repeat) startSelect();
+        return;
+      }
+      if (!editing && e.key === 'Escape' && (selecting || picked.length)) {
+        e.preventDefault();
+        if (selecting) endSelect(null);
+        else ((picked = []), noteObj(''), redraw());
+        return;
+      }
+      const fk = !e.ctrlKey && !e.metaKey && !e.altKey && (!editing || e.shiftKey) && FLY_KEYS[e.key.toLowerCase()];
+      const rk = !e.ctrlKey && !e.metaKey && !e.altKey && space() && rollOf(e);
+      if (rk) {
+        e.preventDefault();
+        rollKeys.add(rk);
+        redraw();
+      } else if (fk) {
+        e.preventDefault();
+        if (!e.repeat) speed(...fk);
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        if (!e.repeat) {
+          stop(); // Space: speed zero (the target stays)
+          redraw();
+        }
+      } else if (e.key === 'm' || e.key === 'M') {
+        e.preventDefault();
+        if (!e.repeat) place();
+      } else if ((e.key === 'y' || e.key === 'Y') && !editing && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        if (!e.repeat) startTextHere();
+      } else if (boolPair && /^[1-5]$/.test(e.key)) {
+        e.preventDefault();
+        if (e.key === '5') closeBool(), redraw();
+        else runBool(['union', 'subtract', 'subtract', 'intersect'][e.key - 1], e.key === '3');
+      } else if (boolPair && e.key === 'Escape') {
+        closeBool();
+        redraw();
+      } else if (e.key === '8' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        if (!e.repeat) toggleVr();
+      } else if ((e.code === 'Semicolon' || e.key === ';' || e.key === 'é') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        if (!e.repeat) toggleFreeze();
+      } else if (e.key === 'q' || e.key === 'Q') {
+        e.preventDefault();
+        if (!e.repeat) editing ? qqSphere() || leaveEdit() : enterEdit();
+      } else if (editing && e.key === 'Enter') {
+        e.preventDefault();
+        if (ui.edit.mode === 'saw') applySaw();
+        else if (ui.edit.mode === 'draw') buildSketch();
+        else if (ui.edit.mode === 'lathe') latheEnter();
+      } else if (editing && e.key === '6') {
+        e.preventDefault();
+        if (!e.repeat) startLathe();
+      } else if (editing && /^[12345]$/.test(e.key)) {
+        e.preventDefault();
+        if (e.key === '5' && ui.edit.mode === 'draw' && editing.lines?.length) return void buildSketch(); // 5 again builds what is drawn
+        ui.edit.mode = ['vertex', 'edge', 'face', 'saw', 'draw'][e.key - 1];
+        sel = emptySel();
+        sawPts = [];
+        sketchFrom = null;
+        barNote = '';
+        showBar();
+        redraw();
+      } else if (editing && e.key === 'Escape') {
+        if (sawPts.length) ((sawPts = []), noteEdit(''), redraw());
+        else if (ui.edit.mode === 'lathe') {
+          if (lathePlan?.pts.length) ((lathePlan.pts = lathePlan.pts.slice(0, -1)), redraw());
+          else ((lathePlan = null), (ui.edit.mode = 'idle'), showBar(), redraw());
+        } else if (sketchFrom) ((sketchFrom = null), redraw());
+        else if (ui.edit.mode !== 'idle') ((ui.edit.mode = 'idle'), (sel = emptySel()), showBar(), redraw());
+        else leaveEdit();
+      } else if (e.key === 'x') {
+        e.preventDefault(); // x alone does nothing: delete is Shift+X
+      } else if (editing && (e.key === 'h' || e.key === 'H' || e.key === 'o' || e.key === 'O')) {
+        e.preventDefault(); // the object tools wait outside edit mode
+      } else if (e.key === 'v' || e.key === 'V') {
+        e.preventDefault();
+        if (!e.repeat) {
+          if (editing && ui.edit.mode === 'lathe') addLathePoint();
+          else if (editing && ui.edit.mode === 'saw') addSawPoint(); // only in the saw mode (4) does V saw
+          else if (editing && ui.edit.mode === 'draw') sketch(); // V sketches only once the sketch mode (5) is on
+          else if (editing) noteEdit('V draws in the sketch mode: press 5 first'); else if (vvHooks.v?.()) {
+            // (VV: a quick second V turns the vector sketch on or off; in it V does nothing else)
+          } else if (space() && !drive()) skyLine(); // a star map: V joins two objects' centres
+          else spider();
+        }
+      } else if (picking && e.key === 'Escape') {
+        armPick(false);
+      } else if (boundAction(e)) {
+        e.preventDefault();
+      } else if (moves[e.key]) {
+        e.preventDefault();
+        turn(...moves[e.key]);
+      }
+    });
+    // the console's groups view, fly, scene and sys fold: their label is a button; folded, only the label shows, on its side. Fly
+    // starts folded. Whether each is folded is remembered in this browser (a convenience: without storage they start as above).
+    for (const g of document.querySelectorAll('footer.console .grp[data-label]')) {
+      const name = g.dataset.label;
+      if (!['view', 'fly', 'scene', 'sys'].includes(name)) continue;
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'fold';
+      b.textContent = name;
+      try {
+        const kept = localStorage.getItem(`3draft.fold.${name}`);
+        if (kept !== null) g.classList.toggle('folded', kept === '1');
+      } catch {}
+      const sync = () => (b.title = g.classList.contains('folded') ? `Open the ${name} panel` : `Fold the ${name} panel`);
+      sync();
+      b.addEventListener('click', () => {
+        g.classList.toggle('folded');
+        sync();
+        try {
+          localStorage.setItem(`3draft.fold.${name}`, g.classList.contains('folded') ? '1' : '0');
+        } catch {}
+        b.blur();
+      });
+      g.prepend(b);
+    }
+    // the fly panel of the console: each button presses its key. While editing, W A S D R F are edit keys, so there they go with
+    // Shift (Shift+key flies in edit mode); [ and ] are held while the button is held (the roll runs while the key is down)
+    for (const b of document.querySelectorAll('#flyGrp [data-fly]')) {
+      const ev = (type) => {
+        const key0 = b.dataset.fly;
+        const shift = editing && 'wasdrf'.includes(key0) && key0.length === 1 && key0 !== ' ';
+        const key = shift ? key0.toUpperCase() : key0;
+        const code = b.dataset.code ?? (key0.length === 1 && /[a-z]/.test(key0) ? `Key${key0.toUpperCase()}` : key0);
+        document.dispatchEvent(new KeyboardEvent(type, { key, code, shiftKey: shift, bubbles: true, cancelable: true }));
+      };
+      if (b.dataset.hold) {
+        const up = () => b.classList.contains('held') && (b.classList.remove('held'), ev('keyup'));
+        b.addEventListener('pointerdown', (e) => (e.preventDefault(), b.setPointerCapture?.(e.pointerId), b.classList.add('held'), ev('keydown')));
+        b.addEventListener('pointerup', up);
+        b.addEventListener('pointercancel', up);
+        b.addEventListener('lostpointercapture', up);
+      } else b.addEventListener('click', () => (ev('keydown'), ev('keyup'), b.blur()));
+    }
+    // the edit panel of the console: each button presses its key
+    for (const b of document.querySelectorAll('footer.console [data-key]')) {
+      b.addEventListener('click', () => {
+        const init = { key: b.dataset.shift ? b.dataset.key.toUpperCase() : b.dataset.key, shiftKey: Boolean(b.dataset.shift), bubbles: true, cancelable: true };
+        document.dispatchEvent(new KeyboardEvent('keydown', init));
+        document.dispatchEvent(new KeyboardEvent('keyup', init));
+      });
+    }
+    document.getElementById('editSw').addEventListener('click', () => {
+      const init = { key: 'q', bubbles: true, cancelable: true };
+      document.dispatchEvent(new KeyboardEvent('keydown', init));
+      document.dispatchEvent(new KeyboardEvent('keyup', init));
+    });
+    document.getElementById('place').addEventListener('click', place);
+    document.getElementById('delete').addEventListener('click', remove);
+    document.getElementById('travel').addEventListener('click', travelTo);
+
+    // ---- The HUD (/hud, /hud off; kept in the browser): its own layer over the 3D view, apart from the touch pad and the console
+    // (they are hidden while it is on). Top right: Enter. Bottom: two sticks and a row of keys.
+    //   left stick:  forward / back and sideways (what W S and A D do), right stick: up / down and the roll (R F and [ ])
+    // The sticks are not keys: they set the speed levels as far as they are pushed (a little: slow, to the rim: fast) and let
+    // them go to zero when released, as a game controller's stick does; hudStick() is where a controller can feed them too.
+    // The keys in the middle (Esc, Tab, T, Space, and 0 in a star scene: the orbit) are pressed as keys.
+    const STICK_LEVEL = 6; // the speed level at the rim (pace(6) is about 34 times UNIT)
+    const STICK_DEAD = 0.12; // the middle that does nothing (a resting thumb)
+    const gameHudEl = document.createElement('div');
+    gameHudEl.id = 'gameHud';
+    gameHudEl.innerHTML = `<div class="topright"><button type="button" class="zen" data-key="z" title="Z: zen (only the model)">zen</button><button type="button" class="enter" data-key="Enter">enter</button></div>
+      <div class="stick l" aria-label="Move: forward, back, sideways (W A S D)"><i></i><b>W A S D</b></div>
+      <div class="mid"><button type="button" data-key="Escape" style="--x:0px;--y:66px">esc</button><button type="button" data-key="u" title="U: undo" style="--x:14px;--y:8px">U</button><button type="button" data-key="Tab" style="--x:64px;--y:40px">tab</button><button type="button" data-key="v" title="V: a spider bar (in the edit mode: lines of the sketch)" style="--x:114px;--y:80px">V</button><button type="button" data-key="q" title="the edit mode (Q): in, out" style="--x:122px;--y:6px;--d:52px">Q</button><button type="button" data-key="0" title="0: the orbit mode (round the middle of what is in front; in a star scene: the orbit)" style="--x:170px;--y:64px">0</button><button type="button" data-key="t" style="--x:186px;--y:8px">t</button><button type="button" data-key=" " style="--x:232px;--y:58px;--d:58px">spc</button></div>
+      <div class="stick r" aria-label="Up, down and the roll (R F [ ])"><i></i><b>R F [ ]</b></div>
+      <div class="swatches" aria-label="Materials: a tap paints the face, a double tap the whole model"></div>
+      <button type="button" class="fold side" title="the materials: in, out">›</button>
+      <div class="matedit" hidden aria-label="The material"></div>
+      <button type="button" class="fold bot" title="the sticks and the round keys: down, up">▾</button>
+      <div class="toprow"><span class="modes" aria-label="The modes that are on"></span><div class="etop"><button type="button" data-mode="vertex">1<small>pt</small></button><button type="button" data-mode="edge">2<small>ln</small></button><button type="button" data-mode="face">3<small>fc</small></button><i></i><button type="button" data-axis="x">X</button><button type="button" data-axis="y">Y</button><button type="button" data-axis="z">Z</button></div></div>
+      <div class="etools">
+        <button type="button" data-tool="select" title="select: a tap picks, a drag turns the view">sel</button>
+        <button type="button" data-tool="g" title="move: drag">G<small>move</small></button>
+        <button type="button" data-tool="r" title="rotate: drag round it">R<small>turn</small></button>
+        <button type="button" data-tool="s" title="scale: drag away / in">S<small>size</small></button>
+        <button type="button" data-tool="e" title="extrude: drag">E<small>extr</small></button>
+        <button type="button" data-tool="bevel" title="bevel: drag">⌃B<small>bevel</small></button>
+        <button type="button" data-tool="loop" title="loop cut: drag on a line">⌃R<small>loop</small></button>
+        <button type="button" data-key="4" title="saw: 2 or 3 points, then enter">4<small>saw</small></button>
+        <button type="button" data-key="5" title="sketch: lines on the surface, then enter">5<small>draw</small></button>
+        <button type="button" data-key="6" title="lathe">6<small>lathe</small></button>
+        <button type="button" data-key="f" title="fill the hole of the picked points">F<small>fill</small></button>
+        <button type="button" data-key="m" title="mirror">M<small>mirr</small></button>
+        <button type="button" data-act="flip" title="flip the faces (Alt+N)">N<small>flip</small></button>
+        <button type="button" data-key="X" data-shift="1" title="delete the picked">⇧X<small>del</small></button>
+        <button type="button" data-key="a" title="all (again: none)">A<small>all</small></button>
+        <button type="button" data-key="u" title="undo">U<small>undo</small></button>
+        <button type="button" data-key="q" title="leave the edit mode">Q<small>exit</small></button>
+      </div>`;
+    document.body.append(gameHudEl);
+    const hudPress = (key) => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      document.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true, cancelable: true }));
+    };
+    for (const b of gameHudEl.querySelectorAll('button[data-key]'))
+      b.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (b.dataset.shift) {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: b.dataset.key, shiftKey: true, bubbles: true, cancelable: true }));
+          document.dispatchEvent(new KeyboardEvent('keyup', { key: b.dataset.key, shiftKey: true, bubbles: true, cancelable: true }));
+        } else hudPress(b.dataset.key);
+        hudEditShow();
+      });
+    // The edit HUD (Q with the HUD on): a tool is armed (sel: none), and then a drag on the view does it: the press starts it
+    // where the finger is (after a frame, so what is under the finger is known), the drag moves it, the lift confirms it.
+    // An axis lock (X Y Z) stays on for the next drags until it is tapped again.
+    let hudTool = 'select';
+    let hudAxis = null;
+    let hudDrag = null; // { id } while a finger does the armed tool
+    const hudToolStart = (tool) => {
+      const ctrl = (key) => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key, ctrlKey: true, bubbles: true, cancelable: true }));
+        document.dispatchEvent(new KeyboardEvent('keyup', { key, ctrlKey: true, bubbles: true, cancelable: true }));
+      };
+      if (tool === 'bevel') ctrl('b');
+      else if (tool === 'loop') ctrl('r');
+      else hudPress(tool);
+      if (xf && hudAxis) hudPress(hudAxis);
+    };
+    // the modes that are on, as letters on colours at the start of the top row (like vim's -- INSERT --): what a key does now
+    const hudModesEl = gameHudEl.querySelector('.modes');
+    let hudModesKey = '';
+    const hudModes = () => {
+      const on = [];
+      const m = (label, color, title) => on.push([label, color, title]);
+      if (editing) m('Q', '#ff6b35', 'edit');
+      if (pin && !space()) m('0', '#69db7c', 'orbit');
+      else if (orbit && space()) m('0', '#69db7c', 'orbit');
+      if (locked) m('T', '#3bc9db', 'target');
+      if (vv.on) m('VV', '#ff922b', 'vector sketch');
+      if (editing) {
+        const em = { vertex: ['1', '#74c0fc', 'points'], edge: ['2', '#74c0fc', 'lines'], face: ['3', '#74c0fc', 'faces'], saw: ['4', '#ffa94d', 'saw'], draw: ['5', '#ffd43b', 'sketch'], lathe: ['6', '#e599f7', 'lathe'] }[ui.edit.mode];
+        if (em) m(...em);
+      }
+      if (xf) m({ grab: 'G', rotate: 'R', scale: 'S', extrude: 'E', bevel: '⌃B', loop: '⌃R', mirror: 'M' }[xf.kind] ?? String(xf.kind)[0].toUpperCase(), '#ff8787', String(xf.kind));
+      if (solo) m('/', '#ced4da', 'isolated');
+      if (picking) m('I', '#fcc2d7', 'pick');
+      if (posing) m('J', '#b197fc', 'pose');
+      if (placing || brush) m('M', '#e9c46a', 'place');
+      if (ui.view.frozen) m(';', '#dee2e6', 'frozen');
+      if (document.body.classList.contains('zen')) m('Z', '#f8f9fa', 'zen');
+      const key = on.map((x) => x[0]).join(' ');
+      if (key === hudModesKey) return;
+      hudModesKey = key;
+      hudModesEl.innerHTML = on.map(([l, c, t]) => `<i style="--m:${c}" title="${t}">${l}</i>`).join('');
+    };
+    const hudEditShow = () => {
+      hudModes();
+      gameHudEl.classList.toggle('editing', Boolean(editing));
+      for (const b of gameHudEl.querySelectorAll('[data-tool]')) b.classList.toggle('on', b.dataset.tool === hudTool);
+      for (const b of gameHudEl.querySelectorAll('[data-mode]')) b.classList.toggle('on', Boolean(editing) && ui.edit.mode === b.dataset.mode);
+      for (const b of gameHudEl.querySelectorAll('[data-axis]')) b.classList.toggle('on', b.dataset.axis === hudAxis);
+    };
+    for (const b of gameHudEl.querySelectorAll('[data-tool]'))
+      b.addEventListener('pointerdown', (e) => (e.preventDefault(), e.stopPropagation(), (hudTool = b.dataset.tool), hudEditShow()));
+    for (const b of gameHudEl.querySelectorAll('[data-mode]'))
+      b.addEventListener('pointerdown', (e) => (e.preventDefault(), e.stopPropagation(), hudPress(String(['vertex', 'edge', 'face'].indexOf(b.dataset.mode) + 1)), hudEditShow()));
+    for (const b of gameHudEl.querySelectorAll('[data-axis]'))
+      b.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        hudAxis = hudAxis === b.dataset.axis ? null : b.dataset.axis;
+        if (xf) hudPress(b.dataset.axis); // (a lock tapped during a drag goes to it now)
+        hudEditShow();
+      });
+    gameHudEl.querySelector('[data-act="flip"]').addEventListener('pointerdown', (e) => (e.preventDefault(), e.stopPropagation(), editing && flipNormals()));
+    // The swatches (right side): a few palette materials, the current one ringed, and … for the whole palette (P). A tap makes it
+    // the current material and paints: the picked faces in the edit mode, else the face under the cross; a second tap soon after
+    // paints the whole model (the edited one, or the one under the cross).
+    const swatchEl = gameHudEl.querySelector('.swatches');
+    let swatchSig = '';
+    let swatchTap = { i: -1, t: 0 };
+    const hudPaint = (whole) => {
+      const obj = editing ?? (hit ? owner(hit.face) : null);
+      if (!obj) return noteObj('aim the cross at a face to paint it');
+      if (whole) return paintFaces(obj, null);
+      const base = owners.find((o) => o.obj === obj)?.start;
+      if (base === undefined) return;
+      let faces = null;
+      if (editing && sel.kind === 'face' && sel.items.length) {
+        const keys = new Set(sel.items.map((k) => k.join(',')));
+        faces = new Set();
+        editing.mesh.faces.forEach((f, i) => keys.has(faceKey(f).join(',')) && faces.add(i + base));
+      } else if (hit && owner(hit.face) === obj) faces = new Set([hit.face]);
+      if (!faces?.size) return (editing ? noteEdit : noteObj)(editing ? 'pick faces (3) or aim the cross at one' : 'aim the cross at a face to paint it');
+      paintFaces(obj, faces);
+    };
+    const hudSwatches = () => {
+      const shown = materials.slice(0, 7).map((m, i) => i);
+      if (ui.paint.current >= 7 && materials[ui.paint.current]) shown.push(ui.paint.current);
+      const sig = shown.map((i) => `${i}:${materials[i].name}:${materials[i].color}`).join('|') + `#${ui.paint.current}`;
+      if (sig === swatchSig) return;
+      swatchSig = sig;
+      swatchEl.innerHTML = shown.map((i) => `<button type="button" data-mat="${i}" class="${i === ui.paint.current ? 'on' : ''}" style="--c:${materials[i].color}" title="${materials[i].name}" aria-label="${materials[i].name}"></button>`).join('') + '<button type="button" class="more" title="the material: its colour and surface">…</button>';
+      swatchEl.querySelector('.more').addEventListener('pointerdown', (e) => (e.preventDefault(), e.stopPropagation(), matEdit(matEditEl.hidden)));
+      if (!matEditEl.hidden) matEditShow();
+    };
+    // The HUD's material setter (not the palette): every material to choose, the current one's colour (hue, saturation,
+    // brightness) and surface (metal, rough, alpha, emit, soft), + a new one (a copy). Changes go where the palette's go.
+    const matEditEl = gameHudEl.querySelector('.matedit');
+    const ME_PROPS = [['metal', 0, 1, 0.05], ['rough', 0, 1, 0.05], ['alpha', 0, 1, 0.05], ['emit', 0, 5, 0.1], ['soft', 0, 1, 0.05]];
+    let matEditSig = '';
+    const matEditShow = () => {
+      const m = materials[ui.paint.current];
+      if (!m) return;
+      const sig = `${ui.paint.current}|${materials.length}|${materials.map((x) => x.color).join()}|${m.procedural?.kind ?? ''}`;
+      const c = hexToHsv(m.color);
+      if (sig !== matEditSig || !matEditEl.firstChild) {
+        matEditSig = sig;
+        matEditEl.innerHTML = `<div class="mh"><b>${m.name}</b><button type="button" data-me="new" title="a new material: a copy of this one">+</button><button type="button" data-me="close" title="close">✕</button></div>
+          <div class="mall">${materials.map((x, i) => `<button type="button" data-mi="${i}" class="${i === ui.paint.current ? 'on' : ''}" style="--c:${x.color}" title="${x.name}"></button>`).join('')}</div>
+          <div class="chip" style="--c:${m.color}"></div>
+          <label class="hue">hue <input type="range" data-hsv="h" min="0" max="359" step="1" value="${Math.round(c.h)}"><span>${Math.round(c.h)}</span></label>
+          <label>sat <input type="range" data-hsv="s" min="0" max="1" step="0.01" value="${c.s.toFixed(2)}"><span>${c.s.toFixed(2)}</span></label>
+          <label>light <input type="range" data-hsv="v" min="0" max="1" step="0.01" value="${c.v.toFixed(2)}"><span>${c.v.toFixed(2)}</span></label>
+          ${ME_PROPS.map(([k, lo, hi, st]) => `<label>${k} <input type="range" data-prop="${k}" min="${lo}" max="${hi}" step="${st}" value="${m[k] ?? 0}"><span>${(m[k] ?? 0).toFixed(2)}</span></label>`).join('')}
+          <label class="mproc">shader <select data-procsel>${['--', ...PROCEDURALS].map((k) => `<option value="${k}"${(m.procedural?.kind ?? '--') === k ? ' selected' : ''}>${k}</option>`).join('')}</select><span></span></label>
+          ${m.procedural ? [['seed', 0, 99, 1], VOLUME_PROCEDURALS.includes(m.procedural.kind) ? ['scale', 0.02, VOL_SCALE_MAX, 0.005] : ['scale', 0.02, 2, 0.01], ['amount', 0, 1, 0.01]].map(([k, lo, hi, st]) => { const v = m.procedural[k] ?? PROCEDURAL_DEFAULTS[k]; return `<label>${k} <input type="range" data-pp="${k}" min="${lo}" max="${hi}" step="${st}" value="${v}"><span>${k === 'seed' ? v : Number(v).toFixed(k === 'scale' ? 3 : 2)}</span></label>`; }).join('') : ''}`;
+      }
+    };
+    const matEdit = (on) => {
+      matEditEl.hidden = !on;
+      matEditSig = '';
+      if (on) matEditShow();
+    };
+    const matEditAfter = (m) => {
+      if (!paletteEl.hidden) showPalette();
+      syncPalette();
+      swatchSig = '';
+      hudSwatches();
+    };
+    matEditEl.addEventListener('pointerdown', (e) => {
+      e.stopPropagation(); // (not the view's)
+      const b = e.target.closest('button');
+      if (!b) return;
+      e.preventDefault();
+      if (b.dataset.mi !== undefined) ((ui.paint.current = Number(b.dataset.mi)), (matEditSig = ''), matEditAfter(), matEditShow());
+      else if (b.dataset.me === 'close') matEdit(false);
+
+      else if (b.dataset.me === 'new') {
+        let n = materials.length;
+        while (materials.some((x) => x.name === `m${n}`)) n++;
+        const m = { ...materials[ui.paint.current], name: `m${n}` };
+        materials.push(m);
+        ui.paint.current = materials.length - 1;
+        saveMaterial(m);
+        matEditSig = '';
+        matEditAfter();
+        matEditShow();
+      }
+    });
+    matEditEl.addEventListener('input', (e) => {
+      const el = e.target;
+      const m = materials[ui.paint.current];
+      if (!m || !(el instanceof HTMLInputElement)) return;
+      const v = Number(el.value);
+      el.nextElementSibling.textContent = el.dataset.hsv === 'h' || el.dataset.pp === 'seed' ? String(v) : v.toFixed(el.dataset.pp === 'scale' ? 3 : 2);
+      if (el.dataset.prop) m[el.dataset.prop] = v;
+      else if (el.dataset.pp && m.procedural) m.procedural = { ...m.procedural, [el.dataset.pp]: v };
+      else if (el.dataset.hsv) {
+        const q = Object.fromEntries([...matEditEl.querySelectorAll('[data-hsv]')].map((x) => [x.dataset.hsv, Number(x.value)]));
+        m.color = hsvToHex(q);
+        matEditEl.querySelector('.chip').style.setProperty('--c', m.color);
+        const dot = matEditEl.querySelector(`[data-mi="${ui.paint.current}"]`);
+        dot?.style.setProperty('--c', m.color);
+        matEditSig = `${ui.paint.current}|${materials.length}|${materials.map((x) => x.color).join()}`; // (the sliders stay where the finger is)
+      }
+      matEditAfter(m);
+    });
+    matEditEl.addEventListener('change', (e) => {
+      const m = materials[ui.paint.current];
+      if (!m) return;
+      // the shader (a procedural surface), or -- : the plain material
+      if (e.target instanceof HTMLSelectElement && e.target.dataset.procsel !== undefined) {
+        const k = e.target.value;
+        if (k === '--') delete m.procedural;
+        else m.procedural = volScale({ ...PROCEDURAL_DEFAULTS, ...(m.procedural ?? {}), kind: k });
+        matEditSig = '';
+        matEditAfter(m);
+        matEditShow();
+      }
+      saveMaterial(m);
+    });
+    matEditEl.addEventListener('keydown', (e) => e.stopPropagation()); // (the arrows move a slider, not the camera)
+    // the folds: the bottom (sticks, round keys) down and up, the swatches (and the setter) to the right and back
+    const hudFold = (cls, on) => {
+      gameHudEl.classList.toggle(cls, on);
+      try {
+        on ? localStorage.setItem(`3draft.hud.${cls}`, '1') : localStorage.removeItem(`3draft.hud.${cls}`);
+      } catch {}
+      gameHudEl.querySelector(cls === 'botclosed' ? '.fold.bot' : '.fold.side').textContent = cls === 'botclosed' ? (on ? '▴' : '▾') : on ? '‹' : '›';
+    };
+    for (const cls of ['botclosed', 'swclosed']) {
+      let was = false;
+      try {
+        was = localStorage.getItem(`3draft.hud.${cls}`) === '1';
+      } catch {}
+      hudFold(cls, was);
+    }
+    gameHudEl.querySelector('.fold.bot').addEventListener('pointerdown', (e) => (e.preventDefault(), e.stopPropagation(), hudFold('botclosed', !gameHudEl.classList.contains('botclosed'))));
+    gameHudEl.querySelector('.fold.side').addEventListener('pointerdown', (e) => (e.preventDefault(), e.stopPropagation(), hudFold('swclosed', !gameHudEl.classList.contains('swclosed'))));
+    swatchEl.addEventListener('pointerdown', (e) => {
+      const b = e.target.closest('[data-mat]');
+      if (!b) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const i = Number(b.dataset.mat);
+      const now = performance.now();
+      const twice = swatchTap.i === i && now - swatchTap.t < 380;
+      swatchTap = twice ? { i: -1, t: 0 } : { i, t: now };
+      ui.paint.current = i;
+      if (!paletteEl.hidden) showPalette();
+      hudPaint(twice);
+      hudSwatches();
+    });
+    // A long press (select tool, 1 2 3): adds what is under the finger to the picked ones (as Shift + click): the press picks it alone
+    // as always, after HOLD_MS without moving the pick before it comes back with this one added (or taken away, if it was in).
+    const HOLD_MS = 450;
+    let hudHold = null;
+    stage.addEventListener('pointerdown', (e) => {
+      hudHold && clearTimeout(hudHold.timer);
+      hudHold = null;
+      if (!document.body.classList.contains('hud') || !editing || hudTool !== 'select' || xf || e.button || !['vertex', 'edge', 'face'].includes(ui.edit.mode)) return;
+      const hold = { id: e.pointerId, x: e.clientX, y: e.clientY, before: sel, after: null };
+      setTimeout(() => (hold.after = sel), 0); // (what the press itself picked, after the view's handler)
+      hold.timer = setTimeout(() => {
+        if (hudHold !== hold || !hold.after || sel !== hold.after || hold.after === hold.before || hold.after.items.length !== 1) return;
+        const item = hold.after.items[0];
+        sel = hold.before;
+        toggleSel(hold.after.kind, item, true);
+        clearOnUp = null;
+        navigator.vibrate?.(15);
+        hudHold = null;
+        redraw();
+      }, HOLD_MS);
+      hudHold = hold;
+    }, true);
+    stage.addEventListener('pointermove', (e) => hudHold && e.pointerId === hudHold.id && Math.hypot(e.clientX - hudHold.x, e.clientY - hudHold.y) > 10 && (clearTimeout(hudHold.timer), (hudHold = null)), true);
+    for (const type of ['pointerup', 'pointercancel']) stage.addEventListener(type, (e) => hudHold && e.pointerId === hudHold.id && (clearTimeout(hudHold.timer), (hudHold = null)), true);
+    stage.addEventListener('pointerdown', (e) => {
+      if (!document.body.classList.contains('hud') || !editing || hudTool === 'select' || xf || hudDrag || e.button) return;
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      pointer = { x: e.clientX, y: e.clientY };
+      stage.setPointerCapture?.(e.pointerId);
+      hudDrag = { id: e.pointerId };
+      redraw();
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (!hudDrag || hudDrag.id !== e.pointerId) return;
+        hudToolStart(hudTool);
+        if (!xf) hudDrag = null; // (nothing picked: the note says what to do)
+      }));
+    }, true);
+    const hudDragEnd = (e) => {
+      if (!hudDrag || e.pointerId !== hudDrag.id) return;
+      hudDrag = null;
+      e.stopImmediatePropagation();
+      if (xf) (e.type === 'pointerup' ? xfConfirm() : xfCancel());
+      redraw();
+    };
+    stage.addEventListener('pointerup', hudDragEnd, true);
+    stage.addEventListener('pointercancel', hudDragEnd, true);
+    // a stick's push (x right, y up, each -1 .. 1) -> the camera: 'move' f and r, 'lift' u and the roll
+    const hudLevel = (axis, v) => {
+      if (ui.view.frozen || drive()) return;
+      if (v && level[axis] === 0) {
+        throttle = 1;
+        if (!orbiting()) enterFly();
+      }
+      level[axis] = v;
+      redraw();
+    };
+    const hudStick = (which, x, y) => {
+      const shape = (v) => (Math.abs(v) < STICK_DEAD ? 0 : (Math.sign(v) * (Math.abs(v) - STICK_DEAD)) / (1 - STICK_DEAD));
+      x = shape(x);
+      y = shape(y);
+      if (which === 'move') (hudLevel('f', y * STICK_LEVEL), hudLevel('r', x * STICK_LEVEL));
+      else {
+        hudLevel('u', y * STICK_LEVEL);
+        rollStick = space() ? x : 0; // (the roll is the starship's, as [ ] are)
+        redraw();
+      }
+    };
+    for (const [cls, which] of [['l', 'move'], ['r', 'lift']]) {
+      const el = gameHudEl.querySelector(`.stick.${cls}`);
+      const knob = el.querySelector('i');
+      let id = null;
+      const at = (e) => {
+        const r = el.getBoundingClientRect();
+        const R = r.width / 2;
+        let x = (e.clientX - (r.left + R)) / R;
+        let y = (e.clientY - (r.top + R)) / R;
+        const len = Math.hypot(x, y);
+        if (len > 1) ((x /= len), (y /= len));
+        knob.style.transform = `translate(${x * R * 0.62}px, ${y * R * 0.62}px)`;
+        hudStick(which, x, -y);
+      };
+      el.addEventListener('pointerdown', (e) => {
+        if (id !== null) return;
+        e.preventDefault();
+        e.stopPropagation();
+        id = e.pointerId;
+        el.setPointerCapture?.(e.pointerId);
+        el.classList.add('held');
+        at(e);
+      });
+      el.addEventListener('pointermove', (e) => e.pointerId === id && at(e));
+      const off = (e) => {
+        if (e.pointerId !== id) return;
+        id = null;
+        el.classList.remove('held');
+        knob.style.transform = '';
+        hudStick(which, 0, 0);
+      };
+      el.addEventListener('pointerup', off);
+      el.addEventListener('pointercancel', off);
+      el.addEventListener('lostpointercapture', off);
+    }
+    let hudTimer = 0;
+    // A viewer (?view, or the host's daily post): the HUD to look round, without the edit parts (Q, VV, painting, deleting, the
+    // material setter); the classic bars give way to the HUD.
+    let viewOnly = /[?&]view\b/.test(location.search);
+    const setViewOnly = (on) => {
+      viewOnly = on;
+      document.body.classList.toggle('viewonly', on);
+      if (on) {
+        if (editing) leaveEdit();
+        if (vv.on) vvSet(false);
+        setHud(true);
+      }
+      redraw();
+    };
+    const setHud = (on) => {
+      document.body.classList.toggle('hud', on);
+      try {
+        on ? localStorage.setItem('3draft.hud', '1') : localStorage.removeItem('3draft.hud');
+      } catch {}
+      clearInterval(hudTimer);
+      if (on) hudTimer = setInterval(() => (gameHudEl.classList.toggle('space', space()), hudEditShow(), hudSwatches()), 250); // (0, the orbit: only among the stars; Q; the palette)
+      if (on) hudSwatches();
+      gameHudEl.classList.toggle('space', on && space());
+      redraw();
+    };
+    try {
+      if (localStorage.getItem('3draft.hud') === '1') setHud(true);
+    } catch {}
+
+    // The touch pad of the installed app: every button does what its key does.
+    // It is built once, the first time the app look is wanted: in the installed app (or ?pwa), and in any window that is as narrow
+    // as a phone (also a desktop window dragged narrow), where it follows the width live.
+    const buildApp = () => {
+      const padEl = document.getElementById('pad');
+      const press = (key, extra = {}) => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...extra }));
+        document.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true, cancelable: true, ...extra }));
+      };
+      const group = (cells, cols = 3, kind = '', fly = false) => {
+        const g = document.createElement('div');
+        g.className = `grp ${kind}`.trim();
+        g.style.setProperty('--cols', cols);
+        for (const [label, key, cls, sub] of cells) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = cls ?? 'cream';
+          if (!key) b.classList.add('gap');
+          if (label) b.innerHTML = sub ? `${label}<small>${sub}</small>` : label;
+          if (key === 'freeze') {
+            b.id = 'padFreeze';
+            b.classList.add('freeze');
+            b.addEventListener('pointerdown', (e) => {
+              e.preventDefault();
+              toggleFreeze();
+            });
+          } else if (key) {
+            b.addEventListener('pointerdown', (e) => {
+              e.preventDefault();
+              // in Q (edit mode) W A S D R F are edit keys: the camera buttons fly with Shift there, as the console's fly panel does
+              if (fly && editing && 'wasdrf'.includes(key)) press(key.toUpperCase(), { shiftKey: true });
+              else press(key);
+            });
+          }
+          g.append(b);
+        }
+        return g;
+      };
+      // Enter (top right): the find box, in Q it makes the sketch / saws / turns the lathe, while moving it confirms
+      const enterBtn = document.createElement('button');
+      enterBtn.id = 'enterBtn';
+      enterBtn.type = 'button';
+      enterBtn.className = 'teal';
+      enterBtn.textContent = '⏎';
+      enterBtn.title = 'Enter';
+      enterBtn.style.fontSize = '18px';
+      enterBtn.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        press('Enter');
+      });
+      document.body.append(enterBtn);
+      const loader = document.createElement('div');
+      loader.id = 'loader';
+      loader.innerHTML = '<i></i><span></span>';
+      document.body.append(loader);
+      // left: the camera (it stays in Q too); right: the tools, swapped for the Q tools while editing (body.editing)
+      //   Freeze W R    Esc Tab Target        1  2  3
+      //   A S D          M   V   ⇧X     Q:     4  5  6
+      //   Space F        .   Q   U             G  S  R
+      //                                        E  F  M
+      //                                        X  Y  Z
+      //                                        V  ⏎  Esc
+      //                                        ⇧X Q  U
+      padEl.append(
+        group([['Freeze', 'freeze', 'teal long'], ['W', 'w'], ['R', 'r', 'teal'], ['A', 'a'], ['S', 's'], ['D', 'd'], ['Space', ' ', 'slate wide2', 'speed 0'], ['F', 'f', 'teal']], 3, 'cam', true),
+        document.getElementById('vec'), // the speed vector sits between the two groups
+        group([['Esc', 'Escape', 'slate'], ['Tab', 'Tab', 'teal', 'next'], ['Target', 't', 'teal long'], ['M', 'm', 'cream', 'place'], ['V', 'v', 'cream', 'bar'], ['⇧X', 'X', 'red', 'del'], [], ['Q', 'q', 'red', 'edit'], ['U', 'u', 'slate', 'undo']], 3, 'tools'),
+        group([
+          ['1', '1', 'red', 'pt'], ['2', '2', 'red', 'ln'], ['3', '3', 'red', 'fc'],
+          ['4', '4', 'red', 'saw'], ['5', '5', 'red', 'sketch'], ['6', '6', 'red', 'lathe'],
+          ['G', 'g', 'cream', 'move'], ['S', 's', 'cream', 'scale'], ['R', 'r', 'cream', 'rot'],
+          ['E', 'e', 'cream', 'extr'], ['F', 'f', 'cream', 'fill'], ['M', 'm', 'cream', 'mirror'],
+          ['X', 'x', 'slate', 'axis'], ['Y', 'y', 'slate', 'axis'], ['Z', 'z', 'slate', 'axis'],
+          ['V', 'v', 'cream', 'draw'], ['⏎', 'Enter', 'teal', 'ok'], ['Esc', 'Escape', 'slate'],
+          ['⇧X', 'X', 'red', 'del'], ['Q', 'q', 'teal', 'done'], ['U', 'u', 'slate', 'undo'],
+        ], 3, 'qtools'),
+      );
+    };
+    let appBuilt = false;
+    const setApp = (on) => {
+      document.body.classList.toggle('pwa', on);
+      document.getElementById('palHint').hidden = on; // no help text on the palette in the app
+      if (on) ui.view.edges = false; // no E button on the pad: start without the edge and point clutter
+      if (on && !appBuilt) ((appBuilt = true), buildApp());
+      redraw();
+    };
+    const narrow = matchMedia('(max-width: 640px)');
+    setApp(isApp || narrow.matches);
+    narrow.addEventListener('change', () => setApp(isApp || narrow.matches));
+    const linesBtn = document.getElementById('lines');
+    linesBtn.addEventListener('click', () => (ui.view.edges = !ui.view.edges)); // (the edges and points start off: ui.view.edges)
+    // ?: the key explainer, a keyboard drawn from data. Hover or tap a key to read it, press a real key to see it light up,
+    // "run" does what the key does. Colours: teal = target / look, red = editing and making, cream = flying and viewing, slate = system.
+    const KEYS = {
+      escape: { cap: 'Esc', sub: 'free', cat: 'slate', w: 1.5, title: 'Escape', text: 'Cancels: closes the boolean question, stops a pending spider bar or star line, ends zen.', target: 'Lets go of the target. The camera stays exactly where it is.', edit: 'Forgets the saw points or the sketch line, then leaves the saw or a move mode, then leaves edit mode (the target stays).' },
+      1: { cap: '1', sub: 'union', cat: 'red', text: 'Boolean question: union.', edit: 'Select points: click one, Shift+click adds or takes away. G / S / E then work on them.' },
+      2: { cap: '2', sub: 'A−B', cat: 'red', text: 'Boolean question: A minus B.', edit: 'Select lines (edges).' },
+      3: { cap: '3', sub: 'B−A', cat: 'red', text: 'Boolean question: B minus A.', edit: 'Select faces.' },
+      4: { cap: '4', sub: 'and', cat: 'red', text: 'Boolean question: intersect.', edit: 'Saw: V puts two or three points, Enter cuts the object into closed solids.' },
+      5: { cap: '5', sub: 'cancel', cat: 'red', text: 'Boolean question: cancel.', edit: 'Sketch mode: V draws lines on the surface; Enter (or 5 again) turns the drawing into the mesh. A chain that comes back near its start (within a third of a stroke) becomes a face, an open chain becomes lines.' },
+      '/': { cap: '/', sub: 'solo', cat: 'cream', text: 'Isolate: shows only the model under the cross. Again: the whole scene. In isolated mode M shoots carving bullets.' },
+      '?': { cap: '?', sub: 'help', cat: 'slate', text: 'The help page: modes, keys and the screen. It links to this keyboard map.' },
+      backspace: { cap: '⌫', sub: 'undo', cat: 'slate', w: 2.2, title: 'Backspace', text: 'Undo the last change (same as U).' },
+      tab: { cap: 'Tab', sub: 'next', cat: 'teal', w: 1.6, title: 'Tab', text: 'Targets the object under the cross (like T).', target: 'Next target; Shift+Tab: the previous one. The camera frames it, however small or far.' },
+      q: { cap: 'Q', sub: 'edit', cat: 'red', text: 'Edit mode on the object under the cross (or the target). With neither: a new 1 m cube of the selected material in front of the camera, toward the cursor; Q Q (quickly): a quad sphere instead. Again: leave.' },
+      w: { cap: 'W', sub: 'fwd', cat: 'cream', text: 'Fly forward. Every press is one speed step; S slows down and reverses.', target: 'Closer to the target (stops at its surface).', edit: 'Only with Shift while editing.' },
+      e: { cap: 'E', sub: 'edges', cat: 'cream', text: 'Edges and points on or off.', edit: 'Extrude the selection and grab it at once: a point (1) becomes a line, a line (2) becomes a face, a face (3) is pushed out along its normal. Move the pointer, or type metres; X Y Z lock an axis.' },
+      r: { cap: 'R', sub: 'up', cat: 'cream', text: 'Fly up (speed steps).', target: 'Swing up over the target.', edit: 'Rotate the selection: about the middle of points or faces; with a selected line the line is the axis. X, Y or Z turns about that world axis, a typed number is degrees. (Shift+R flies up.)' },
+      t: { cap: 'T', sub: 'target', cat: 'teal', text: 'Target the object under the cross: the camera turns to it and keeps looking at it. Over empty space: the nearest object.', target: 'Another object re-targets; the target itself or empty space brings the camera back onto the target.', edit: 'Text: with a face selected (3), asks for the words and puts them on it as a new model; the face gives the first letter\'s corner, direction and height. On a text model: fix the words (a double click on it does the same outside edit mode).' },
+      8: { cap: '8', sub: 'vr', cat: 'teal', text: 'VR: two eyes side by side for a phone in a headset holder. The phone turns the view, a tap speeds up, a double tap stops, a long press (or 8, Esc) leaves.' },
+      u: { cap: 'U', sub: 'undo', cat: 'slate', text: 'Undo the last change. Backspace does the same.' },
+      i: { cap: 'I', sub: 'pick', cat: 'red', text: 'Pick the material under the cross (then Ctrl/Cmd+click paints with it).' },
+      o: { cap: 'O', sub: 'bool', cat: 'red', text: 'Boolean: mark an object, then a second one, then choose union, A−B, B−A or intersect (keys 1–5).' },
+      p: { cap: 'P', sub: 'paint', cat: 'red', text: 'The material palette. Ctrl+click (Cmd on a Mac) paints a face, Ctrl+double click the whole object.' },
+      a: { cap: 'A', sub: 'left', cat: 'cream', text: 'Fly left (speed steps).', target: 'Swing left round the target.', edit: 'Select everything (in the point, line or face mode); A A clears the selection. (Shift+A flies left.)' },
+      s: { cap: 'S', sub: 'back', cat: 'cream', text: 'Fly back (speed steps).', target: 'Farther from the target.', edit: 'Scale the selection about its centre; X, Y or Z scales along that world axis only, a typed number is the factor. (Shift+S flies back.)' },
+      d: { cap: 'D', sub: 'right', cat: 'cream', text: 'Fly right (speed steps).', target: 'Swing right round the target.', edit: 'Only with Shift while editing.' },
+      f: { cap: 'F', sub: 'down', cat: 'cream', text: 'Fly down (speed steps).', target: 'Swing down under the target.', edit: 'Fill: the selected points (or the points of the selected lines) become one new face. (Shift+F flies down.)' },
+      g: { cap: 'G', sub: 'grab', cat: 'red', text: 'Grab the target (T) or the object under the cross with the pointer; X, Y or Z locks it to a world axis, a typed number is metres. Click or Enter confirms, Esc cancels. Ctrl+D first makes a copy and grabs that.', edit: 'Grab: moves the selection with the pointer; X, Y or Z locks it to a world axis, a typed number is metres. Click or Enter confirms, Esc cancels.' },
+      9: { cap: '9', sub: 'gpu', cat: 'teal', text: 'Switch between the SVG view and the WebGPU view.' },
+      j: { cap: 'J', sub: 'pose', cat: 'red', text: 'Pose mode on the figure under the cross (or the target): 1 rest, 2 T, 3 wave, 4 sit, 5 phone, 6 walk, 7 run; Enter keeps the pose (one U takes it back), J or Esc leaves and the figure goes back as it was.' },
+      h: { cap: 'H', sub: 'gizmo', cat: 'red', text: 'Move gizmo on the object under the cross: 1st H world axes, 2nd H its own axes, 3rd H off. Drag an arrow to move it.' },
+      ';': { cap: ';', sub: 'freeze', title: '; (é on a Hungarian keyboard)', cat: 'teal', text: 'Freeze: everything that moves stands still (flying, orbiting, dragging the view), so the cursor can work. The speed is kept; the key again carries on with it.' },
+      k: { cap: 'K', sub: 'studio', cat: 'teal', text: 'Studio light: key, fill and rim light that follow the camera.' },
+      l: { cap: 'L', sub: 'light', cat: 'teal', text: 'Light on / off. Off: no light in the scene at all, only emitting surfaces and the edge lines show.', edit: 'Loop: a selected line (2) takes the lines of its loop, a selected face (3) the faces of its loop (L again: the other way round). The light switch stays on its button.' },
+      enter: { cap: 'Enter', sub: 'find', cat: 'teal', w: 2.2, title: 'Enter', text: 'Find: a box in the middle of the screen, type a name, Enter targets it. / starts a command: /l (load) searches the scene list.', edit: 'Saw: cuts along the marked plane. Shift+Enter: the find / command box in the edit mode too.' },
+      shift: { cap: 'Shift', sub: 'paint', cat: 'slate', w: 2.4, title: 'Shift', text: 'Shift+Tab: previous target. Painting is Ctrl+click (Cmd on a Mac).', edit: 'Shift+click adds to the selection or takes from it. Shift+W A S D R F fly (plain, they are edit keys).', run: false },
+      y: { cap: 'Y', sub: 'text', cat: 'red', text: 'Text: type words, Enter puts them down: on the face under the cross (the first letter at the cross), or in front of the camera over empty space.', edit: 'T makes text in edit mode (on the selected face).' },
+      z: { cap: 'Z', sub: 'zen', cat: 'slate', text: 'Zen: hide everything but the model. Z or Esc brings the panels back.' },
+      x: { cap: 'X', sub: 'del', cat: 'red', text: 'Shift+X deletes the object under the cross, in every mode (U brings it back). Alone, during G / S / R, X locks the axis to x.', edit: 'Shift+X deletes the selected points, lines or faces (a point takes its faces, a line the faces on it); with nothing selected, the object under the cross. During G / S: locks the axis to x.' },
+      c: { cap: 'C', sub: 'glow', cat: 'teal', text: 'Glow: emitting materials light their surroundings as local lights (no shadows). With the light off, only they light the scene.' },
+      v: { cap: 'V', sub: 'bar', cat: 'red', text: 'Spider bar: joins two surface points with a thin bar; on the same surface the bars chain, each end starting the next (V, V, V…). In a star map (starship): a star line, a light yellow glowing bar from the centre of one object to the centre of another (V on the first, V on the second); the sky group\'s lines switch shows or hides them.', edit: 'In the lathe (6): puts a contour point on the face plane. Sketches a line from point to point on the surface (sketch mode, 5; Enter then makes faces and lines of the drawing). In saw mode (4): puts a saw point (two on one face: a cut square to it; three: a cut through the triangle).' },
+      7: { cap: '7', sub: 'store', cat: 'teal', text: 'Open or close the store: a second 3D view on the left (a third of the width) with the loose objects (timber stock). The keys go to the view the pointer is over. In the store: target one (T) and press M, and it becomes the model M puts down in the build view.' },
+      n: { cap: 'N', sub: 'smooth', cat: 'teal', text: 'Smooth shading: faces that meet at a shallow angle share their normals.' },
+      m: { cap: 'M', sub: 'place', cat: 'red', text: 'Puts a prism down at the cross (or shoots one into empty space).', solo: 'In isolated mode the prism is a bullet: where it lands it carves A−B out of the surface; if it misses it disappears.' },
+      arrowleft: { cap: '←', sub: '', cat: 'cream', title: 'Arrow left', text: 'Rotate the view left, in steps.' },
+      arrowdown: { cap: '↓', sub: '', cat: 'cream', title: 'Arrow down', text: 'Rotate the view down, in steps.' },
+      arrowup: { cap: '↑', sub: '', cat: 'cream', title: 'Arrow up', text: 'Rotate the view up, in steps.' },
+      arrowright: { cap: '→', sub: '', cat: 'cream', title: 'Arrow right', text: 'Rotate the view right, in steps.' },
+      ' ': { cap: 'Space', sub: 'speed zero', cat: 'cream', w: 7.6, title: 'Space', text: 'Speed zero: stops the flying.', target: 'Speed zero; the target stays.' },
+    };
+    const KEY_ROWS = [
+      ['escape', '1', '2', '3', '4', '5', '7', '8', '9', '/', '?', 'backspace'],
+      ['tab', 'q', 'w', 'e', 'r', 't', 'u', 'i', 'o', 'p'],
+      [1.9, 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', 'enter'],
+      ['shift', 'z', 'x', 'c', 'v', 'n', 'm', 0.4, 'arrowleft', 'arrowdown', 'arrowup', 'arrowright'],
+      [' '],
+    ];
+    const CAT_NAME = { cream: 'fly · view', teal: 'target · look', red: 'edit · make', slate: 'system', free: 'free' };
+    const keyPanel = document.getElementById('keypanel');
+    for (const el of [keyPanel]) new MutationObserver(syncScrim).observe(el, { attributes: true, attributeFilter: ['hidden'] });
+    scrim.addEventListener('click', closeModals);
+    const keyInfo = document.getElementById('keyinfo');
+    const keyboardEl = document.getElementById('kb');
+    const keyRef = {}; // key id -> its button
+    let keyShown = null;
+    const showKey = (id) => {
+      const k = KEYS[id];
+      if (!k) return;
+      keyShown = id;
+      for (const [n, b] of Object.entries(keyRef)) b.classList.toggle('sel', n === id);
+      const row = (cls, label, text, on) => (text ? `<p class="${on ? 'on' : ''}"><span>${label}</span> ${hudText(text)}</p>` : '');
+      keyInfo.innerHTML =
+        `<div class="t"><b>${hudText(k.title ?? k.cap)}</b><em class="${k.cat}">${CAT_NAME[k.cat]}</em></div>` +
+        row('', 'Always', k.text, false) +
+        row('', 'Target mode', k.target, Boolean(locked)) +
+        row('', 'Isolated', k.solo, false) +
+        row('', 'Edit mode', k.edit, editing) +
+        '';
+    };
+    const EVENT_KEY = { escape: 'Escape', backspace: 'Backspace', tab: 'Tab', enter: 'Enter', arrowleft: 'ArrowLeft', arrowdown: 'ArrowDown', arrowup: 'ArrowUp', arrowright: 'ArrowRight' };
+    const pressKey = (id) => {
+      const key = EVENT_KEY[id] ?? id;
+      document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      document.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true, cancelable: true }));
+      refreshKeyContext();
+    };
+    const refreshKeyContext = () => {
+      document.getElementById('keyctx').innerHTML = `${locked ? '<b>target on</b> · ' : ''}${editing ? '<b>edit on</b> · ' : ''}${solo ? '<b>isolated</b> · ' : ''}`;
+      for (const [n, b] of Object.entries(keyRef)) b.classList.toggle('ctx-on', Boolean((locked && KEYS[n].target) || (editing && KEYS[n].edit) || (solo && KEYS[n].solo)));
+      if (keyShown) showKey(keyShown);
+    };
+    {
+      const legend = document.getElementById('keylegend');
+      const swatch = { cream: 'var(--cream)', teal: 'var(--teal)', red: 'var(--red)', slate: 'var(--slate)' };
+      legend.innerHTML = ['cream', 'teal', 'red', 'slate'].map((c) => `<span><i style="background:${swatch[c]}"></i>${CAT_NAME[c]}</span>`).join('') + '<span><i style="border:1px dashed #5b584a"></i>free</span>';
+      for (const r of KEY_ROWS) {
+        const rowEl = document.createElement('div');
+        rowEl.className = 'row';
+        for (const id of r) {
+          if (typeof id === 'number') {
+            const g = document.createElement('span');
+            g.className = 'gap';
+            g.style.width = `calc(var(--u) * ${id})`;
+            rowEl.append(g);
+            continue;
+          }
+          const k = KEYS[id];
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = k.cat;
+          b.style.width = `calc(var(--u) * ${k.w ?? 1})`;
+          b.innerHTML = `${hudText(k.cap)}${k.sub ? `<small>${hudText(k.sub)}</small>` : ''}`;
+          b.setAttribute('aria-label', `${k.title ?? k.cap}: ${k.text || k.edit || ''}`);
+          b.addEventListener('mouseenter', () => showKey(id));
+          b.addEventListener('focus', () => showKey(id));
+          b.addEventListener('click', () => { showKey(id); if (k.run !== false && id !== '?') pressKey(id); });
+          keyRef[id] = b;
+          rowEl.append(b);
+        }
+        keyboardEl.append(rowEl);
+      }
+    }
+    const toggleKeys = (force) => {
+      const open = force ?? keyPanel.hidden;
+      keyPanel.hidden = !open;
+      if (open) {
+        refreshKeyContext();
+        showKey(keyShown ?? 't');
+      }
+    };
+    // real keys light their on-screen twin while the panel is open
+    const keyId = (e) => (e.key === ' ' ? ' ' : e.key.toLowerCase());
+    window.addEventListener('keydown', (e) => {
+      if (keyPanel.hidden) return;
+      const id = keyId(e);
+      if (!keyRef[id]) return;
+      keyRef[id].classList.add('down');
+      showKey(id);
+    }, true);
+    window.addEventListener('keyup', (e) => {
+      if (keyPanel.hidden) return;
+      keyRef[keyId(e)]?.classList.remove('down');
+      setTimeout(refreshKeyContext, 30);
+    }, true);
+    document.getElementById('keys').addEventListener('click', () => toggleHelp());
+    document.getElementById('keyclose').addEventListener('click', () => toggleKeys(false));
+    // Z: zen, only the model
+    const toggleZen = (force) => {
+      const on = force ?? !document.body.classList.contains('zen');
+      document.body.classList.toggle('zen', on);
+      if (on) toggleKeys(false);
+      document.getElementById('zen').classList.toggle('on', on);
+      redraw();
+    };
+    document.getElementById('zen').addEventListener('click', () => toggleZen());
+    document.getElementById('zenOff').addEventListener('click', () => toggleZen(false));
+    document.getElementById('gpuBtn').addEventListener('click', toggleMode);
+    document.getElementById('light').addEventListener('click', turnLight);
+    document.getElementById('bgColor').addEventListener('input', (e) => setBackdrop(e.target.value));
+    document.getElementById('bgPick').addEventListener('contextmenu', (e) => (e.preventDefault(), e.stopPropagation(), setBackdrop(null), setFog(0)));
+    document.getElementById('bgPick').addEventListener('click', (e) => {
+      e.stopPropagation();
+      const pop = document.getElementById('bgPop');
+      pop.hidden = !pop.hidden;
+      if (!pop.hidden) {
+        // over the toolbar, above the swatch (fixed: the toolbar's groups clip what sticks out of them)
+        const r = e.currentTarget.getBoundingClientRect();
+        pop.style.left = `${Math.max(8, Math.min(innerWidth - 250, r.left - 110))}px`;
+        pop.style.bottom = `${innerHeight - r.top + 12}px`;
+      }
+    });
+    document.getElementById('fogRange').addEventListener('input', (e) => setFog(fogFromSlider(+e.target.value)));
+    document.body.append(document.getElementById('bgPop')); // out of the toolbar (its groups clip and stack below the view)
+    document.addEventListener('pointerdown', (e) => {
+      const pop = document.getElementById('bgPop');
+      if (!pop.hidden && !e.target.closest?.('#bgPop, #bgPick')) pop.hidden = true;
+    });
+    showBackdrop();
+    document.getElementById('filmic').addEventListener('click', toggleFilmic);
+    document.getElementById('skyMine').addEventListener('click', (e) => (setSky('mine', !skyShow.mine), e.currentTarget.blur()));
+    document.getElementById('skyOrbit').addEventListener('click', (e) => (setSky('orbit', !skyShow.orbit), e.currentTarget.blur()));
+    document.getElementById('skyIau').addEventListener('click', (e) => (setSky('iau', !skyShow.iau), e.currentTarget.blur()));
+    document.getElementById('freeze').addEventListener('click', toggleFreeze);
+    document.getElementById('filmic').classList.toggle('on', ui.view.glow);
+    document.getElementById('smooth').addEventListener('click', toggleSmooth);
+    document.getElementById('smooth').classList.add('on');
+    document.getElementById('studio').addEventListener('click', toggleStudio);
+    document.getElementById('studio').classList.add('on');
+    document.getElementById('clear').addEventListener('click', clearScene);
+    const exampleEl = document.getElementById('examples');
+    const savedGroup = document.getElementById('savedGroup');
+    const listScenes = (scenes) => {
+      const groups = new Map([...exampleEl.querySelectorAll('optgroup')].map((g) => [g.label, g]));
+      for (const s of scenes) {
+        const o = Object.assign(document.createElement('option'), { value: s.value, textContent: s.label ?? s.value });
+        if (!s.group) { exampleEl.insertBefore(o, savedGroup); continue; }
+        if (!groups.has(s.group)) groups.set(s.group, exampleEl.insertBefore(Object.assign(document.createElement('optgroup'), { label: s.group }), savedGroup));
+        groups.get(s.group).append(o);
+      }
+    };
+    MODELS_INDEX.then((idx) => listScenes(idx.scenes ?? [])).then(() => SHARED_MODELS).then(listScenes);
+    const nameEl = document.getElementById('sceneName');
+    // The scene file: { format: '3draft-scene', version: 1, name, palette: [the materials the faces use], objects: [{ name, mesh, wire? }] }.
+    // The same shape as an example scene, so it loads through the same door: the list holds the examples and what was saved here.
+    // the scene as a file. Instances that are still instances (fitInst) are written as scene format v2: the shape once in
+    // `prototypes`, one short record per object; { plain: true } writes every object as a mesh (v1, for the workshop's MCP).
+    const sceneFile = (name, { plain = false } = {}) => {
+      const used = new Set(allObjects().flatMap((o) => o.mesh.faces.map((f) => f.mat)).filter(Boolean));
+      const protos = new Map(); // key -> prototype
+      const instOut = (o) => {
+        const i = o.inst;
+        if (plain || !i?.proto || typeof i.key !== 'string') return null;
+        const now = i.level === -2 ? i : fitInst(i, o.mesh);
+        if (!now) return null;
+        let key = now.key;
+        for (let n = 2; protos.has(key) && protos.get(key) !== now.proto; n++) key = `${now.key}~${n}`; // (two scenes, one key)
+        protos.set(key, now.proto);
+        const { proto: _p, key: _k, level: _l, mesh: _m, ...rest } = now;
+        return { ...rest, name: o.name, proto: key };
+      };
+      const objects = allObjects().map((o) => {
+        const extra = { ...(o.pickable === false ? { pickable: false } : {}), ...(o.group ? { group: o.group } : {}), ...(o.modular ? { modular: o.modular } : {}), ...(o.asset ? { asset: o.asset } : {}) };
+        const inst = instOut(o);
+        if (inst) return { ...inst, ...extra };
+        return { name: o.name, mesh: o.mesh, ...(o.wire?.length ? { wire: o.wire } : {}), ...textPart(o), ...(o.skyLine ? { skyLine: o.skyLine } : {}), ...extra };
+      });
+      return {
+        format: '3draft-scene',
+        version: protos.size ? 2 : 1,
+        name,
+        ...(sceneUnit ? { unit: sceneUnit } : {}),
+        ...(sceneBackdrop ? { backdrop: sceneBackdrop } : {}),
+        palette: materials.filter((m) => used.has(m.name)).map((m) => ({ ...m })),
+        view: viewOf(),
+        ...(vehicle ? { vehicle } : {}),
+        ...(protos.size ? { prototypes: Object.fromEntries(protos) } : {}),
+        objects,
+        ...(jointsOut().length ? { joints: jointsOut() } : {}),
+        ...(skyFigures.length ? { figures: skyFigures.map(({ id, name, en, lines }) => ({ id, name, en, lines })) } : {}),
+        ...(skyMine.length ? { skyLines: skyMine.map((l) => [l.a, l.b]) } : {}),
+        ...(vvSaved() ? { vvSketch: vvSaved() } : {}),
+        ...(skyPaths.length ? { paths: skyPaths } : {}),
+        ...(sceneMeta ? { metadata: sceneMeta } : {}),
+      };
+    };
+    const showSaved = () => {
+      const names = Object.keys(readSaved()).sort();
+      savedGroup.hidden = !names.length;
+      savedGroup.replaceChildren(...names.map((n) => Object.assign(document.createElement('option'), { value: `saved:${n}`, textContent: n })));
+    };
+    const sceneNote = (text) => {
+      liveEl.textContent = text;
+    };
+    const nameOrDate = () => nameEl.value.trim() || `scene-${new Date().toISOString().slice(0, 16).replace(/[T:]/g, '-')}`;
+    exampleEl.addEventListener('change', async () => {
+      const name = exampleEl.value;
+      exampleEl.value = '';
+      exampleEl.blur(); // so the shortcuts (U, ...) work right away
+      if (name.startsWith('saved:')) nameEl.value = name.slice(6);
+      if (name) await addExample(name).catch((e) => sceneNote(`scene: ${e.message}`));
+    });
+    document.getElementById('sceneSave').addEventListener('click', () => {
+      if (!allObjects().length && !vvSaved()) return sceneNote('nothing to save: the scene is empty'); // (a VV sketch alone is saved too)
+      const name = nameOrDate();
+      try {
+        const all = readSaved();
+        all[name] = sceneFile(name);
+        localStorage.setItem(SAVED_KEY, JSON.stringify(all));
+        nameEl.value = name;
+        showSaved();
+        sceneNote(`saved "${name}" here (${allObjects().length} objects${vv.strokes.length ? `, ${vv.strokes.length} sketch strokes` : ''})`);
+      } catch (e) {
+        sceneNote('could not save here (the browser storage is full or blocked): use f↓');
+      }
+    });
+    document.getElementById('sceneForget').addEventListener('click', () => {
+      const name = nameEl.value.trim();
+      const all = readSaved();
+      if (!(name in all)) return sceneNote(`no saved scene called "${name}"`);
+      delete all[name];
+      try {
+        localStorage.setItem(SAVED_KEY, JSON.stringify(all));
+      } catch {}
+      showSaved();
+      sceneNote(`forgot "${name}"`);
+    });
+    document.getElementById('sceneDown').addEventListener('click', () => {
+      if (!allObjects().length && !vvSaved()) return sceneNote('nothing to save: the scene is empty'); // (a VV sketch alone is saved too)
+      const name = nameOrDate();
+      const url = URL.createObjectURL(new Blob([JSON.stringify(sceneFile(name))], { type: 'application/json' }));
+      const a = Object.assign(document.createElement('a'), { href: url, download: `${name.replace(/[^\w.-]+/g, '-')}.3draft` });
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+    // ---- svg export (the svg button): the view as one SVG picture, or an animated SVG: a turntable round the middle (from / to
+    // in degrees), or a part of the loaded story's timeline (from / to in seconds). Every frame is drawn by renderView, as
+    // the SVG view mode draws; src/svg-anim.js joins the frames (SMIL: it plays in a browser without script). The MCP has
+    // the same as the export_svg tool.
+    const svgPanelEl = document.getElementById('svgPanel');
+    const svgEl = (id) => document.getElementById(id);
+    const SVG_MAX_BYTES = 60e6; // an animated SVG stops growing here (a browser still opens it)
+    const svgNote = (t) => (svgEl('svgNote').textContent = t);
+    const svgNum = (id, lo, hi, d) => {
+      const v = Number(svgEl(id).value);
+      return Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : d;
+    };
+    // The part of the drawing square that is on screen (the square covers the stage and is cut at its sides): the export shows
+    // the same, `width` is the picture's width, the square is drawn larger behind it and cut with the viewBox.
+    const svgVisible = () => {
+      const f = frame.getBoundingClientRect(), st = stage.getBoundingClientRect();
+      if (!f.width || !f.height) return [0, 0, 1, 1];
+      const x0 = Math.max(0, (st.left - f.left) / f.width), y0 = Math.max(0, (st.top - f.top) / f.height);
+      const x1 = Math.min(1, (st.right - f.left) / f.width), y1 = Math.min(1, (st.bottom - f.top) / f.height);
+      return x1 - x0 > 0.05 && y1 - y0 > 0.05 ? [x0, y0, x1 - x0, y1 - y0] : [0, 0, 1, 1];
+    };
+    const svgLook = () => {
+      const width = Math.round(svgNum('svgSize', 128, 2400, 800));
+      const vis = svgVisible();
+      const size = Math.min(4096, Math.round(width / vis[2])); // the drawing square
+      return {
+        width,
+        size,
+        crop: vis.map((v) => v * size),
+        colors: svgEl('svgColors').value,
+        background: svgBackground(svgEl('svgBg').value),
+        ...(svgEl('svgEdges').value === 'off' ? { stroke: 'none' } : {}),
+      };
+    };
+    const svgCut = (svg, look) => (look.crop ? cropSvg(svg, look.crop) : svg);
+    // the GPU frame behind the lit colours: its own WebGL2 canvas off screen, the view's light switches, no edges, no marks
+    const svgGpu = { canvas: document.createElement('canvas'), g: null, tried: null };
+    const svgGpuReady = () => (svgGpu.tried ??= createGl(svgGpu.canvas).then((g) => (svgGpu.g = g)).catch(() => null));
+    let svgLitCount = { lit: 0, kept: 0, flat: false };
+    const svgShade = async (svg, mesh, view, fitArg, look, palette) => {
+      const g = await svgGpuReady();
+      if (!g || !mesh.positions.length) return ((svgLitCount.flat = !g), svg);
+      const a = lightAngle;
+      const img = await g.pixels(mesh, view, {
+        size: look.size, dpr: 1, fit: fitArg, palette, background: [0, 0, 0],
+        smooth: ui.view.smooth ? 40 : 0, studio: ui.view.studio, unlit: !ui.view.light, glow: false, edges: false,
+        material: sceneMaterial, light: { direction: [Math.sin(a) * 0.6, 0.8, Math.cos(a) * 0.6] },
+      });
+      const r = litSvg(svg, img, { scale: img.width / look.size });
+      svgLitCount.lit += r.lit;
+      svgLitCount.kept += r.kept;
+      return r.svg;
+    };
+    const svgDraw = async (mesh, view, fitArg, look, palette = paletteMap) => {
+      const svg = renderView(mesh, { ...view, name: '' }, { size: look.size, fit: fitArg, occlude: true, points: false, palette, background: look.background, ...(look.stroke ? { stroke: look.stroke } : {}) });
+      return look.colors === 'lit' ? svgShade(svg, mesh, view, fitArg, look, palette) : svg;
+    };
+    const svgLitNote = (look) => (look.colors !== 'lit' ? '' : svgLitCount.flat ? ' · no GPU here: flat colours' : ' · lit colours from the GPU');
+    const svgName = () => (nameEl.value.trim() || story?.doc.metadata?.title || 'spider-paint').replace(/[^\w.-]+/g, '-');
+    const svgDownload = (text, file) => {
+      const url = URL.createObjectURL(new Blob([text], { type: 'image/svg+xml' }));
+      const a = Object.assign(document.createElement('a'), { href: url, download: file });
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+    const svgKB = (n) => (n > 2e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+    // the motion's from / to: degrees for a turntable, seconds of the story
+    const svgKindShow = (reset = false) => {
+      const st = svgEl('svgKind').value === 'story';
+      svgEl('svgFromLab').textContent = st ? 'from (s)' : 'from (°)';
+      svgEl('svgToLab').textContent = st ? 'to (s)' : 'to (°)';
+      svgEl('svgStoryRow').hidden = !st;
+      if (!reset) return;
+      if (st && story) {
+        const d = story.doc.timeline.durationMs / 1000;
+        svgEl('svgFrom').value = '0';
+        svgEl('svgTo').value = String(+d.toFixed(2));
+        svgEl('svgSeconds').value = String(+Math.max(0.1, d).toFixed(2));
+        svgEl('svgFrames').value = String(Math.max(2, Math.min(240, Math.round(d * 10))));
+        svgEl('svgLoop').value = '0';
+      } else if (!st) {
+        svgEl('svgFrom').value = '0';
+        svgEl('svgTo').value = '360';
+        svgEl('svgFrames').value = '36';
+        svgEl('svgSeconds').value = '4';
+        svgEl('svgLoop').value = '1';
+      }
+    };
+    svgEl('svgKind').addEventListener('change', () => {
+      if (svgEl('svgKind').value === 'story' && !story) svgNote('no story is loaded: open one in the Stories panel (or the + scene list), then come back');
+      svgKindShow(true);
+    });
+    svgEl('svgFromNow').addEventListener('click', () => story && (svgEl('svgFrom').value = String(+(story.t / 1000).toFixed(3))));
+    svgEl('svgToNow').addEventListener('click', () => story && (svgEl('svgTo').value = String(+(story.t / 1000).toFixed(3))));
+    svgEl('svgWhole').addEventListener('click', () => svgKindShow(true));
+    svgEl('svgBtn').addEventListener('click', () => {
+      openSide(svgPanelEl);
+      if (svgPanelEl.hidden) return;
+      if (svgEl('svgKind').value === 'story' && !story) svgEl('svgKind').value = 'turntable';
+      svgKindShow(false);
+      svgNote(story ? `story loaded: ${story.doc.metadata?.title ?? 'untitled'} (${(story.doc.timeline.durationMs / 1000).toFixed(1)} s)` : '');
+    });
+    svgEl('svgClose').addEventListener('click', () => closeSide());
+    svgEl('stSvg').addEventListener('click', () => {
+      // from the story bar: the panel on the story's timeline (the whole story to begin with)
+      const was = svgEl('svgKind').value;
+      svgEl('svgKind').value = 'story';
+      if (svgPanelEl.hidden) svgEl('svgBtn').click();
+      else closeSide();
+      if (was !== 'story') svgKindShow(true);
+    });
+    // one picture: the view now
+    const svgPicture = async (look = svgLook()) => {
+      if (!svgCam || !scene.positions.length) throw new Error('nothing to draw: the view is empty');
+      svgLitCount = { lit: 0, kept: 0, flat: false };
+      return svgCut(titledSvg(await svgDraw(scene, orbit_({ yaw: svgCam.yaw, pitch: svgCam.pitch }), svgCam.fit, look), svgName()), look);
+    };
+    svgEl('svgSave').addEventListener('click', async () => {
+      try {
+        const look = svgLook();
+        const text = await svgPicture(look);
+        svgDownload(text, `${svgName()}.svg`);
+        svgNote(`saved ${svgName()}.svg (${svgKB(text.length)})${svgLitNote(look)}`);
+      } catch (e) {
+        svgNote(e.message);
+      }
+    });
+    // the frames of a motion: a turntable round the view's middle, or the story's moments (its own camera when the Stories
+    // panel's camera is on, as the player shows it)
+    const svgShots = async ({ kind, from, to, frames, loop }, shoot, progress = () => {}) => {
+      if (kind === 'story') {
+        if (!story) throw new Error('no story is loaded (Stories panel)');
+        const doc = story.doc;
+        const d = doc.timeline.durationMs;
+        const pal = { ...Object.fromEntries((doc.scene.palette ?? []).map(({ name, ...m }) => [name, m])), ...paletteMap };
+        const ownCam = stOn('stCam') && !story.cutaway && !story.focus;
+        const v = doc.presentation?.views?.find((x) => x.id === story.focus);
+        for (const [k, t] of spread(Math.max(0, Math.min(d, from * 1000)), Math.max(0, Math.min(d, to * 1000)), frames).entries()) {
+          let objects = storyFormat.sceneAt(doc, t);
+          if (story.cutaway) objects = objects.filter((o) => !stMatch(o.name, doc.presentation?.cutaway?.excludePrefixes));
+          if (v) objects = objects.filter((o) => stMatch(o.name, v.includePrefixes) && !stMatch(o.name, v.excludePrefixes));
+          const cam = ownCam ? storyView(storyFormat.cameraAt(doc, t), { orbit: orbitView, makeCamera }) : { view: orbit_({ yaw: svgCam.yaw, pitch: svgCam.pitch }), fit: svgCam.fit };
+          await shoot(objects.length ? merge(...objects.map((o) => o.mesh)) : { positions: [], faces: [] }, cam.view, cam.fit, pal);
+          progress(k + 1);
+          await new Promise((r) => setTimeout(r, 0)); // (the page stays alive between frames)
+        }
+        return;
+      }
+      if (!svgCam || !scene.positions.length) throw new Error('nothing to draw: the view is empty');
+      const full = loop && Math.abs(to - from) % 360 < 1e-9 && to !== from; // a whole turn: the last frame would be the first again
+      for (const [k, deg] of spread(from, to, frames, full).entries()) {
+        await shoot(scene, orbit_({ yaw: svgCam.yaw + (deg * Math.PI) / 180, pitch: svgCam.pitch }), svgCam.fit, paletteMap);
+        progress(k + 1);
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    };
+    const svgFrames = async ({ look, progress, ...motion }) => {
+      const out = [];
+      let bytes = 0;
+      await svgShots(motion, async (mesh, view, fitArg, pal) => {
+        const svg = await svgDraw(mesh, view, fitArg, look, pal);
+        out.push(svg);
+        bytes += svg.length;
+        if (bytes > SVG_MAX_BYTES) throw new Error(`more than ${svgKB(SVG_MAX_BYTES)} after ${out.length} frames: fewer frames, a smaller size, or a shorter part`);
+      }, progress);
+      return out;
+    };
+    // the same motion as an animated GIF: GPU frames on a see-through background, cut to where the model is (all frames
+    // together) plus a little room; the width is about the picture's (the drawing square is the svg's)
+    const GIF_MAX_PIXELS = 1.2e8;
+    const gifOf = async ({ look, progress, seconds, ...motion }) => {
+      const g = await svgGpuReady();
+      if (!g) throw new Error('no GPU here (WebGL2): a GIF needs one');
+      const a = lightAngle;
+      const shots = [];
+      await svgShots(motion, async (mesh, view, fitArg, pal) => {
+        if (shots.length && shots.length * look.size * look.size > GIF_MAX_PIXELS) throw new Error('too many pixels: fewer frames or a smaller size');
+        const img = await g.pixels(mesh, view, {
+          size: look.size, dpr: 1, fit: fitArg, palette: pal, transparent: true, background: [0, 0, 0],
+          smooth: ui.view.smooth ? 40 : 0, studio: ui.view.studio, unlit: !ui.view.light, glow: false, edges: look.stroke !== 'none',
+          material: sceneMaterial, light: { direction: [Math.sin(a) * 0.6, 0.8, Math.cos(a) * 0.6] },
+        });
+        shots.push(img);
+      }, progress);
+      const box0 = visibleBox(shots, 0);
+      if (!box0) throw new Error('nothing visible in the frames');
+      const box = visibleBox(shots, Math.max(6, Math.round(Math.max(box0.w, box0.h) * 0.06)));
+      return encodeGif(shots, { box, delay: seconds / shots.length, loop: motion.loop, premultiplied: true });
+    };
+    let svgBusy = false;
+    svgEl('svgAnim').addEventListener('click', async () => {
+      if (svgBusy) return;
+      const kind = svgEl('svgKind').value;
+      const opts = {
+        kind,
+        from: svgNum('svgFrom', -1e6, 1e6, 0),
+        to: svgNum('svgTo', -1e6, 1e6, kind === 'story' ? 0 : 360),
+        frames: Math.round(svgNum('svgFrames', 2, 240, 36)),
+        loop: svgEl('svgLoop').value === '1',
+        look: svgLook(),
+      };
+      svgBusy = true;
+      svgEl('svgAnim').disabled = true;
+      try {
+        svgLitCount = { lit: 0, kept: 0, flat: false };
+        const frames = await svgFrames({ ...opts, progress: (k) => svgNote(`drawing frame ${k} / ${opts.frames}…`) });
+        const text = svgCut(animatedSvg(frames, { size: opts.look.size, seconds: svgNum('svgSeconds', 0.1, 600, 4), loop: opts.loop, title: svgName() }), opts.look);
+        const file = `${svgName()}-${kind}.svg`;
+        svgDownload(text, file);
+        svgNote(`saved ${file}: ${frames.length} frames, ${svgKB(text.length)}${svgLitNote(opts.look)}`);
+      } catch (e) {
+        svgNote(e.message);
+      } finally {
+        svgBusy = false;
+        svgEl('svgAnim').disabled = false;
+      }
+    });
+    svgEl('svgGif').addEventListener('click', async () => {
+      if (svgBusy) return;
+      const kind = svgEl('svgKind').value;
+      const opts = {
+        kind,
+        from: svgNum('svgFrom', -1e6, 1e6, 0),
+        to: svgNum('svgTo', -1e6, 1e6, kind === 'story' ? 0 : 360),
+        frames: Math.round(svgNum('svgFrames', 2, 240, 36)),
+        loop: svgEl('svgLoop').value === '1',
+        seconds: svgNum('svgSeconds', 0.1, 600, 4),
+        look: svgLook(),
+      };
+      svgBusy = true;
+      svgEl('svgAnim').disabled = svgEl('svgGif').disabled = true;
+      try {
+        const bytes = await gifOf({ ...opts, progress: (k) => svgNote(`drawing frame ${k} / ${opts.frames}…`) });
+        const file = `${svgName()}-${kind}.gif`;
+        const url = URL.createObjectURL(new Blob([bytes], { type: 'image/gif' }));
+        const el = Object.assign(document.createElement('a'), { href: url, download: file });
+        document.body.append(el);
+        el.click();
+        el.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        const w = bytes[6] | (bytes[7] << 8), h = bytes[8] | (bytes[9] << 8);
+        svgNote(`saved ${file}: ${opts.frames} frames, ${w}×${h}, ${svgKB(bytes.length)}`);
+      } catch (e) {
+        svgNote(e.message);
+      } finally {
+        svgBusy = false;
+        svgEl('svgAnim').disabled = svgEl('svgGif').disabled = false;
+      }
+    });
+    const sceneFileEl = document.getElementById('sceneFile');
+    document.getElementById('sceneOpen').addEventListener('click', () => sceneFileEl.click());
+    sceneFileEl.addEventListener('change', async () => {
+      const f = sceneFileEl.files?.[0];
+      sceneFileEl.value = '';
+      if (!f) return;
+      try {
+        const data = JSON.parse(await f.text());
+        if (data?.format === storyFormat.FORMAT) return void (await openStory(data)); // a story (Spider Build, .build.json)
+        if (data?.format === '3draft-sky') return void (await loadScene(fromSky(data))); // a sky catalogue (sky.md)
+        if (!Array.isArray(data?.objects) || data.format === '3draft-recording') throw new Error('this is not a scene file');
+        if (data.name) nameEl.value = data.name;
+        await loadScene(data);
+      } catch (e) {
+        sceneNote(`file: ${e.message}`);
+      }
+    });
+    // ---- Story mode: a Spider Build v2 file (.build.json, app/story.js; the spec is src/spider-build/spider-build-v2.md).
+    // A recorded build on a millisecond timeline with three independent tracks: construction (each step's resulting objects:
+    // replay applies them, it does not run the tools), camera (keyframes, cut / linear / smoothstep) and narration (text and
+    // audio cues; channels chapter, operation, voiceover). Loading one (the + scene list's stories, f↑ with a .build.json, MCP
+    // view_example story:name) clears the scene and turns the console into a player: the scene and sys groups give way, the xr
+    // group holds play / pause, steps, the beginning / the end, the speed, the time slider, help and leave, and the switches
+    // info (the story panel), cam (the recorded camera; off: look round freely) and text (captions and voice). The objects of
+    // the moment are the scene's host objects (applyScene); a moved index reloads them, seeking back rebuilds from the start.
+    // Keys while a story is open: Space play / pause, ← → a step, Home / End.
+    let story = null; // { doc, t, index, playing, last, loadedKey, cutaway, focus, raf }
+    const stAudio = new Map();
+    const stEl = (id) => document.getElementById(id);
+    const stFmt = (ms) => `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`;
+    const stOn = (id) => stEl(id).classList.contains('on');
+    const stMatch = (name, pre) => (pre ?? []).some((p) => name.startsWith(p));
+    const stChapterAt = (t) => story.doc.chapters.find((c) => c.startMs <= t && t < c.endMs) ?? story.doc.chapters.at(-1);
+    const stAudioStop = () => stAudio.forEach((a) => a.pause());
+    const stAudioSync = (cues, force) => {
+      const active = new Set();
+      if (story.playing && stOn('stText'))
+        for (const cue of cues.filter((c) => c.audio)) {
+          active.add(cue.id);
+          let a = stAudio.get(cue.id);
+          if (!a) {
+            const asset = story.doc.assets.audio?.[cue.audio.assetId];
+            if (!asset) continue;
+            a = new Audio(new URL(asset.uri, story.base).href);
+            a.preload = 'auto';
+            stAudio.set(cue.id, a);
+          }
+          const want = (story.t - cue.startMs + (cue.audio.offsetMs ?? 0)) / 1000;
+          a.playbackRate = Number(stEl('stSpeed').value);
+          a.volume = cue.audio.volume ?? 1;
+          if (Number.isFinite(a.duration) && want >= a.duration) {
+            a.pause();
+            continue;
+          }
+          if (force || Math.abs(a.currentTime - want) > 0.3) a.currentTime = want;
+          if (a.paused) a.play().catch(() => {});
+        }
+      for (const [id, a] of stAudio) if (!active.has(id)) a.pause();
+    };
+    const stShow = (t, force = false) => {
+      if (!story) return;
+      const doc = story.doc;
+      story.t = Math.max(0, Math.min(t, doc.timeline.durationMs));
+      const index = storyFormat.constructionIndexAtTime(doc, story.t);
+      const key = `${index}|${story.cutaway}|${story.focus}`;
+      const cpuAnimation = doc.tracks.animation && (ui.render.mode !== 'gpu' || !gpu);
+      if (force || key !== story.loadedKey || cpuAnimation) {
+        let objects = storyFormat.constructionAt(doc, story.t);
+        if (story.cutaway) objects = objects.filter((o) => !stMatch(o.name, doc.presentation?.cutaway?.excludePrefixes));
+        const v = doc.presentation?.views?.find((x) => x.id === story.focus);
+        if (v) objects = objects.filter((o) => stMatch(o.name, v.includePrefixes) && !stMatch(o.name, v.excludePrefixes));
+        storySkin = cpuAnimation ? null : storyFormat.animationSkin(doc, objects);
+        if (cpuAnimation) objects = storyFormat.sceneAt(doc, story.t).filter((o) => objects.some((b) => b.name === o.name));
+        applyScene({ objects });
+        story.loadedKey = key;
+        story.count = objects.length;
+      }
+      story.index = index;
+      if (storySkin) storyFormat.animationAt(doc, story.t, storySkin.bones, storySkin.emission);
+      if (stOn('stCam') && !story.cutaway && !story.focus) {
+        const c = storyFormat.cameraAt(doc, story.t);
+        lookFrom(c.eye, c.yaw, c.pitch);
+        roll = ((c.roll ?? 0) * Math.PI) / 180;
+        story.cameraFov = c.fov === undefined ? undefined : (c.fov * Math.PI) / 180;
+      } else {
+        story.cameraFov = undefined;
+      }
+      // the narration of the moment: the chapter's text, the operation captions (and voiceover) under the view
+      const cues = storyFormat.narrationAt(doc, Math.min(story.t, Math.max(0, doc.timeline.durationMs - 0.001)));
+      const ch = stChapterAt(story.t);
+      const text = stOn('stText');
+      const said = (pred) => cues.filter(pred).map((c) => c.text).filter(Boolean).join('\n');
+      const op = said((c) => c.channel !== 'chapter');
+      stEl('storyCaption').hidden = !text || (!op && !ch);
+      stEl('stCapTitle').textContent = ch?.title ?? '';
+      stEl('stCapText').textContent = op;
+      stEl('stChapterText').textContent = text ? said((c) => c.channel === 'chapter') : 'Narration is off.';
+      stEl('stAction').textContent = text ? op || (doc.tracks.animation ? 'Animated scene.' : index ? 'Construction in progress.' : 'The scene is empty.') : `${index} construction steps applied.`;
+      stEl('stChapter').value = ch?.id ?? '';
+      const steps = doc.tracks.construction.steps;
+      stEl('stMeta').textContent = `${doc.tracks.animation ? `${doc.tracks.animation.channels.length} animation channels` : `${index} / ${steps.length} steps`} · ${story.count ?? 0} objects · ${stFmt(story.t)} / ${stFmt(doc.timeline.durationMs)} · ${doc.metadata.units ?? ''}`;
+      const step = steps[index - 1];
+      if (step) {
+        const args = { ...step.command?.args };
+        if (args.positions) ((args.vertexCount = args.positions.length), delete args.positions);
+        if (args.faces) ((args.faceCount = args.faces.length), delete args.faces);
+        stEl('stDetails').textContent = JSON.stringify({ id: step.id, timeMs: step.timeMs, tool: step.command?.tool, args }, null, 2);
+      } else stEl('stDetails').textContent = '';
+      const slider = stEl('stTime');
+      slider.max = String(doc.timeline.durationMs);
+      if (document.activeElement !== slider) slider.value = String(story.t);
+      stEl('stClock').textContent = `${stFmt(story.t)} / ${stFmt(doc.timeline.durationMs)}`;
+      stEl('stPrev').disabled = story.t === 0;
+      stEl('stNext').disabled = doc.tracks.animation ? story.t >= doc.timeline.durationMs : index === steps.length;
+      for (const b of stEl('stViews').querySelectorAll('[data-view]')) {
+        const v = doc.presentation?.views?.find((x) => x.id === b.dataset.view);
+        if (v) b.disabled = story.t < (v.availableFromMs ?? 0);
+        const active = b.dataset.view === (story.focus ?? (story.cutaway ? 'cutaway' : 'exterior'));
+        b.classList.toggle('teal', active);
+        b.classList.toggle('slate', !active);
+      }
+      stEl('stPlayIcon').setAttribute('d', story.playing ? 'M7 5h3v14H7zM14 5h3v14h-3z' : 'M8 5l11 7-11 7z');
+      stAudioSync(cues, force);
+      redraw();
+    };
+    const stTick = (now) => {
+      if (!story?.playing) return;
+      const dt = now - story.last;
+      story.last = now;
+      stShow(story.t + dt * Number(stEl('stSpeed').value));
+      if (story.t >= story.doc.timeline.durationMs) stPause();
+      else story.raf = requestAnimationFrame(stTick);
+    };
+    const stPause = () => {
+      if (!story) return;
+      story.playing = false;
+      cancelAnimationFrame(story.raf);
+      stAudioStop();
+      stShow(story.t);
+    };
+    const stPlay = () => {
+      if (!story) return;
+      if (story.playing) return stPause();
+      if (story.t >= story.doc.timeline.durationMs) ((story.cutaway = false), (story.focus = null), stShow(0, true));
+      story.playing = true;
+      story.last = performance.now();
+      stShow(story.t);
+      story.raf = requestAnimationFrame(stTick);
+    };
+    const stSeek = (t) => {
+      if (!story) return;
+      story.playing = false;
+      cancelAnimationFrame(story.raf);
+      stAudioStop();
+      story.focus = null;
+      stShow(t, true);
+      if (story.cutaway) stPreset(story.doc.presentation?.cutaway?.cameraPreset);
+    };
+    // a step: the next step's time; back: the time of the group before (steps of one timestamp are one group)
+    const stStep = (dir) => {
+      if (!story) return;
+      if (story.doc.tracks.animation) {
+        const times = story.doc.chapters.map((c) => c.startMs);
+        return stSeek(dir > 0 ? times.find((t) => t > story.t) ?? story.doc.timeline.durationMs : times.filter((t) => t < story.t).at(-1) ?? 0);
+      }
+      const steps = story.doc.tracks.construction.steps;
+      if (dir > 0) return stSeek(steps[story.index]?.timeMs ?? story.doc.timeline.durationMs);
+      const before = steps.filter((x) => x.timeMs < (steps[story.index - 1]?.timeMs ?? 0));
+      stSeek(before.at(-1)?.timeMs ?? 0);
+    };
+    const stPreset = (id) => {
+      const c = id && story.doc.tracks.camera.presets?.[id];
+      if (c) lookFrom(c.eye, c.yaw, c.pitch);
+    };
+    const stView = (id) => {
+      const doc = story.doc;
+      if (id === 'exterior' || id === 'cutaway') {
+        story.focus = null;
+        story.cutaway = id === 'cutaway';
+        stShow(story.t, true);
+        if (story.cutaway) stPreset(doc.presentation?.cutaway?.cameraPreset);
+        else {
+          const c = storyFormat.cameraAt(doc, story.t);
+          lookFrom(c.eye, c.yaw, c.pitch);
+        }
+        return;
+      }
+      const v = doc.presentation?.views?.find((x) => x.id === id);
+      if (!v) return;
+      story.playing = false;
+      cancelAnimationFrame(story.raf);
+      story.focus = id;
+      story.cutaway = true;
+      stShow(story.t, true);
+      stPreset(v.cameraPreset);
+    };
+    // presentation.background ('transparent' | '#rrggbb'): the GPU clears to it (storyBackdrop) and the page round the canvas follows it
+    const applyStoryBackground = (bg) => {
+      storyBackdrop = bg === 'transparent' ? 'transparent' : /^#[0-9a-f]{6}$/i.test(bg ?? '') ? [1, 3, 5].map((i) => parseInt(bg.slice(i, i + 2), 16) / 255) : null;
+      if (!storyBackdrop) bg = null;
+      document.body.classList.toggle('story-bg', Boolean(bg));
+      if (bg) document.documentElement.style.setProperty('--story-bg', bg === 'transparent' ? 'transparent' : bg);
+      else document.documentElement.style.removeProperty('--story-bg');
+    };
+    const openStory = async (raw, base = location.href) => {
+      let doc;
+      try {
+        doc = storyFormat.normalizeBuildDocument(raw);
+      } catch (e) {
+        return sceneNote(`story: ${e.message}`);
+      }
+      if (story) await closeStory(false);
+      setVehicle(null);
+      await loadScene({ ...doc.scene.environment, palette: doc.scene.palette ?? [], objects: doc.scene.environment?.objects ?? [], vehicle: null }, true);
+      renderOrigin = null;
+      story = { doc, base, t: 0, index: -1, playing: false, last: 0, loadedKey: '', cutaway: false, focus: null, raf: 0, count: 0 };
+      document.body.classList.add('story');
+      applyStoryBackground(doc.presentation?.background);
+      stEl('stTitle').textContent = doc.metadata.title ?? 'Story';
+      stEl('stChapter').replaceChildren(...doc.chapters.map((c) => Object.assign(document.createElement('option'), { value: c.id, textContent: c.title })));
+      stEl('stChapter').hidden = !doc.chapters.length;
+      const views = [['exterior', 'exterior'], ...(doc.presentation?.cutaway ? [['cutaway', 'cutaway']] : []), ...(doc.presentation?.views ?? []).map((v) => [v.id, v.title])];
+      stEl('stViews').replaceChildren(
+        ...(views.length > 1 ? views : []).map(([id, title]) => {
+          const b = Object.assign(document.createElement('button'), { type: 'button', className: 'slate', textContent: title, onclick: () => stView(id) });
+          b.dataset.view = id;
+          return b;
+        }),
+      );
+      stShow(0, true);
+    };
+    // leaving: the model of the moment (the whole of it, not the cutaway) stays in the scene as ordinary objects; the eye stays
+    const closeStory = async (keep = true) => {
+      if (!story) return;
+      stPause();
+      stAudioStop();
+      stAudio.clear();
+      const model = keep ? storyFormat.sceneAt(story.doc, story.t) : [];
+      const environment = story.doc.scene.environment;
+      const palette = story.doc.scene.palette;
+      story = null;
+      storySkin = null;
+      document.body.classList.remove('story');
+      applyStoryBackground(null);
+      stEl('storyCaption').hidden = true;
+      storyPanelEl.hidden = true;
+      stEl('stInfo').classList.remove('on');
+      applyScene({ objects: [] });
+      if (model.length) {
+        const eye = eyeNow(), y = (yaw * 180) / Math.PI, p = (pitch * 180) / Math.PI;
+        await loadScene({ ...environment, palette, objects: [...(environment?.objects ?? []), ...model], vehicle: null }, true);
+        lookFrom(eye, y, p);
+      }
+    };
+    stEl('stPlay').addEventListener('click', (e) => (stPlay(), e.currentTarget.blur()));
+    stEl('stPrev').addEventListener('click', (e) => (stStep(-1), e.currentTarget.blur()));
+    stEl('stNext').addEventListener('click', (e) => (stStep(1), e.currentTarget.blur()));
+    stEl('stStart').addEventListener('click', (e) => (stSeek(0), e.currentTarget.blur()));
+    stEl('stEnd').addEventListener('click', (e) => (stSeek(story?.doc.timeline.durationMs ?? 0), e.currentTarget.blur()));
+    stEl('stTime').addEventListener('input', (e) => stSeek(Number(e.target.value)));
+    stEl('stTime').addEventListener('change', (e) => e.target.blur());
+    stEl('stSpeed').addEventListener('change', (e) => e.target.blur());
+    stEl('stChapter').addEventListener('change', (e) => {
+      const c = story?.doc.chapters.find((x) => x.id === e.target.value);
+      if (c) stSeek(c.startMs);
+      e.target.blur();
+    });
+    stEl('stHelp').addEventListener('click', (e) => (toggleKeys(), e.currentTarget.blur()));
+    stEl('stExit').addEventListener('click', (e) => (closeStory(), e.currentTarget.blur()));
+    stEl('stInfo').addEventListener('click', (e) => {
+      const on = storyPanelEl.hidden;
+      openSide(storyPanelEl, on);
+      e.currentTarget.classList.toggle('on', on);
+      e.currentTarget.blur();
+    });
+    stEl('storyClose').addEventListener('click', () => ((storyPanelEl.hidden = true), stEl('stInfo').classList.remove('on')));
+    for (const id of ['stCam', 'stText'])
+      stEl(id).addEventListener('click', (e) => {
+        e.currentTarget.classList.toggle('on');
+        e.currentTarget.blur();
+        if (story) stShow(story.t, id === 'stText');
+      });
+    // the player's keys come first while a story is open (not while typing); Space stays the speed stop
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        if (!story || e.ctrlKey || e.metaKey || e.altKey || ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
+        const act = { ArrowLeft: () => stStep(-1), ArrowRight: () => stStep(1), Home: () => stSeek(0), End: () => stSeek(story.doc.timeline.durationMs) }[e.key];
+        if (!act) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        act();
+      },
+      true,
+    );
+    const mergeSw = document.getElementById('mergeSw');
+    mergeSw.addEventListener('click', () => (ui.view.merge = !ui.view.merge)); // (kept in localStorage by uiRender)
+    nameEl.addEventListener('keydown', (e) => e.stopPropagation()); // typing a name is not a command
+    showSaved();
+    // ?ply=name: a scene saved here under that name opens in zen at once, standing alone (nothing found: the page starts as usual)
+    const plyName = (() => {
+      const n = new URLSearchParams(location.search).get('ply');
+      return n && readSaved()[n] ? n : null;
+    })();
+    // ---- The commands of the Enter box (UI-less: Enter, /, a word). Every one does what a button or a key already does.
+    {
+      const click = (id) => document.getElementById(id).click();
+      const said = () => liveEl.textContent;
+      const onOff = (key, label) => ({
+        names: [label],
+        hint: `${label} on / off`,
+        bare: 'switch it',
+        choices: () => [{ label: 'on', value: 'on', right: ui.view[key] ? 'now' : '' }, { label: 'off', value: 'off', right: ui.view[key] ? '' : 'now' }],
+        run: (a) => {
+          ui.view[key] = a === 'on' ? true : a === 'off' ? false : !ui.view[key];
+          return `${label}: ${ui.view[key] ? 'on' : 'off'}`;
+        },
+      });
+      // a button whose work ends in the svg panel's note: press it, wait for the note
+      const svgRun = async (id) => {
+        svgNote('');
+        cmdToast('busy', 'drawing…');
+        click(id);
+        const t0 = performance.now();
+        for (;;) {
+          await new Promise((r) => setTimeout(r, 120));
+          const n = svgEl('svgNote').textContent;
+          if (n && !n.startsWith('drawing') && !svgBusy) return n;
+          if (n.startsWith('drawing')) cmdToast('busy', n);
+          if (performance.now() - t0 > 180000) throw new Error('took too long');
+        }
+      };
+      const nums = (a) => (a.match(/-?\d+(\.\d+)?/g) ?? []).map(Number);
+      const mat = () => materials[ui.paint.current];
+      const VIEWS = { front: [0, 0], back: [Math.PI, 0], right: [Math.PI / 2, 0], left: [-Math.PI / 2, 0], side: [Math.PI / 2, 0], top: [0, Math.PI / 2 - 1e-3], bottom: [0, -Math.PI / 2 + 1e-3], iso: [-Math.PI / 4, Math.atan(1 / Math.SQRT2)] };
+      let helpList = [];
+      // /import: models from public, key-free libraries (src/import/assets.js: OmniMod's Kenney + KayKit OBJ, 3DAssets.dev GLB),
+      // a model URL (OBJ + MTL, glTF, GLB, STL, PLY) or a Protein Data Bank entry (pdb:1BNA). Geometry only: a textured model
+      // keeps its texture's colours as face colours. The chosen model floats at the cross like a model from the store (place
+      // mode: a click sticks it to a surface, G R S, Enter keeps it, Esc takes it back; M puts down more): that is its preview.
+      // Each part is an instance of a prototype shared by every import of the same model, so copies are saved once.
+      const imp = { lib: null, key: '', res: null, timer: 0, protos: new Map() };
+      const impDecode = async (bytes, mime) => {
+        // JPEG / WebP textures: the browser's own decoder (PNG is read by src/import/png.js everywhere)
+        const bmp = await createImageBitmap(new Blob([bytes], { type: mime || 'image/jpeg' }));
+        const cv = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(bmp.width, bmp.height) : Object.assign(document.createElement('canvas'), { width: bmp.width, height: bmp.height });
+        const g = cv.getContext('2d');
+        g.drawImage(bmp, 0, 0);
+        return { width: bmp.width, height: bmp.height, rgba: new Uint8Array(g.getImageData(0, 0, bmp.width, bmp.height).data.buffer) };
+      };
+      // (an optional part: a project without src/import/ has no /import; the command comes once the module is here)
+      let impMod = null;
+      const impLib = () => (imp.lib ??= impMod.createAssetLibrary({ decodeImage: impDecode }));
+      const kb = (n) => (n == null ? '' : n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} kB` : `${(n / 1048576).toFixed(1)} MB`);
+      const impAt = () => {
+        const dist = Math.max(0.5, Math.hypot(...vsub(fit.center, gcam?.eye ?? [0, 0, 5])) * 0.6);
+        return { dist, at: rayPoint(dist) ?? [...fit.center] };
+      };
+      // the palette entries a model brings (an untextured material each, named <model>.<material>)
+      const impPalette = (list) => {
+        let added = false;
+        for (const m of list ?? []) {
+          if (materials.some((x) => x.name === m.name)) continue;
+          materials.push({ ...m });
+          saveMaterial(materials[materials.length - 1]);
+          added = true;
+        }
+        if (added) syncPalette();
+      };
+      // a loaded model (assets.js load) -> ordinary objects floating at the cross, one instance per part
+      const impPlace = (m) => {
+        impPalette(m.palette);
+        const key = `asset:${m.meta.source}:${m.meta.id}`;
+        if (!imp.protos.has(key)) imp.protos.set(key, new Map(m.parts.map((p) => [p.name, { halo: false, lods: [p.mesh] }])));
+        const protos = imp.protos.get(key);
+        const asset = { source: m.meta.source, id: m.meta.id, name: m.name, url: m.meta.url, license: m.meta.license, ...(m.meta.author ? { author: m.meta.author } : {}), ...(m.meta.home ? { home: m.meta.home } : {}) };
+        const { dist, at } = impAt();
+        const base = m.name.replace(/[^\w.-]+/g, '-');
+        const group = m.parts.length > 1 ? `${base}-${shortId()}` : null;
+        const made = asOneStep(() =>
+          m.parts.map((p) => {
+            const proto = protos.get(p.name);
+            const o = create(m.parts.length > 1 ? `${group}.${p.name}` : `${base}-${shortId()}`, instantiate(proto.lods[0], { at, scale: 1 }));
+            Object.assign(live(o) ?? o, { inst: { at: [...at], scale: 1, key: `${key}/${p.name}`, proto, level: 0 }, asset, ...(group ? { group } : {}) });
+            return live(o) ?? o;
+          }),
+        );
+        if (made.length === 1) {
+          useBrush({ name: base, mesh: m.parts[0].mesh, inst: { key: `${key}/${m.parts[0].name}`, proto: protos.get(m.parts[0].name) }, asset });
+          startPlace(made[0], { foot: at, n: [0, 1, 0], dist, created: true, name: base });
+        } else {
+          picked = made.map((o) => o.id);
+          startPlace(groupObj(made), { foot: at, n: [0, 1, 0], dist, created: true, name: base });
+        }
+        redraw();
+        return made;
+      };
+      const impTake = async (ref) => {
+        cmdToast('busy', `importing ${ref.name ?? ref.id ?? ref.url}…`);
+        try {
+          const m = await impLib().load(ref);
+          if (m.kind === 'scene') {
+            await loadScene(m.scene, false, true);
+            cmdToast('ok', `${m.name}: ${m.meta.atoms} atoms, ${m.meta.bondsStated} stated + ${m.meta.bondsInferred} inferred bonds (${m.meta.title || 'PDB'})`);
+            return;
+          }
+          impPlace(m);
+          const s = m.stats;
+          cmdToast('ok', `${m.name}: ${s.parts} part${s.parts > 1 ? 's' : ''}, ${s.triangles} triangles, ${s.size.map((c) => +c.toFixed(2)).join(' × ')} · ${m.meta.license} · click: stick, Enter: keep, Esc: drop${s.parts === 1 ? ', M: more' : ''}${m.meta.notes?.length ? ` · ${m.meta.notes[0]}` : ''}`);
+        } catch (e) {
+          cmdToast('err', `/import: ${e.message}`);
+        }
+      };
+      const impRows = () => {
+        const a = impMod.parseImportArgs(findInput.value.replace(/^\s*\/\S+\s*/, ''));
+        if (a.url) return [{ label: `/import ${a.url}`, cat: 'a model file: OBJ (+ MTL), glTF, GLB, STL or PLY', right: '↵', take: () => impTake({ url: a.url }) }];
+        if (a.pdb) return [{ label: `pdb:${a.pdb}`, cat: 'Protein Data Bank: the real atoms (instanced) and bonds (stated / inferred)', right: '↵', take: () => impTake({ source: 'pdb', id: a.pdb }) }];
+        if (!a.query) {
+          const ex = [['chair', 'furniture'], ['tree', 'nature'], ['spaceship --max 500', 'low poly under 500 triangles'], ['medieval house', 'buildings'], ['chair --source kaykit', 'one source: omnimod, kenney, kaykit, 3dassets'], ['pdb:1BNA', 'DNA from the Protein Data Bank'], ['https://…/model.obj', 'a model URL: OBJ, glTF, GLB, STL, PLY']];
+          return ex.map(([q, cat]) => ({ label: q, cat, right: '', keep: true, take: () => ((findInput.value = `/import ${q.startsWith('https') ? '' : q}`), (foundAt = 0), findShow(), findInput.focus()) }));
+        }
+        const key = JSON.stringify(a);
+        if (imp.key !== key) {
+          imp.key = key;
+          imp.res = null;
+          clearTimeout(imp.timer);
+          imp.timer = setTimeout(() => {
+            impLib().search(a.query, { max: a.max, source: a.source, limit: a.limit ?? 40 }).then(
+              (r) => imp.key === key && ((imp.res = r), !findBox.hidden && findShow()),
+              (e) => imp.key === key && ((imp.res = { results: [], errors: [{ source: 'search', error: e.message }] }), !findBox.hidden && findShow()),
+            );
+          }, 250);
+        }
+        if (!imp.res) return [{ label: `searching “${a.query}”…`, cat: a.source ?? 'omnimod, 3dassets', right: '', keep: true, take: () => {} }];
+        const rows = imp.res.results.map((r) => ({
+          label: r.name,
+          cat: [r.source === 'omnimod' ? r.pack : r.source, r.category, r.tris == null ? 'triangles ?' : `${r.tris} triangles`, r.license, kb(r.bytes)].filter(Boolean).join(' · '),
+          right: 'import',
+          take: () => impTake(r),
+        }));
+        for (const e of imp.res.errors) rows.push({ label: `${e.source}: not available`, cat: e.error, right: '', keep: true, take: () => {} });
+        return rows.length ? rows : [{ label: 'nothing found', cat: 'other words, fewer words, or --source', right: '', keep: true, take: () => {} }];
+      };
+      const importReady = import('./src/import/assets.js').then(
+        (m) => {
+          impMod = m;
+          FIND_CMDS.push({ names: ['import', 'imp'], hint: 'a model from a free library (OmniMod: Kenney, KayKit; 3DAssets.dev; Grab3D), a model URL, or pdb:1BNA (--max triangles, --source)', rows: impRows });
+          globalThis.__import = { lib: impLib, place: impPlace, take: impTake }; // (the tests and the workshop)
+          return true;
+        },
+        () => false,
+      );
+      globalThis.__importReady = importReady;
+      FIND_CMDS.push(
+        { names: ['save', 's'], hint: 'save the scene here under a name', free: true, bare: 'save it (the name in the box, or a dated one)', choices: () => Object.keys(readSaved()).map((n) => ({ label: n, value: n, cat: 'saved here', right: 'overwrite' })), run: (a) => {
+          if (a) nameEl.value = a;
+          click('sceneSave');
+          return said();
+        } },
+        { names: ['download', 'dl'], hint: 'download the scene as a .3draft file', run: () => (click('sceneDown'), said()) },
+        { names: ['open'], hint: 'add a scene from a file (.json, .3draft)', run: () => click('sceneOpen') },
+        { names: ['new'], hint: 'empty the scene (U brings it back)', run: () => (click('clear'), 'the scene is empty (U brings it back)') },
+        { names: ['forget'], hint: 'forget a scene saved here', choices: () => Object.keys(readSaved()).map((n) => ({ label: n, value: n, cat: 'saved here', right: 'forget' })), run: (a) => {
+          nameEl.value = a;
+          click('sceneForget');
+          return said();
+        } },
+        { names: ['svg'], hint: 'save the view as an SVG picture (the svg panel\'s settings; a number: the width)', run: async (a) => {
+          const [w] = nums(a);
+          if (w) svgEl('svgSize').value = String(Math.round(w));
+          return svgRun('svgSave');
+        } },
+        { names: ['gif'], hint: 'save the motion as an animated GIF (frames, seconds)', run: async (a) => {
+          const [frames, seconds] = nums(a);
+          if (frames) svgEl('svgFrames').value = String(Math.round(frames));
+          if (seconds) svgEl('svgSeconds').value = String(seconds);
+          return svgRun('svgGif');
+        } },
+        { names: ['anim'], hint: 'save the motion as an animated SVG (frames, seconds)', run: async (a) => {
+          const [frames, seconds] = nums(a);
+          if (frames) svgEl('svgFrames').value = String(Math.round(frames));
+          if (seconds) svgEl('svgSeconds').value = String(seconds);
+          return svgRun('svgAnim');
+        } },
+        { names: ['png'], hint: 'save the view as a PNG: GPU light, see-through background, cut to the model (a number: its longer side, 1200)', run: async (a) => {
+          const g = await svgGpuReady();
+          if (!g) throw new Error('no GPU here (WebGL2)');
+          if (!svgCam || !scene.positions.length) throw new Error('nothing to draw: the view is empty');
+          const [w] = nums(a);
+          const want = Math.max(64, Math.min(4096, Math.round(w || 1200))); // the picture's longer side
+          const al = lightAngle;
+          const shot = (size) => g.pixels(scene, orbit_({ yaw: svgCam.yaw, pitch: svgCam.pitch }), {
+            size, dpr: 1, fit: svgCam.fit, palette: paletteMap, transparent: true, background: [0, 0, 0],
+            smooth: ui.view.smooth ? 40 : 0, studio: ui.view.studio, unlit: !ui.view.light, glow: false, edges: ui.view.edges,
+            material: sceneMaterial, light: { direction: [Math.sin(al) * 0.6, 0.8, Math.cos(al) * 0.6] },
+          });
+          let img = await shot(512);
+          let b0 = visibleBox([img]);
+          if (!b0) throw new Error('nothing visible');
+          img = await shot(Math.min(4096, Math.round((512 * want) / (Math.max(b0.w, b0.h) * 1.12)))); // (the model, with its room, about `want` wide)
+          b0 = visibleBox([img]);
+          if (!b0) throw new Error('nothing visible');
+          const b = visibleBox([img], Math.max(6, Math.round(Math.max(b0.w, b0.h) * 0.06)));
+          const cv = Object.assign(document.createElement('canvas'), { width: b.w, height: b.h });
+          const out = new ImageData(b.w, b.h);
+          for (let y = 0; y < b.h; y++)
+            for (let x = 0; x < b.w; x++) {
+              const i = ((y + b.y) * img.width + x + b.x) * 4, o = (y * b.w + x) * 4, al2 = img.data[i + 3];
+              const k = al2 ? 255 / al2 : 0; // (the GPU's colours are premultiplied)
+              out.data.set([Math.min(255, img.data[i] * k), Math.min(255, img.data[i + 1] * k), Math.min(255, img.data[i + 2] * k), al2], o);
+            }
+          cv.getContext('2d').putImageData(out, 0, 0);
+          const blob = await new Promise((r) => cv.toBlob(r, 'image/png'));
+          const file = `${svgName()}.png`;
+          const url = URL.createObjectURL(blob);
+          const el = Object.assign(document.createElement('a'), { href: url, download: file });
+          document.body.append(el);
+          el.click();
+          el.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          return `saved ${file}: ${b.w}×${b.h}, ${svgKB(blob.size)}`;
+        } },
+        onOff('edges', 'edges'),
+        onOff('light', 'light'),
+        onOff('studio', 'studio'),
+        onOff('smooth', 'smooth'),
+        onOff('glow', 'glow'),
+        onOff('frozen', 'freeze'),
+        { names: ['gpu', 'renderer'], hint: 'the renderer: webgpu, webgl or svg', choices: () => [['webgpu', 'gpu'], ['webgl', 'gl'], ['svg', 'svg']].map(([label, value]) => ({ label, value, right: (value === 'svg' ? ui.render.mode === 'svg' : ui.render.mode === 'gpu' && ui.render.kind === (value === 'gl' ? 'webgl2' : 'webgpu')) ? 'now' : '' })), run: async (a) => {
+          await setMode(a);
+          return `renderer: ${modeEl.textContent}`;
+        } },
+        { names: ['view'], hint: 'look from the front, back, left, right, top, bottom or iso', choices: () => Object.keys(VIEWS).map((v) => ({ label: v, value: v })), run: (a) => {
+          const v = VIEWS[a];
+          if (!v) throw new Error('front, back, left, right, top, bottom or iso');
+          focused = false;
+          roll = 0;
+          goTo({ ...overview(), yaw: v[0], pitch: v[1] });
+          return `view: ${a}`;
+        } },
+        { names: ['zen'], hint: 'only the model (Z)', run: () => toggleZen() },
+        { names: ['vr', 'xr'], hint: 'VR: in or out (a headset, WebXR); the same as the VR button', run: () => {
+          if (!navigator.xr) return 'VR: this browser has no WebXR (a headset\'s browser has it)';
+          const was = Boolean(xrState.session);
+          toggleXr(false);
+          return was ? 'VR: out' : 'VR: starting';
+        } },
+        { names: ['sketch'], hint: 'the VV sketch: on (shown) · off (hidden)', free: true, run: (a) => {
+          const w = String(a ?? '').trim();
+          vv.shown = w === 'on' ? true : w === 'off' ? false : !vv.shown;
+          redraw();
+          return `sketch: ${vv.shown ? 'shown' : 'hidden'}${vv.strokes.length ? ` (${vv.strokes.length} strokes)` : ''}`;
+        } },
+        { names: ['prev-sketch'], hint: 'VV fill: on: a preview first (green lines, Enter keeps it) · off (the default): a tap makes the object at once', free: true, run: (a) => {
+          const w = String(a ?? '').trim();
+          vv.prev = w === 'on' ? true : w === 'off' ? false : !vv.prev;
+          if (!vv.prev) vv.preview = null;
+          redraw();
+          return `VV fill: ${vv.prev ? 'a preview first (Enter keeps it)' : 'straight into the scene'}`;
+        } },
+        { names: ['clear'], hint: 'forget the VV sketch (all its strokes; the next stroke may start anywhere)', run: () => {
+          const n = vv.strokes.length;
+          vvClear();
+          redraw();
+          return n ? `sketch: ${n} stroke${n === 1 ? '' : 's'} forgotten` : 'sketch: nothing to clear';
+        } },
+        { names: ['tint'], hint: 'the sketch\'s colour: /tint #4dabf7 · a colour name · a material\'s name · /tint (back to orange)', free: true, run: (a) => {
+          const w = String(a ?? '').trim();
+          if (!w) return ((vv.tint = VV_TINT), redraw(), `sketch tint: ${VV_TINT}`);
+          const m = materials.find((x) => x.name.toLowerCase() === w.toLowerCase());
+          let c = m?.color ?? null;
+          if (!c) {
+            const g = document.createElement('canvas').getContext('2d');
+            g.fillStyle = '#000001';
+            g.fillStyle = w; // (a CSS colour: a name, #hex, rgb(); an unknown one leaves the marker)
+            c = g.fillStyle !== '#000001' && /^#[0-9a-f]{6}$/i.test(g.fillStyle) ? g.fillStyle : null;
+          }
+          if (!c) return `tint: "${w}" is not a colour (#hex, a colour name or a material)`;
+          vv.tint = c;
+          redraw();
+          return `sketch tint: ${c}`;
+        } },
+        { names: ['proc', 'procedural'], hint: `a procedural surface on the current material: ${PROCEDURALS.join(' · ')} [seed n] [scale x] [amount 0..1] [edge width: rust · worn] · off · demo`, free: true, run: (a) => procCommand(a) },
+        { names: ['vv'], hint: 'VV', free: true, run: (a) => vvCommand(a) },
+        { names: ['hud'], hint: 'the HUD over the view: two sticks (W A S D · R F [ ]), Esc Tab T Space, Enter; /hud off: back', free: true, choices: () => [{ label: 'on', value: 'on', right: document.body.classList.contains('hud') ? 'now' : '' }, { label: 'off', value: 'off', right: document.body.classList.contains('hud') ? '' : 'now' }], run: (a) => {
+          const off = /^\s*off\s*$/i.test(String(a ?? ''));
+          setHud(!off);
+          return off ? 'HUD: off' : 'HUD: on (/hud off: back)';
+        } },
+        { names: ['store'], hint: 'the store beside the build (7); again: back', run: () => (toggleStore(), document.body.classList.contains('split') ? 'store: open' : 'store: closed') },
+        { names: ['fit', 'reset'], hint: 'frame the scene again (the reset button)', run: () => reset() },
+        { names: ['mat', 'material'], hint: 'choose the material (M, the new shapes and painting use it)', choices: () => materials.map((m, i) => ({ label: m.name, value: i, sw: m.color, right: i === ui.paint.current ? 'now' : '' })), run: (a) => {
+          ui.paint.current = Number(a);
+          return `material: ${mat().name}`;
+        } },
+        { names: ['add'], hint: 'a shape at the cross, of the chosen material: it floats, a click sticks it, Enter keeps it', choices: () => ['prism', 'box', 'cylinder', 'cone', 'pyramid', 'sphere'].map((v) => ({ label: v, value: v, cat: v === 'prism' ? 'the M prism' : 'about a metre' })), run: (a) => {
+          if (a === 'prism') return void place();
+          const make = SHAPES[a];
+          if (!make) throw new Error('prism, box, cylinder, cone, pyramid or sphere');
+          placeBrush({ name: a, mesh: make({ color: mat()?.color ?? '#c8c8c8', mat: mat()?.name }) });
+          return `${a}: a click sticks it to a surface, Enter keeps it, Esc takes it back (M puts down more)`;
+        } },
+        { names: ['text'], hint: 'put words down: on the face under the cross, or in front of the camera (Y)', free: true, bare: 'type them in the text box', run: (a) => {
+          const words = (a ?? '').trim();
+          startTextHere(words);
+          return words ? `text: “${words}”` : '';
+        } },
+        { names: ['char', 'character'], hint: 'put a character down: random, or the one the panel shows', choices: () => [{ label: 'random', value: 'random', cat: 'a new one' }, { label: 'panel', value: 'panel', cat: 'the one set in the panel' }], bare: 'a random one', run: async (a) => {
+          if (!charControls.children.length) {
+            openCharacters();
+            for (let i = 0; i < 100 && !charControls.children.length; i++) await new Promise((r) => setTimeout(r, 100));
+            if (!charControls.children.length) throw new Error('the character library did not load');
+          }
+          if (a !== 'panel') click('charRandom');
+          closeSide();
+          click('charPlace');
+          return 'character: a click stands it on a surface, Enter keeps it, Esc takes it away';
+        } },
+        { names: ['bool'], hint: 'the boolean of the two selected objects (B selects)', choices: () => [['union', 'union'], ['subtract', 'A − B'], ['subtract-swap', 'B − A'], ['intersect', 'what both share']].map(([value, cat]) => ({ label: value, value, cat })), run: (a) => {
+          const two = pickedObjs();
+          if (two.length !== 2) throw new Error('select exactly two objects first (B, drag a box; Shift adds): the first is A');
+          boolPair = { a: two[0], b: two[1] };
+          runBool(a.replace('-swap', ''), a.endsWith('-swap'));
+        } },
+        { names: ['go'], hint: 'target an object by name, or fly to x y z', free: (a, hits) => /^-?\d/.test(a) || !hits, choices: () => allObjects().filter((o) => o.mesh.positions.length).slice(0, 2000).map((o) => ({ label: String(o.name ?? o.id), value: `#${o.id}`, cat: categoryOf(o) })), run: (a) => {
+          if (a.startsWith('#')) {
+            const o = allObjects().find((x) => `#${x.id}` === a);
+            if (!o) throw new Error('no such object');
+            return void takeFound(o);
+          }
+          const p = nums(a);
+          if (p.length !== 3) throw new Error('a name from the list, or three numbers: x y z');
+          lookFrom(p, (yaw * 180) / Math.PI, (pitch * 180) / Math.PI);
+          return `at ${p.join(' ')}`;
+        } },
+        { names: ['vehicle'], hint: 'how the camera moves: starship, car or none', choices: () => [['starship', 'starship'], ['car', 'car'], ['none', '']].map(([label, value]) => ({ label, value: value || 'none', right: vehicleEl.value === value ? 'now' : '' })), run: (a) => {
+          vehicleEl.value = a === 'none' ? '' : a;
+          vehicleEl.dispatchEvent(new Event('change'));
+          return `vehicle: ${a}`;
+        } },
+        { names: ['drive-car', 'drive'], hint: 'drive a car on the ground: ← → steer, ↑ gas, ↓ brake then reverse, Space handbrake', run: () => {
+          vehicleEl.value = 'car';
+          vehicleEl.dispatchEvent(new Event('change'));
+          return 'driving: ← → steer · ↑ gas · ↓ brake, reverse · Space handbrake';
+        } },
+        { names: ['fog'], hint: 'fog: far things fade into the sky (a distance in scene units: 800, 2k, 8.5k; off)', free: true, choices: () => [['off', 0], ['500', 500], ['2k', 2000], ['8k', 8000], ['30k', 30000]].map(([label, d]) => ({ label, value: label, right: fogDist === d ? 'now' : '' })), run: (a) => {
+          const d = parseAir.fog(a);
+          if (d === null) throw new Error('a distance (800, 2k, 8.5k) or off');
+          setFog(d);
+          return d ? `fog: ${fogLabel(d)}` : 'fog: off';
+        } },
+        { names: ['bgcolor', 'bg'], hint: 'the background colour: #rrggbb, or sky, dusk, night, paper; theme: the theme\'s', free: true, choices: () => Object.keys(AIR_SKIES).map((k) => ({ label: k, value: k, right: (k === 'theme' ? !bgColor : AIR_SKIES[k] === bgColor) ? 'now' : '' })), run: (a) => {
+          const c = parseAir.color(a);
+          if (c === undefined) throw new Error('#rrggbb, sky, dusk, night, paper or theme');
+          setBackdrop(c);
+          return `background: ${c ?? 'the theme\'s'}`;
+        } },
+        { names: ['play'], hint: 'the story: play / pause', run: () => {
+          if (!story) throw new Error('no story is loaded (/l story)');
+          stPlay();
+        } },
+        { names: ['seek'], hint: 'the story: go to a moment (seconds)', run: (a) => {
+          if (!story) throw new Error('no story is loaded (/l story)');
+          const [t] = nums(a);
+          if (t === undefined) throw new Error('the moment in seconds, e.g. /seek 12');
+          stSeek(t * 1000);
+          return `story at ${t} s`;
+        } },
+        { names: ['rec'], hint: 'record (or stop recording) every move into a JSON file (the rec button)', run: () => click('rec') },
+        { names: ['help', 'h'], hint: 'search the help', choices: () => {
+          if (!helpLoaded) {
+            ensureHelp().then(() => !findBox.hidden && findShow());
+            return [];
+          }
+          // every section's blocks (help/*.md), the sections' titles first when no word is typed yet
+          helpList = [{ file: 'index.md', title: 'Help' }, ...helpIndex].flatMap(({ file, title }) => helpBlocks(helpMd[file] ?? '').map((b) => ({ ...b, file, title })));
+          const q = fold(findInput.value.replace(/^\s*\/\S+\s*/, '').trim());
+          return helpList.flatMap((b, i) => {
+            if (!q && helpList.findIndex((x) => x.file === b.file) !== i) return []; // (no word yet: one row a section, its title)
+            const at = q ? Math.max(0, fold(b.text).indexOf(q)) : 0;
+            const from = Math.max(0, at - 24);
+            const label = (from ? '…' : '') + b.text.slice(from, from + 64) + (b.text.length > from + 64 ? '…' : '');
+            return [{ label, value: i, cat: b.title }];
+          });
+        }, run: (a) => {
+          const b = helpList[Number(a)];
+          if (!b) return;
+          openSide(helpEl, true);
+          showHelp(b.file, b.id);
+          // the block itself: the first element under the heading that holds its words
+          const key = b.text.slice(0, 40);
+          const el = [...helpDoc.querySelectorAll('h1, h2, h3, h4, p, li, tr, pre')].find((e) => e.textContent.replace(/\s+/g, ' ').includes(key.replace(/\s+/g, ' ')));
+          if (!el) return;
+          el.scrollIntoView({ block: 'center' });
+          el.classList.add('found');
+          setTimeout(() => el.classList.remove('found'), 2500);
+          globalThis.__helpFound = { file: b.file, text: key }; // (the terminal's help view goes to the same place)
+        } },
+        { names: ['keys'], hint: 'the keyboard map', run: () => toggleKeys(true) },
+        { names: ['ver', 'version'], hint: 'the running version', run: () => buildEl.textContent.trim() || 'the version is not known here' },
+      );
+    }
+    document.getElementById('undo').addEventListener('click', undo);
+    document.getElementById('reset').addEventListener('click', reset);
+    new ResizeObserver(redraw).observe(stage);
+    setMode(/[?&]gl\b/.test(location.search) ? 'gl' : 'gpu'); // the starting view (?gl: WebGL2); falls back to WebGL2, then SVG, on its own
+
+    // ?debug: read the WebGPU frame back through an offscreen texture (a headless browser shows no canvas)
+    if (new URLSearchParams(location.search).has('debug')) {
+      globalThis.__3draft = {
+        load: (data) => applyScene(data),
+        sceneFile: (name = 'test') => sceneFile(name), // what save / f↓ write
+        loadScene: (data, replace = true) => loadScene(data, replace), // as the scene list / f↑ does (prototypes, characters)
+        pickFault: () => (picker.worker?.postMessage({ type: 'pick', ver: picker.ver, cam: null, x: 0, y: 0, cull: true, key: 'fault' }), Boolean(picker.worker)), // (a test: a broken question)
+        story: () => (story ? { title: story.doc.metadata.title, t: story.t, durationMs: story.doc.timeline.durationMs, index: story.index, total: story.doc.tracks.construction.steps.length, objects: story.count, playing: story.playing, cutaway: story.cutaway, focus: story.focus, animationChannels: story.doc.tracks.animation?.channels.length ?? 0, bones: storySkin ? Array.from(storySkin.bones) : null } : null),
+        openStory: (data) => openStory(data),
+        xrFly: (pads, dt = 0.1, now = performance.now()) => (xrFly(pads, dt, now), { yaw, pitch: +pitch.toFixed(4), roll: +roll.toFixed(4), level: { ...level }, locked: lockedObject()?.name ?? null, frozen: ui.view.frozen, pointed: xrState.hands?.pointed?.obj?.name ?? null, stick: xrState.hands?.stick ?? null, orbit: orbit?.phase ?? null }), // (the Quest mapping, with made-up pads)
+        type: () => xrState.ws?.type && { phase: xrState.ws.type.phase, text: xrState.ws.type.text, keys: xrState.ws.type.phase === 'keys' ? typeKeysAt(xrState.ws.type).map((k) => ({ key: k.key, at: k.at })) : null, obj: xrState.ws.type.obj?.name ?? null },
+        build: () => ({ slot: xrState.ws?.build?.slot ?? null, panels: allObjects().filter((o) => /^panel-/.test(o.name ?? '')).map((o) => ({ name: o.name, c: bounds(o.mesh).center.map((x) => +x.toFixed(3)) })), walk: xrState.walk && { origin: xrState.walk.origin.map((x) => +x.toFixed(3)), forward: xrState.walk.forward.map((x) => +x.toFixed(3)) }, moving: xrState.ws?.moving ?? null, walkV: xrState.ws?.walkV ?? null, note: xrState.ws?.note }),
+        backdrop: (name) => (name !== undefined && (sceneBackdrop = name), { name: sceneBackdrop, points: backdropData.pts ? backdropData.pts.length / 8 : 0 }),
+        tsh: () => xrState.ws?.st && { left: xrState.ws.st.left.fn?.id ?? null, right: xrState.ws.st.right.fn?.id ?? null, icons: xrState.ws.st.left.icons.map((ic) => ({ id: ic.fn.id, at: ic.at, big: Boolean(ic.big) })), ricons: xrState.ws.st.right.icons.map((ic) => ({ id: ic.fn.id, at: ic.at, big: Boolean(ic.big) })), fist: xrState.ws.st.left.g?.fist ?? null, exitHold: xrState.ws.exitHold ?? 0, extra: xrState.ws.extra?.faces.length ?? 0 },
+        ws: () => xrState.ws && { pieceAt: (() => { const o = allObjects().find((x) => x.id === xrState.ws.piece); if (!o) return null; const R = roomToScene(); return { room: R.back(bounds(o.mesh).center), faces: o.mesh.faces.length, verts: o.mesh.positions.length, objects: allObjects().length, vol: +meshVolume(o.mesh).toFixed(6) }; })(), menu: xrState.ws.menu && [...xrState.ws.menu], piece: xrState.ws.piece, grab: Boolean(xrState.ws.grabs?.left?.id || xrState.ws.grabs?.right?.id), making: Boolean(xrState.ws.make?.id), pal: Boolean(xrState.ws.pal), note: xrState.ws.note, on: xrState.ws.on, moving: xrState.ws.moving, vMode: xrState.ws.vMode ?? null, vArm: xrState.ws.vArm ?? null, ot: xrState.ws.openTrack ?? null, mvAt: xrState.ws.moveAt ?? null, upV: xrState.ws.upV ?? 0, walk: xrState.walk?.origin ?? null },
+        xr: () => ({ log: xrState.log, frames: xrState.frames, on: Boolean(xrState.session), mono: Boolean(xrState.mono), pressed: xrState.pressed, note: xrNote?.textContent }),
+        tshChoose: (side, id) => tsh?.choose(side, id),
+        skyZoom: (z) => (z === undefined ? skyZoom() : (xrState.skyZoom = z)),
+        debugShot: () => (xrState.debugShot = { hands: xrState.ws?.hands ?? {}, head: null, st: {} }),
+        ship: () => ({ P: xrState.ws?.dash?.P ?? null, kbOn: Boolean(xrState.ws?.kbOn), kb: xrState.ws?.kb?.keys.map((k) => ({ key: k.key, lx: k.lx, ly: k.ly })) ?? null, search: xrState.ws?.searchText ?? null, hint: xrState.ws?.searchHint ?? null, zoom: skyZoom(), dashC: xrState.ws?.dashPose?.c ?? null, held: Boolean(xrState.ws?.dash?.held), marks: xrTargetLines([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1.6, 0, 1]).length / 14, back: xrState.ws?.st?.right.g?.back ?? null, rfist: xrState.ws?.st?.right.g?.fist ?? null, pilot: xrState.pilot, on: Boolean(xrState.ws?.shipOn), note: xrState.ws?.shipNote ?? null, dash: xrState.ws?.dash?.keys.map((k) => ({ key: k.key, at: k.at, z: xrState.ws.dash.P.z, down: k.down })) ?? null, ray: Boolean(xrState.ws?.shipRay), hit: xrState.ws?.shipRay?.hit?.obj?.name ?? null, mesh: game?.cabin ? game.cabin.reduce((n, o) => n + o.mesh.faces.length, 0) : 0, gpu: Boolean(xrShip.gpu) }),
+        swing: (a = 0, b = 0) => { const o = lockedObject(); if (!o) return null; const c = ballOf(o).center, d0 = Math.hypot(...vsub(eyeNow(), c)); swingRound(o, a, b); const e = eyeNow(), d1 = Math.hypot(...vsub(e, c)), f = shipBasis().forward, u = v3.unit(vsub(c, e)); return { name: o.name, d0, d1, aimDot: v3.dot(f, u) }; }, // (a test hook)
+        heading: (y = yaw, p = pitch, r = roll) => ((yaw = y), (pitch = p), (roll = r), { yaw, pitch, roll }), // (a test hook: point the ship)
+        flight: () => ({ roll: +roll.toFixed(4), vehicle, car: car && { p: car.p, heading: car.heading, v: car.v, steer: car.steer, throttle: car.throttle }, orbit: orbit?.phase ?? null, gravity: gravity && { name: gravity.name }, cruise: { ...cruise }, space: space(), fly, throttle: +throttle.toFixed(4), speed: +(Math.hypot(pace(level.f), pace(level.r), pace(level.u)) * UNIT * throttle).toFixed(3), level: { ...level }, steer: steer && { ...steer }, eye: eyeNow(), fov: +(fovNow * 180 / Math.PI).toFixed(1), yaw, pitch }),
+        aim: () => (aim ? { name: aim.obj.name, px: +aim.px.toFixed(1), depth: aim.depth } : null), under: () => hitObj()?.name ?? null, locked: () => lockedObject()?.name ?? null,
+        picker: () => ({ ready: picker.ready, failed: picker.failed, busy: Boolean(picker.busy), ver: picker.ver, picks: picker.picks, ms: +picker.ms.toFixed(2), sceneMs: +picker.sceneMs.toFixed(1), restarts: picker.restarts, errors: [...picker.errors] }),
+        sky: () => ({ live: liveSky.set.size, points: liveSky.n, cached: galaxyCache.size, cachedPoints, traced: traced.size, cloud: cloud?.n ?? 0, ms: +drawMs.toFixed(1), rebuilds, faces: scene.faces.length }),
+        open: (data) => loadScene(data, true),
+        drop: (name, mesh, x, y) => (useBrush({ name, mesh }), dropBrush(x, y)), // (the old drag and drop's landing)
+        placeBrush: (name, mesh) => placeBrush({ name, mesh }), // like gg on a model in the store
+        select: (names) => ((picked = allObjects().filter((o) => names.includes(o.name)).map((o) => o.id)), redraw(), picked.length), // like B round those objects
+        place: () => placing && { phase: placing.phase, steps: placing.steps.length, kind: xf?.kind, foot: placing.foot.map((v) => +v.toFixed(3)), n: placing.n.map((v) => +v.toFixed(3)), name: placing.name }, // like opening a scene file: its palette (screens, scene screens) comes too
+        screens: () => ({ mode: ui.render.mode, gpu: Boolean(gpu), kind: ui.render.kind, iframes: screenFrames.size, spots: [...sceneSpots].map(([addr, s]) => ({ addr, ready: s.ready, error: s.error })) }),
+        // the character panel (modular characters): place(selection | example id, at, yaw, name) -> its group name, the placed
+        // ones, apply(group, selection), open; ready() loads the library
+        ui: () => plain(ui), // the UI state (src/state.js)
+        svg: { picture: (look) => svgPicture({ ...svgLook(), ...look }), gif: (o = {}) => gifOf({ kind: 'turntable', from: 0, to: 360, frames: 12, loop: true, seconds: 2, look: svgLook(), ...o }), lit: () => ({ ...svgLitCount }), cam: () => svgCam && { ...svgCam, gcam: gcam && { eye: gcam.eye, f: gcam.f, k: gcam.k, size: gcam.size } } },
+        chars: {
+          ready: () => mcReady().then(() => mc.lib.examples.map((x) => x.id)),
+          place: async (spec, at = null, yaw = null, name = null) => { await mcReady(); const ex = typeof spec === 'string' ? mc.lib.examples.find((x) => x.id === spec) : null; return placeCharacter(ex ? ex.spec : spec ?? charSpec, at, yaw, name).group; },
+          list: () => [...new Set(allObjects().filter((o) => o.modular).map((o) => o.modular.name))].map((g) => { const m = charMembers(g); return { name: g, spec: m[0].modular.spec, frame: charFrame(m), members: m.length, instances: m.filter((o) => o.inst).length }; }),
+          apply: async (group, spec) => (await mcReady(), charApplyTo(group, spec)),
+          open: () => openCharacters(),
+          // a rigid move of the whole character as G / R / S make it (through change()): its members stay instances
+          move: (group, d = [0, 0, 0], yaw = 0, s = 1) => { const m = charMembers(group); if (!m.length) return null; const b = baseCentre(merge(...m.map((o) => o.mesh))); asOneStep(() => m.forEach((o) => { const before = o.mesh; change(o, { ...o.mesh, positions: o.mesh.positions.map((q) => yawTurn(vsub(q, b), yaw, s).map((c, i) => c + b[i] + d[i])) }); history.push(() => has(o) && change(o, before)); })); redraw(); return { frame: charFrame(charMembers(group)), instances: charMembers(group).filter((o) => o.inst).length }; },
+          target: (group) => { const o = charMembers(group).find((m) => m.inst?.key?.startsWith('body/')) ?? charMembers(group)[0]; locked = o?.id ?? null; redraw(); return o?.name ?? null; }, // as T on it
+          state: () => ({ spec: charSpec, target: charTarget, loaded: Boolean(mc) }),
+        },
+        pose: () => (posing ? { name: posing.name, anim: posing.anim, objects: posing.objs.map((o) => o.name), joints: posing.joints, skinned: skinned(), rigPx: rigPixels(posing.joints), sceneFaces: scene.faces.length } : null),
+        hint: () => poseHint,
+        meshes: () => allObjects().map((o) => o.mesh),
+        objects: () => allObjects().map((o) => {
+          const lo = [Infinity, Infinity, Infinity];
+          const hi = [-Infinity, -Infinity, -Infinity];
+          for (const q of o.mesh.positions) q.forEach((c, i) => ((lo[i] = Math.min(lo[i], c)), (hi[i] = Math.max(hi[i], c))));
+          return { name: o.name, faces: o.mesh.faces.map((f) => [f.color, f.mat]), lo, hi, nf: o.mesh.faces.length };
+        }),
+        edit: () => ({ mode: ui.edit.mode, sel: { kind: sel.kind, n: sel.items.length }, xf: xf ? { kind: xf.kind, lock: xf.lock, typed: xf.typed, place: Boolean(xf.place) } : null, editing: editing?.name ?? null, bench: Boolean(bench), wire: editing?.wire?.length ?? 0, lines: editing?.lines?.length ?? 0 }),
+        // screen position (stage pixels) of a point on the edited object: its face centre / vertex / edge middle
+        screen: (kind, i) => {
+          const m = editing.mesh;
+          const pts = kind === 'face' ? m.faces[i].v.map((v) => m.positions[v]) : kind === 'edge' ? i.map((v) => m.positions[v]) : [m.positions[i]];
+          const c = pts.reduce((t, q) => t.map((v, k) => v + q[k] / pts.length), [0, 0, 0]);
+          const a = project(gcam, c);
+          return { x: a.x + drawing.left, y: a.y + drawing.top };
+        },
+        // put the eye at a point of the scene (fly view), looking along yaw / pitch (degrees)
+        eye: (x, y, z, yawDeg, pitchDeg) => lookFrom([x, y, z], yawDeg, pitchDeg),
+        orbitMode: () => ({ pin: pin && { center: pin.center.map((v) => +v.toFixed(3)), radius: +pin.radius.toFixed(3), by: pin.by }, center: fit.center.map((v) => +v.toFixed(3)), fly, locked: lockedObject()?.name ?? null, modes: hudModesKey, sphere: vv.sphere && vv.sphere.center.map((v) => +v.toFixed(3)) }),
+        joints: () => liveJoints().map((j) => ({ name: j.name, type: j.type, now: jointNow(j, allObjects().find((o) => o.id === j.a).mesh, allObjects().find((o) => o.id === j.b).mesh) })),
+        groups: () => Object.fromEntries([...new Set(allObjects().map((o) => o.group).filter(Boolean))].map((g) => [g, allObjects().filter((o) => o.group === g).map((o) => o.name)])),
+        centre: (name) => { const o = allObjects().find((x) => x.name === name); if (!o || !gcam) return null; const a = project(gcam, bounds(o.mesh).center); return { x: a.x + drawing.left, y: a.y + drawing.top }; }, // (client pixels)
+        jdrag: () => jdrag && { b: jdrag.b.name, type: jdrag.j.type, value: jdrag.value },
+        game: () => game && { name: game.name, mode: game.mode, pos: game.pos.map((v) => +v.toFixed(3)), eyeY: +game.eyeY.toFixed(3), ship: game.ship, yaw, pitch, bridge: !bridgeCanvas.hidden },
+        state: () => ({ solo: solo ? 1 : 0, faces: scene.faces.length, objects: allObjects().length, db: Boolean(col), palette: !paletteEl.hidden, cursor: getComputedStyle(stage).cursor, center: fit.center, dist: fit.dist, radius: fit.radius, level: { ...level }, yaw, pitch, eye: eyeNow(), shown: gcam?.eye, fov: +(fovNow * 180 / Math.PI).toFixed(1), zoom: +zoomNow.toFixed(3), fly, placed: placed.length }),
+        grab: async () => {
+          const r = await renderGpu(true);
+          const o = document.createElement('canvas');
+          o.width = r.width;
+          o.height = r.height;
+          o.getContext('2d').putImageData(new ImageData(r.data, r.width, r.height), 0, 0);
+          return o.toDataURL('image/png');
+        },
+      };
+    }
+
+    // Live link: when served by the MCP server (`/events` exists), show what the AI builds.
+    let framed = false;
+    // A cheap fingerprint of an object's content, to tell an echo of our own write (or an unchanged document) from a real change.
+    const sig = (o) => {
+      let h = 0;
+      for (const p of o.mesh.positions) h = (Math.imul(h, 31) + Math.round(p[0] * 1e5) * 7 + Math.round(p[1] * 1e5) * 13 + Math.round(p[2] * 1e5) * 17) | 0;
+      for (const f of o.mesh.faces) {
+        for (const i of f.v) h = (Math.imul(h, 31) + i) | 0;
+        h = (Math.imul(h, 31) + (f.mat ? f.mat.length : 0) + (f.color ? parseInt(f.color.slice(1), 16) || 0 : 0)) | 0;
+      }
+      return `${o.name}|${o.mesh.positions.length}|${o.mesh.faces.length}|${o.wire ? JSON.stringify(o.wire).length : 0}|${h}`;
+    };
+    const applyScene = (data) => {
+      if (EMBED || SHOW) return; // the store and a scene screen have their own objects
+      // materials that come with it (the MCP server's set_screen): new ones are added, a screen's address follows the server
+      let palChanged = false;
+      for (const pm of Array.isArray(data.palette) ? data.palette : []) {
+        if (!pm?.name) continue;
+        let m = materials.find((x) => x.name === pm.name);
+        if (!m) ((m = { ...pm }), materials.push(m), (palChanged = true));
+        for (const k of ['url', 'scene', 'image', 'color']) {
+          if (pm[k] === undefined ? k !== 'color' && m[k] !== undefined : m[k] !== pm[k]) {
+            if (pm[k] === undefined) delete m[k];
+            else m[k] = pm[k];
+            palChanged = true;
+          }
+        }
+      }
+      if (palChanged) syncPalette();
+      const next = (data.objects ?? []).map((o, n) => ({ id: o.id ?? o.name ?? `o${n}`, name: o.name ?? `o${n}`, mesh: o.mesh, wire: o.wire, host: true, ...(o.pickable === false ? { pickable: false } : {}) }));
+      // db snapshots hand out every document again (also the echo of our own write): an object whose content did not
+      // change stays the same instance, so its mesh and its GPU vertices are kept, and an unchanged scene is not rebuilt
+      let unchanged = data.rev === 'db' && next.length === hostObjects.length;
+      if (data.rev === 'db') {
+        const before = new Map(hostObjects.map((o) => [o.id, o]));
+        for (let i = 0; i < next.length; i++) {
+          const old = before.get(next[i].id);
+          if (old && sig(old) === sig(next[i])) next[i] = old;
+          else unchanged = false;
+          if (hostObjects[i]?.id !== next[i].id) unchanged = false;
+        }
+      }
+      hostObjects = next;
+      if (!unchanged) rebuild();
+      // the MCP server's sketch (its `sketch` tool): its strokes replace the ones it sent before, the viewer's own stay
+      if (data.vvSketch || vv.strokes.some((st) => st.host)) {
+        vv.strokes = vv.strokes.filter((st) => !st.host);
+        const had = vv.strokes.length;
+        if (data.vvSketch) vvLoad(data.vvSketch);
+        for (const st of vv.strokes.slice(had)) st.host = true;
+      }
+      // a snapshot (also the echo of our own write) makes new objects: whatever points at one follows it by id
+      const same = (o) => (o ? allObjects().find((x) => x.id === o.id) ?? null : null);
+      editing = same(editing);
+      if (!editing) sel = emptySel();
+      showBar();
+      gizmo = same(gizmo);
+      boolFrom = same(boolFrom);
+      if (boolPair) {
+        const pair = { a: same(boolPair.a), b: same(boolPair.b) };
+        if (pair.a && pair.b) boolPair = pair;
+        else closeBool();
+      }
+      // the camera frames the scene once for a db (its snapshots also echo our own edits), at every push for MCP
+      if (!focused && (!framed || data.rev !== 'db')) Object.assign(fit, overview());
+      if (scene.faces.length) framed = true;
+      liveEl.textContent = `${hostObjects.length + mine.length} object${hostObjects.length + mine.length === 1 ? '' : 's'} · ${data.rev}`;
+      redraw();
+    };
+    if (!EMBED && !SHOW && new URLSearchParams(location.search).has('live') && typeof EventSource !== 'undefined') {
+      const events = new EventSource('/events');
+      events.addEventListener('scene', (e) => {
+        try {
+          applyScene(JSON.parse(e.data));
+        } catch (err) {
+          liveEl.textContent = 'bad scene';
+          liveEl.title = String(err.message ?? err);
+        }
+      });
+      events.onerror = () => {
+        liveEl.textContent = events.readyState === EventSource.CLOSED ? 'off' : 'reconnecting…';
+      };
+      // viewer commands of the MCP server (view_target, view_camera, view_vehicle, view_air, view_example)
+      events.addEventListener('view', async (e) => {
+        try {
+          const c = JSON.parse(e.data);
+          if (c.cmd === 'target') {
+            findInput.value = c.name;
+            findShow();
+            const f = found[0];
+            if (!f) return void (liveEl.textContent = `no "${c.name}"`);
+            takeFound(f.o);
+          } else if (c.cmd === 'camera') {
+            letGo(); // (a target would turn the ship back to it)
+            gravity = null;
+            lookFrom(c.eye, c.yaw ?? 0, c.pitch ?? 0);
+            roll = ((c.roll ?? 0) * Math.PI) / 180;
+            redraw();
+          } else if (c.cmd === 'vehicle') setVehicle(c.vehicle === 'none' ? null : c.vehicle);
+          else if (c.cmd === 'air') {
+            // view_air: the sky colour, the fog, the light
+            if (c.background !== undefined) setBackdrop(parseAir.color(c.background) ?? null);
+            if (c.fog !== undefined) setFog(parseAir.fog(c.fog) ?? 0);
+            if (typeof c.light === 'boolean' && c.light !== ui.view.light) turnLight();
+          }
+          else if (c.cmd === 'scene') await loadScene(c.scene, Boolean(c.replace)); // view_sky: a sky catalogue made into a scene by the server
+          else if (c.cmd === 'example') await (c.replace && !c.name.startsWith('story:') ? withLoader(c.name, async () => loadScene(await sceneOf(c.name), true)) : addExample(c.name));
+          reportView();
+        } catch (err) {
+          liveEl.textContent = 'bad command';
+          liveEl.title = String(err.message ?? err);
+        }
+      });
+      // what the viewer shows, for the view_state tool
+      const reportView = () => {
+        if (events.readyState !== EventSource.OPEN) return;
+        const deg = (a) => +((a * 180) / Math.PI).toFixed(2);
+        const t = lockedObject();
+        const state = { background: bgColor ?? 'theme', fog: fogDist, light: ui.view.light, vehicle: vehicle ?? 'none', eye: eyeNow().map((v) => +v.toFixed(4)), yaw: deg(yaw), pitch: deg(pitch), roll: deg(roll), target: t ? t.name ?? t.id : null, speed: space() ? +(Math.hypot(pace(level.f), pace(level.r), pace(level.u)) * unitNow() * throttle).toFixed(3) : null, orbit: orbit?.phase ?? null, objects: allObjects().length, scene: startScene ?? null, view: ui.render.mode };
+        fetch('/viewer-state', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(state) }).catch(() => {});
+      };
+      setInterval(reportView, 2000);
+    }
+
+    // Published as a Claude artifact with the `db` capability: the objects live in the shared
+    // collection "objects" (one document per object: { name, mesh }). Claude writes them with
+    // its own tools and every open view shows them at once. Outside an artifact `claude` does not exist.
+    if (!EMBED && !SHOW && globalThis.claude?.use) {
+      globalThis.claude.use('db').then((db) => {
+        if (!db) return;
+        col = db.collection('objects');
+        col.onSnapshot(
+          (snap) => {
+            const objects = snap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((o) => o?.mesh?.positions);
+            // objects still waiting for their write stay on screen
+            for (const o of hostObjects) if (unsaved.has(o.id) && !objects.some((x) => x.id === o.id)) objects.push({ id: o.id, name: o.name, mesh: o.mesh, ...(o.wire ? { wire: o.wire } : {}) });
+            applyScene({ objects, rev: 'db' });
+          },
+          (err) => {
+            liveEl.textContent = 'db error';
+            liveEl.title = String(err?.message ?? err);
+          },
+        );
+        paletteCol = db.collection('palette');
+        paletteCol.onSnapshot(
+          (snap) => {
+            const docs = snap.docs.map((d) => ({ name: d.id, ...d.data() })).filter((m) => typeof m.color === 'string');
+            if (!docs.length) return; // nothing stored yet: the built-in materials stay
+            materials = docs.sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).map(({ order, ...m }) => ({ metal: 0, rough: 0.7, alpha: 1, emit: 0, soft: 0, ...m }));
+            ui.paint.current = Math.min(ui.paint.current, materials.length - 1);
+            if (!paletteEl.hidden) showPalette();
+            syncPalette();
+          },
+          () => {},
+        );
+        // what was made here before the db answered goes into it now
+        for (const o of mine.splice(0)) {
+          hostObjects.push({ ...o, host: true });
+          unsaved.add(o.id);
+          save(o, () => col.doc(o.id).set(docOf(o)));
+        }
+      });
+    }
+
+
+    // ---- Record / Play. A recording is a JSON file: the starting state (an empty scene, the palette) and every pointer / key / wheel /
+    // click event with its time. Play clears the scene, sets the same start and dispatches the events again in real time, so the program
+    // does by itself what the hands did. Same viewport size is best: positions are scaled to the current window, nothing more.
+    if (!EMBED) {
+      const recBtn = document.getElementById('rec');
+      const playBtn = document.getElementById('play');
+      const fileEl = document.getElementById('playFile');
+      const TYPES = ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'keydown', 'keyup', 'wheel', 'click', 'dblclick', 'contextmenu', 'input', 'change'];
+      const OWN = '#rec, #play, #playFile';
+      const r1 = (n) => Math.round(n * 10) / 10;
+      const pathOf = (el) => {
+        const parts = [];
+        for (; el && el !== document.body && el.nodeType === 1; el = el.parentElement) {
+          if (el.id) return [`#${CSS.escape(el.id)}`, ...parts].join(' > ');
+          const i = [...el.parentElement.children].indexOf(el) + 1;
+          parts.unshift(`${el.localName}:nth-child(${i})`);
+        }
+        return parts.length ? `body > ${parts.join(' > ')}` : '';
+      };
+      const modsOf = (e) => (e.ctrlKey ? 'c' : '') + (e.shiftKey ? 's' : '') + (e.altKey ? 'a' : '') + (e.metaKey ? 'm' : '');
+      const seeded = (seed) => {
+        let a = seed >>> 0;
+        return () => {
+          a = (a + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(a ^ (a >>> 15), 1 | a);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      };
+      const realRandom = Math.random;
+      const toggles = () => ({ frozen: ui.view.frozen, smooth: ui.view.smooth, studio: ui.view.studio, filmic: ui.view.glow });
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      const sceneHasObjects = () => allObjects().length > 0;
+      // the same start every time: an empty scene, the palette of the recording, the home view
+      // prisms still flying in join the scene when they land: let them land before the scene is cleared or looked at
+      const settle = async () => {
+        for (let i = 0; i < 100 && placed.length; i++) await wait(50);
+      };
+      const prepare = async (start) => {
+        await settle();
+        if (xf) xfCancel();
+        if (editing) leaveEdit();
+        clearScene();
+        history.length = 0;
+        if (start?.materials) {
+          materials = start.materials.map((m) => ({ ...m }));
+          ui.paint.current = Math.min(start.current ?? 0, materials.length - 1);
+          syncPalette();
+          if (!paletteEl.hidden) showPalette();
+        }
+        const want = start?.toggles ?? {};
+        if (want.frozen !== undefined && want.frozen !== ui.view.frozen) toggleFreeze();
+        if (want.smooth !== undefined && want.smooth !== ui.view.smooth) toggleSmooth();
+        if (want.studio !== undefined && want.studio !== ui.view.studio) toggleStudio();
+        if (want.filmic !== undefined && want.filmic !== ui.view.glow) toggleFilmic();
+        reset();
+        await wait(900); // the turn of the reset view finishes before anything is recorded or played
+      };
+
+      // ---- record
+      let rec = null;
+      let tick = 0;
+      const FIELD_KEYS = new Set(['Enter', 'Escape', 'Tab', 'ArrowUp', 'ArrowDown']);
+      const capture = (e) => {
+        if (!rec || !e.isTrusted || !TYPES.includes(e.type)) return;
+        const t = e.target;
+        if (t instanceof Element && t.closest(OWN)) return;
+        const now = performance.now() - rec.t0;
+        if (rec.pending && e.type !== 'pointermove') (rec.events.push(rec.pending), (rec.pending = null));
+        const r = { t: Math.round(now), e: e.type };
+        if (e.type.startsWith('pointer') || e.type === 'wheel' || e.type === 'click' || e.type === 'dblclick' || e.type === 'contextmenu') {
+          if (e.type === 'pointermove' && !e.buttons && !(t instanceof Element && t.closest('#stage'))) return; // a hover over the page chrome says nothing
+          if (e.type === 'pointermove' && now - rec.lastMove < 12 && e.buttons === rec.lastButtons) {
+            // thin out the mouse stream, but keep the newest dropped move: it is written before the next event of any other kind
+            rec.pending = { t: Math.round(now), e: 'pointermove', x: r1(e.clientX), y: r1(e.clientY), ...(t instanceof Element ? { el: pathOf(t) } : {}), ...(e.buttons ? { bs: e.buttons } : {}), ...(e.pointerType ? { pt: e.pointerType } : {}), ...(modsOf(e) ? { m: modsOf(e) } : {}) };
+            return;
+          }
+          if (e.type === 'pointermove') ((rec.lastMove = now), (rec.lastButtons = e.buttons), (rec.pending = null));
+          r.x = r1(e.clientX);
+          r.y = r1(e.clientY);
+          if (t instanceof Element) r.el = pathOf(t);
+          if (e.type !== 'pointermove' && e.type !== 'wheel') r.b = e.button;
+          if (e.buttons) r.bs = e.buttons;
+          if (e.pointerType) r.pt = e.pointerType;
+          if (e.type === 'wheel') ((r.dx = e.deltaX), (r.dy = e.deltaY), (r.dm = e.deltaMode));
+          if (e.detail) r.d = e.detail;
+        } else if (e.type === 'keydown' || e.type === 'keyup') {
+          // typing into a field is recorded by its input events; the keys that act there (Enter takes a find, Esc closes it, Tab and
+          // the arrows move in its list) are recorded with the field, and played to it
+          if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement) {
+            if (!FIELD_KEYS.has(e.key)) return;
+            r.el = pathOf(t);
+          }
+          r.k = e.key;
+          r.c = e.code;
+          if (e.repeat) r.rp = 1;
+        } else {
+          if (!(t instanceof Element)) return;
+          r.el = pathOf(t);
+          if (t instanceof HTMLInputElement && (t.type === 'checkbox' || t.type === 'radio')) r.checked = t.checked;
+          else if ('value' in t) r.v = t.value;
+        }
+        const m = modsOf(e);
+        if (m) r.m = m;
+        rec.events.push(r);
+      };
+      const downloadJson = (obj) => {
+        const url = URL.createObjectURL(new Blob([JSON.stringify(obj)], { type: 'application/json' }));
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `3draft-rec-${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '')}.json`;
+        document.body.append(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+      };
+      const label = () => {
+        if (rec) {
+          const s = Math.round((performance.now() - rec.t0) / 1000);
+          recBtn.textContent = `● ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+        }
+      };
+      const startRec = async ({ ask = true } = {}) => {
+        if (rec || player) return;
+        if (ask && sceneHasObjects() && !confirm('Recording starts from an empty scene: the current scene is removed (it cannot be undone). Continue?')) return;
+        recBtn.disabled = true;
+        const seed = (Math.random() * 2 ** 32) >>> 0;
+        const start = { materials: materials.map((m) => ({ ...m })), current: ui.paint.current, toggles: toggles() };
+        await prepare(start);
+        Math.random = seeded(seed);
+        rec = { seed, start, events: [], t0: performance.now(), lastMove: -99, lastButtons: 0 };
+        recBtn.disabled = false;
+        recBtn.classList.add('on');
+        tick = setInterval(label, 500);
+        label();
+      };
+      const stopRec = ({ save = true } = {}) => {
+        if (!rec) return null;
+        clearInterval(tick);
+        Math.random = realRandom;
+        const out = { format: '3draft-recording', version: 1, seed: rec.seed, view: [innerWidth, innerHeight], start: rec.start, duration: Math.round(performance.now() - rec.t0), events: rec.events };
+        rec = null;
+        recBtn.classList.remove('on');
+        recBtn.textContent = 'rec';
+        window.rec.last = out;
+        if (save) downloadJson(out);
+        return out;
+      };
+      for (const type of TYPES) window.addEventListener(type, capture, true);
+
+      // ---- play
+      let player = null;
+      const captured = new WeakSet();
+      const proto = Element.prototype;
+      const nativeCapture = { set: proto.setPointerCapture, release: proto.releasePointerCapture, has: proto.hasPointerCapture };
+      const patchCapture = (on) => {
+        // synthetic pointers have no real pointer to capture: pretend, so the handlers that ask keep working
+        proto.setPointerCapture = on ? function (id) { captured.add(this); } : nativeCapture.set;
+        proto.releasePointerCapture = on ? function (id) { captured.delete(this); } : nativeCapture.release;
+        proto.hasPointerCapture = on ? function (id) { return captured.has(this); } : nativeCapture.has;
+      };
+      const blockReal = (e) => {
+        if (!player || !e.isTrusted) return;
+        if (e.target instanceof Element && e.target.closest(OWN)) return;
+        e.stopImmediatePropagation();
+        e.preventDefault();
+      };
+      for (const type of [...TYPES.filter((t) => t !== 'input' && t !== 'change'), 'pointerover', 'pointerout', 'mousedown', 'mouseup', 'mousemove']) window.addEventListener(type, blockReal, true);
+
+      const dispatch = (r, sx, sy) => {
+        const m = r.m ?? '';
+        const base = { bubbles: true, cancelable: true, composed: true, view: window, ctrlKey: m.includes('c'), shiftKey: m.includes('s'), altKey: m.includes('a'), metaKey: m.includes('m') };
+        const el = r.el ? document.querySelector(r.el) : null;
+        if (r.e.startsWith('pointer')) {
+          const t = el ?? stage;
+          const down = r.e === 'pointerdown';
+          const ev = new PointerEvent(r.e, { ...base, clientX: r.x * sx, clientY: r.y * sy, button: r.b ?? -1, buttons: r.bs ?? 0, pointerId: 1, pointerType: r.pt || 'mouse', isPrimary: true });
+          t.dispatchEvent(ev);
+          if (r.e === 'pointerup' || r.e === 'pointercancel') captured.delete(t);
+          return down;
+        }
+        if (r.e === 'keydown' || r.e === 'keyup') {
+          if (el) return void el.dispatchEvent(new KeyboardEvent(r.e, { ...base, key: r.k, code: r.c, repeat: !!r.rp })); // a key in a field (Enter in the find box)
+          (document.activeElement && document.activeElement !== document.body && document.activeElement.tagName !== 'INPUT' ? document.activeElement : document.body).dispatchEvent(new KeyboardEvent(r.e, { ...base, key: r.k, code: r.c, repeat: !!r.rp }));
+          return;
+        }
+        if (r.e === 'wheel') {
+          (el ?? stage).dispatchEvent(new WheelEvent('wheel', { ...base, clientX: r.x * sx, clientY: r.y * sy, deltaX: r.dx, deltaY: r.dy, deltaMode: r.dm ?? 0 }));
+          return;
+        }
+        if (r.e === 'input' || r.e === 'change') {
+          if (!el) return;
+          if ('checked' in r) el.checked = r.checked;
+          else if ('v' in r) el.value = r.v;
+          el.dispatchEvent(new Event(r.e, { bubbles: true }));
+          return;
+        }
+        (el ?? stage).dispatchEvent(new MouseEvent(r.e, { ...base, clientX: r.x * sx, clientY: r.y * sy, button: r.b ?? 0, detail: r.d ?? 0 }));
+      };
+      const stopPlay = () => {
+        if (!player) return;
+        player.stop = true;
+      };
+      const play = async (data, { ask = true, speed = 1, cap = 3000 } = {}) => {
+        if (typeof data === 'string') data = JSON.parse(data);
+        if (data?.format === '3draft-vr-recording' && Array.isArray(data.frames)) return void window.vrrec.play(data);
+        if (data?.format !== '3draft-recording' || !Array.isArray(data.events)) throw new Error('not a 3Draft recording');
+        if (rec || player) return false;
+        if (ask && sceneHasObjects() && !confirm('Play starts from an empty scene: the current scene is removed (it cannot be undone). Continue?')) return false;
+        player = { stop: false, done: 0, total: data.events.length };
+        replaying = true;
+        playBtn.classList.add('on');
+        playBtn.textContent = '■ 0%';
+        Math.random = seeded(data.seed ?? 1);
+        patchCapture(true);
+        try {
+          await prepare(data.start);
+          const sx = innerWidth / (data.view?.[0] || innerWidth);
+          const sy = innerHeight / (data.view?.[1] || innerHeight);
+          const t0 = performance.now();
+          let skipped = 0; // time cut out of long pauses
+          let prev = 0;
+          let movedLast = false;
+          for (const r of data.events) {
+            if (player.stop) break;
+            const gap = r.t - prev;
+            if (gap > cap) skipped += gap - cap;
+            prev = r.t;
+            const due = (r.t - skipped) / speed;
+            const delay = due - (performance.now() - t0);
+            if (delay > 0) await wait(delay);
+            if (player.stop) break;
+            // a person's hand is slower than this loop: let the view draw once after a move, so what is under the cross is known before the next press
+            if (movedLast && r.e !== 'pointermove') await new Promise((done) => requestAnimationFrame(done));
+            movedLast = r.e === 'pointermove';
+            try {
+              dispatch(r, sx, sy);
+            } catch (err) {
+              console.warn('recording event failed', r, err);
+            }
+            player.done++;
+            if (player.done % 8 === 0) playBtn.textContent = `■ ${Math.round((player.done / player.total) * 100)}%`;
+          }
+          await wait(150);
+          await settle();
+          // keys still held when the recording ended (or the play was stopped) are let go
+          for (const k of ['Control', 'Shift', 'Alt', 'Meta']) document.body.dispatchEvent(new KeyboardEvent('keyup', { key: k, bubbles: true }));
+        } finally {
+          const result = { done: player.done, total: player.total, stopped: player.stop };
+          patchCapture(false);
+          Math.random = realRandom;
+          replaying = false;
+          player = null;
+          playBtn.classList.remove('on');
+          playBtn.textContent = 'play';
+          window.rec.result = result;
+        }
+        return window.rec.result;
+      };
+
+      recBtn.addEventListener('click', () => (rec ? stopRec() : startRec()));
+      playBtn.addEventListener('click', () => (player ? stopPlay() : fileEl.click()));
+      fileEl.addEventListener('change', async () => {
+        const f = fileEl.files[0];
+        fileEl.value = '';
+        if (!f) return;
+        try {
+          await play(await f.text());
+        } catch (err) {
+          alert(`Cannot play this file: ${err.message}`);
+        }
+      });
+      // ?play=<url of a recording> plays it as soon as the page is up
+      const playUrl = new URLSearchParams(location.search).get('play');
+      if (playUrl) setTimeout(async () => (await play(await (await fetch(playUrl)).json(), { ask: false })), 1200);
+      // for code and for Claude: rec.start(), rec.stop() -> the recording object, rec.play(object | JSON text)
+      window.rec = { start: (o) => startRec({ ask: false, ...o }), stop: (o) => stopRec({ save: false, ...o }), play: (d, o) => play(d, { ask: false, ...o }), stopPlay, get recording() { return !!rec; }, get playing() { return !!player; }, last: null, result: null,
+        // a short fingerprint of the scene (object, vertex and face counts and a hash of the geometry): two runs that agree built the same thing
+        scene: () => allObjects().map((o) => {
+          let h = 0;
+          for (const q of o.mesh.positions) for (const c of q) h = (Math.imul(h, 31) + Math.round(c * 1000)) | 0;
+          for (const f of o.mesh.faces) for (const v of f.v) h = (Math.imul(h, 31) + v) | 0;
+          return { name: o.name, verts: o.mesh.positions.length, faces: o.mesh.faces.length, solid: health(o.mesh).allSolid, hash: h };
+        }) };
+    }
+
+    // Precompile the native WebGL2 renderer before entering immersive VR.
+    // The Three.js comparison works partly because its renderer is ready before setSession().
+    // Shader compilation and mesh upload must not stall the headset's first XR frame.
+    let xrWebGlWarmup = null;
+    const warmXrWebGl = () => {
+      if (!navigator.xr) return;
+      if (!xrWebGlWarmup) xrWebGlWarmup = ensure('webgl2');
+      return xrWebGlWarmup;
+    };
+    if (navigator.xr) {
+      window.addEventListener('load', () => setTimeout(() => {
+        if (!xrState.session) warmXrWebGl();
+      }, 700), { once: true });
+      document.getElementById('xrBtn')?.addEventListener('pointerenter', warmXrWebGl);
+    }
+    // ---- WebXR (immersive-vr), the first, minimal step: the scene in a headset through the WebGL2 renderer, and the controllers.
+    // Enter VR switches to the WebGL2 view if needed (a WebXR layer is made from a WebGL2 context), starts an immersive-vr session
+    // with a 'local' reference space, and from then on the session's requestAnimationFrame runs everything: one frame of the
+    // program (moves, the desktop picture, which also hands over the renderer's arguments: xrArgs) and then each eye into the
+    // XRWebGLLayer's framebuffer with that eye's view matrix, projection and viewport. The headset's space hangs on a rig: its origin
+    // at the eye of the scene (the car: its driver's eye), turned to the heading (yaw only); the head moves only the view. Ending the
+    // session (exit VR, or the headset) gives the desktop view back (and the view mode it had). Not yet in the headset: the glow,
+    // the point cloud and the black hole layers (separate 2D / WebGL canvases), the marks. The controllers: any button pressed tints
+    // the sky green for a moment and shows in the xr note; the right stick drives the car (xrDrive).
+    // EM (emulator mode): the same immersive-vr session (the head pose and the controllers of the headset or the emulator), but
+    // drawn as one picture over the layer's whole framebuffer from the head's middle (pose.transform), with the first eye's lens
+    // made symmetric and stretched to the framebuffer's aspect: no stereo. VR and EM switch into each other while a session runs;
+    // pressing the one that is on ends it.
+    const xrBtn = document.getElementById('xrBtn');
+    const xrButtons = () => {
+      const on = Boolean(xrState.session);
+      xrBtn?.classList.toggle('on', on);
+    };
+    const xrNote = document.getElementById('xrNote');
+    const XR_STEER_RATE = 1.5; // full lock per second at full stick
+    const XR_GAS_RATE = 0.8; // full gas per second at full stick
+    const XR_DEAD = 0.15;
+    const xrSay = (t) => (xrNote ? (xrNote.textContent = t) : null);
+    // the XR log: the session, the layer, the eyes' viewports, WebGL errors (the console, __3draft.xr().log and localStorage
+    // '3draft-xr-log'; no box on the page)
+    // ?handsonly: in VR only the tracked hands count (controllers are ignored: no sticks, no buttons, no controller cockpit)
+    // ?autovr: on a headset's browser VR starts by itself: the browser is offered the session at once (navigator.xr.offerSession,
+    // its own Enter VR), and the page shows a full-screen Enter VR (a tap or a pinch: requestSession needs a gesture)
+    const XR_HANDS_ONLY = true; // (Fifth Percent: the hands only)
+    const XR_AUTO = new URLSearchParams(location.search).has('autovr'); // spider-paint: immersive VR is opt-in
+    const XR_HEADSET = /OculusBrowser|Quest|Pico|Wolvic/i.test(navigator.userAgent);
+    const XR_TEST = new URLSearchParams(location.search).get('xrtest'); // '1': only a test cube in VR; '2': the cube and the scene
+    const xrLog = (msg, err = false) => {
+      const line = `${new Date().toISOString().slice(11, 19)} ${msg}`;
+      xrState.log.push(line);
+      if (xrState.log.length > 300) xrState.log.shift();
+      (err ? console.error : console.log)('[xr]', msg);
+      try { localStorage.setItem('3draft-xr-log', xrState.log.join('\n')); } catch {}
+    };
+    const xrGlErrors = (gl, where) => {
+      if (!gl) return;
+      for (let e = gl.getError(), n = 0; e !== gl.NO_ERROR && n < 6; e = gl.getError(), n++) if ((xrState.errs = (xrState.errs ?? 0) + 1) <= 30) xrLog(`GL error 0x${e.toString(16)} after ${where}`, true);
+    };
+    // a test cube and floor grid drawn straight with WebGL2 into the layer (?xrtest=1 / 2): the WebXR loop without the 3Draft renderer
+    let xrTestGl = null;
+    const xrTestDraw = (gl, view, vp, t) => {
+      if (!xrTestGl) {
+        const sh = (type, src) => { const x = gl.createShader(type); gl.shaderSource(x, src); gl.compileShader(x); if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) xrLog(`test shader: ${gl.getShaderInfoLog(x)}`, true); return x; };
+        const prog = gl.createProgram();
+        gl.attachShader(prog, sh(gl.VERTEX_SHADER, '#version 300 es\nin vec3 aPos; in vec3 aCol; uniform mat4 uP, uV, uM; out vec3 vCol; void main() { vCol = aCol; gl_Position = uP * uV * uM * vec4(aPos, 1.0); }'));
+        gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, '#version 300 es\nprecision highp float; in vec3 vCol; out vec4 o; void main() { o = vec4(vCol, 1.0); }'));
+        gl.linkProgram(prog);
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) xrLog(`test program: ${gl.getProgramInfoLog(prog)}`, true);
+        const tris = [];
+        for (const [n, c] of [[[1, 0, 0], [0.9, 0.3, 0.2]], [[-1, 0, 0], [0.2, 0.8, 0.4]], [[0, 1, 0], [0.95, 0.85, 0.3]], [[0, -1, 0], [0.4, 0.4, 0.45]], [[0, 0, 1], [0.25, 0.55, 0.95]], [[0, 0, -1], [0.85, 0.4, 0.85]]]) {
+          const a = n.findIndex((v) => v !== 0), b = (a + 1) % 3, d = (a + 2) % 3;
+          const corner = (s1, t1) => { const p = [0, 0, 0]; p[a] = n[a] * 0.2; p[b] = s1 * 0.2; p[d] = t1 * 0.2; return p; };
+          for (const [s1, t1] of [[-1, -1], [1, -1], [1, 1], [-1, -1], [1, 1], [-1, 1]]) tris.push(...corner(s1, t1), ...c);
+        }
+        for (let i = -5; i <= 5; i++) tris.push(i * 0.5, -1.6, -2.5, 0.3, 0.6, 0.6, i * 0.5, -1.6, 2.5, 0.3, 0.6, 0.6, -2.5, -1.6, i * 0.5, 0.3, 0.6, 0.6, 2.5, -1.6, i * 0.5, 0.3, 0.6, 0.6);
+        const vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+        const buf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(tris), gl.STATIC_DRAW);
+        const aPos = gl.getAttribLocation(prog, 'aPos'), aCol = gl.getAttribLocation(prog, 'aCol');
+        gl.enableVertexAttribArray(aPos);
+        gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 24, 0);
+        gl.enableVertexAttribArray(aCol);
+        gl.vertexAttribPointer(aCol, 3, gl.FLOAT, false, 24, 12);
+        gl.bindVertexArray(null);
+        xrTestGl = { prog, vao, cube: 36, lines: 44, U: { P: gl.getUniformLocation(prog, 'uP'), V: gl.getUniformLocation(prog, 'uV'), M: gl.getUniformLocation(prog, 'uM') } };
+        xrLog('test geometry: made');
+      }
+      const T = xrTestGl, c = Math.cos(t), sn = Math.sin(t);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, xrState.session.renderState.baseLayer.framebuffer);
+      gl.viewport(vp.x, vp.y, vp.width, vp.height);
+      gl.enable(gl.DEPTH_TEST);
+      gl.disable(gl.CULL_FACE);
+      gl.disable(gl.BLEND);
+      gl.useProgram(T.prog);
+      gl.uniformMatrix4fv(T.U.P, false, view.projectionMatrix);
+      gl.uniformMatrix4fv(T.U.V, false, view.transform.inverse.matrix);
+      gl.uniformMatrix4fv(T.U.M, false, [c, 0, -sn, 0, 0, 1, 0, 0, sn, 0, c, 0, 0, 0, -1.5, 1]);
+      gl.bindVertexArray(T.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, T.cube);
+      gl.uniformMatrix4fv(T.U.M, false, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      gl.drawArrays(gl.LINES, T.cube, T.lines);
+      gl.bindVertexArray(null);
+    };
+    // the right stick: sideways turns the wheel (held while deflected, back to the middle when let go: carTune.steerBack); up / down
+    // changes the gas, which stays where it is in the middle
+    const xrDrive = (pads, dt, now) => {
+      if (!drive() || !car) return;
+      const right = pads.find((p) => p.hand === 'right') ?? pads[0];
+      if (!right) return;
+      const ax = right.axes;
+      const x = ax.length >= 4 ? ax[2] : ax[0] ?? 0, y = ax.length >= 4 ? ax[3] : ax[1] ?? 0;
+      if (Math.abs(x) > XR_DEAD) {
+        car.steer = Math.max(-1, Math.min(1, car.steer + x * XR_STEER_RATE * dt));
+        car.steerAt = now;
+      }
+      if (Math.abs(y) > XR_DEAD) {
+        car.throttle = Math.max(-1, Math.min(1, car.throttle - y * XR_GAS_RATE * dt)); // stick forward (y < 0): more
+        car.gasLatch = true;
+      }
+    };
+    // (with a frame, each pad also carries its hand: grip, the fist, and ray, the pointing line; both column-major 4×4 matrices in
+    // the reference space, metres; and its haptic motor for a short buzz)
+    const xrPads = (session, frame = null) =>
+      [...session.inputSources].filter((src) => src.gamepad && !src.hand && !XR_HANDS_ONLY).map((src) => {
+        const at = (space) => {
+          try {
+            return (space && frame && xrState.space && frame.getPose(space, xrState.space)?.transform.matrix) || null;
+          } catch {
+            return null;
+          }
+        };
+        return {
+          hand: src.handedness,
+          // IWER/Quest may expose unassigned axes as null, undefined or NaN.
+          // Sanitize at the input boundary so neither control nor UI can crash XR.
+          axes: Array.from(src.gamepad.axes, (v) => Number.isFinite(v) ? v : 0),
+          buttons: Array.from(src.gamepad.buttons, (b) => Boolean(b?.pressed)),
+          grip: at(src.gripSpace),
+          ray: at(src.targetRaySpace),
+          buzz: (amount = 0.4, ms = 40) => {
+            try {
+              src.gamepad.hapticActuators?.[0]?.pulse?.(amount, ms);
+            } catch {}
+          },
+        };
+      });
+    // ---- The sky in the headset. On the desktop the star glows (a 2D canvas) and the galaxies' point clouds (their own WebGL2
+    // canvas) lie over the 3D picture; a headset has only the XR layer of the main WebGL2 context, so here both are drawn into it
+    // as GL points, after the scene, per eye, with that eye's matrices: the clouds as on the desktop (a sharp point of 1.3–2.4 px
+    // that dims with its size far away), the glows as soft sprites of the glow's natural size (1.2–48 px, fading below 2 px, giving
+    // way to a galaxy's own cloud or a ball that shows). Added light, no depth test (as on the desktop).
+    let xrSkyGl = null;
+    const XR_GLOW_FLOATS = 8;
+    let xrGlowCache = { key: '', data: null, n: 0 };
+    const hexRgb = (c) => {
+      const h = /^#[0-9a-f]{6}$/i.test(c ?? '') ? c : '#ffffff';
+      const base = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+      const lum = (base[0] + base[1] + base[2]) / 3;
+      return base.map((v) => Math.max(0, Math.min(255, lum + (v - lum) * 1.8)) / 255); // (pushed like the desktop glow sprite)
+    };
+    // the glowing stars and galaxies, as cloud-like records: position, glow radius, colour, kind (0 a star, 1 a galaxy with a cloud)
+    const xrGlowData = () => {
+      // (kept while the scene is the same merged scene: no filtering of thousands of objects twice a frame)
+      if (xrGlowCache.scene === scene && xrGlowCache.liveN === liveSky.set.size && xrGlowCache.data) return xrGlowCache;
+      const stars = allObjects().filter((o) => o.inst?.glow && !isHole(o.inst));
+      const key = `${stars.length}:${stars[0]?.id ?? ''}:${stars[stars.length - 1]?.id ?? ''}:${liveSky.set.size}`;
+      if (xrGlowCache.key === key) return Object.assign(xrGlowCache, { scene, liveN: liveSky.set.size });
+      const data = new Float32Array(stars.length * XR_GLOW_FLOATS);
+      stars.forEach((o, n) => {
+        const i = o.inst, c = hexRgb(i.glowColor ?? i.color), k = n * XR_GLOW_FLOATS;
+        data.set([i.at[0], i.at[1], i.at[2], i.glow, c[0], c[1], c[2], i.far && (i.cloud || liveSky.set.has(i)) ? i.scale || 1 : 0], k);
+      });
+      return (xrGlowCache = { key, data, n: stars.length, scene, liveN: liveSky.set.size });
+    };
+    const xrSkyInit = (gl) => {
+      const sh = (type, src) => { const x = gl.createShader(type); gl.shaderSource(x, src); gl.compileShader(x); if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) xrLog(`sky shader: ${gl.getShaderInfoLog(x)}`, true); return x; };
+      const program = (vs, fs) => {
+        const p = gl.createProgram();
+        gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
+        gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+        gl.linkProgram(p);
+        if (!gl.getProgramParameter(p, gl.LINK_STATUS)) xrLog(`sky program: ${gl.getProgramInfoLog(p)}`, true);
+        return p;
+      };
+      const head = `#version 300 es
+        in vec3 aPos; in float aRad; in vec3 aCol; in float aLum;
+        uniform mat4 uP, uV; uniform vec3 uShift; uniform float uScale; // uScale: pixels per unit at depth 1 (this eye)
+        out vec3 vCol; out float vA;
+        `;
+      const cloudVs = head + `void main() {
+          vec4 e = uV * vec4(aPos - uShift, 1.0);
+          float depth = -e.z;
+          if (depth < 1e-6) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vA = 0.0; vCol = vec3(0.0); return; }
+          gl_Position = uP * e;
+          gl_Position.z = gl_Position.w * 0.99999; // (at the far end: whatever the scene drew there, a planet, a black hole, the ship, hides it)
+          float nat = aRad * uScale / depth;
+          gl_PointSize = clamp(nat, 1.3, 2.4) * 2.0;
+          float a = aLum * (nat < 1.3 ? (nat / 1.3) * (nat / 1.3) : 1.0) * (1.0 + 0.6 * smoothstep(1.3, 12.0, nat));
+          a *= 1.0 - smoothstep(400.0, 1600.0, nat);
+          vA = a; vCol = aCol;
+        }`;
+      const glowVs = head + `void main() {
+          vec4 e = uV * vec4(aPos - uShift, 1.0);
+          float depth = -e.z;
+          if (depth < 1e-6) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vA = 0.0; vCol = vec3(0.0); return; }
+          gl_Position = uP * e;
+          gl_Position.z = gl_Position.w * 0.99999; // (at the far end: whatever the scene drew there, a planet, a black hole, the ship, hides it)
+          float nat = aRad * uScale / depth;
+          float fade = nat < 2.0 ? (nat / 2.0) * (nat / 2.0) : 1.0;
+          float big = aLum > 0.0 ? aLum * uScale / depth : 0.0; // a galaxy with its own cloud: the glow gives way once it is big
+          float a = fade * (nat > 20.0 ? 0.55 : 0.9) * (big > 30.0 ? max(0.0, 1.0 - (big - 30.0) / 60.0) : 1.0);
+          gl_PointSize = clamp(nat, 1.2, 48.0) * 2.0;
+          vA = a; vCol = aCol;
+        }`;
+      const cloudFs = `#version 300 es
+        precision mediump float; in vec3 vCol; in float vA; out vec4 o;
+        void main() { float r = length(gl_PointCoord * 2.0 - 1.0); if (r > 1.0) discard; o = vec4(vCol * vA * exp(-r * r * 6.0) * 0.5, 1.0); }`;
+      const glowFs = `#version 300 es
+        precision mediump float; in vec3 vCol; in float vA; out vec4 o;
+        void main() {
+          float r = length(gl_PointCoord * 2.0 - 1.0);
+          if (r > 1.0) discard;
+          // the desktop sprite's gradient: a whitened core, the colour, a soft edge
+          vec3 core = mix(vCol, vec3(1.0), 0.35);
+          vec3 c = r < 0.15 ? mix(core, vCol, r / 0.15) : vCol;
+          float a = r < 0.15 ? mix(1.0, 0.95, r / 0.15) : r < 0.5 ? mix(0.95, 0.3, (r - 0.15) / 0.35) : mix(0.3, 0.0, (r - 0.5) / 0.5);
+          o = vec4(c * a * vA, 1.0);
+        }`;
+      const mk = (vs, fs) => {
+        const prog = program(vs, fs);
+        return { prog, U: Object.fromEntries(['uP', 'uV', 'uShift', 'uScale'].map((n) => [n, gl.getUniformLocation(prog, n)])), loc: (n) => gl.getAttribLocation(prog, n) };
+      };
+      const cloudP = mk(cloudVs, cloudFs), glowP = mk(glowVs, glowFs);
+      const buffer = (P) => {
+        const vao = gl.createVertexArray(), buf = gl.createBuffer();
+        gl.bindVertexArray(vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        [['aPos', 3, 0], ['aRad', 1, 3], ['aCol', 3, 4], ['aLum', 1, 7]].forEach(([n, c, o]) => {
+          const l = P.loc(n);
+          if (l < 0) return;
+          gl.enableVertexAttribArray(l);
+          gl.vertexAttribPointer(l, c, gl.FLOAT, false, 32, o * 4);
+        });
+        gl.bindVertexArray(null);
+        return { vao, buf, loaded: null };
+      };
+      xrLog('sky in the headset: ready');
+      return { cloudP, glowP, cloud: buffer(cloudP), live: buffer(cloudP), glow: buffer(glowP) };
+    };
+    const xrSkyDraw = (gl, P, V, vpHeight, xrOrigin) => {
+      if (!space() && !cloud && !liveSky.n) return;
+      const G = (xrSkyGl ??= xrSkyInit(gl));
+      const scale = (P[5] * vpHeight) / 2; // pixels per unit at depth 1, this eye
+      const o = xrOrigin ?? [0, 0, 0];
+      const load = (b, data, usage) => {
+        if (b.loaded === data) return;
+        gl.bindBuffer(gl.ARRAY_BUFFER, b.buf);
+        gl.bufferData(gl.ARRAY_BUFFER, data, usage);
+        b.loaded = data;
+      };
+      // (the depth test on, the stars at the far end: planets and black holes hide the stars and glows behind them; until 18 Nov the
+      // sky was drawn over everything, so the stars showed through Jupiter and Sagittarius A*)
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LEQUAL);
+      gl.depthMask(false);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_COLOR);
+      const use = (Pg, shift) => {
+        gl.useProgram(Pg.prog);
+        gl.uniformMatrix4fv(Pg.U.uP, false, P);
+        gl.uniformMatrix4fv(Pg.U.uV, false, V);
+        gl.uniform3fv(Pg.U.uShift, shift);
+        gl.uniform1f(Pg.U.uScale, scale);
+      };
+      if (cloud?.n) {
+        load(G.cloud, cloud.data, gl.STATIC_DRAW);
+        use(G.cloudP, o);
+        gl.bindVertexArray(G.cloud.vao);
+        gl.drawArrays(gl.POINTS, 0, cloud.n);
+      }
+      if (liveSky.n) {
+        load(G.live, liveSky.data, gl.DYNAMIC_DRAW);
+        use(G.cloudP, vsub(o, liveSky.origin)); // (the live points are relative to their own origin)
+        gl.bindVertexArray(G.live.vao);
+        gl.drawArrays(gl.POINTS, 0, liveSky.n);
+      }
+      const glow = xrGlowData();
+      if (glow.n) {
+        load(G.glow, glow.data, gl.DYNAMIC_DRAW);
+        use(G.glowP, o);
+        gl.bindVertexArray(G.glow.vao);
+        gl.drawArrays(gl.POINTS, 0, glow.n);
+      }
+      gl.bindVertexArray(null);
+      gl.disable(gl.BLEND);
+      gl.depthMask(true);
+      gl.depthFunc(gl.LESS);
+    };
+    // ---- Meta Quest 3 (Touch Plus, the xr-standard mapping: axes 2 / 3 the stick, buttons 0 trigger, 1 grip, 3 stick press,
+    // 4 A / X, 5 B / Y). A virtual cockpit, flying (not driving):
+    //   LEFT HAND, the flight stick: hold the grip and the controller is the stick, its pose at the grip is the middle. Tilt it
+    //   forward: the ship nods forward (its nose goes down, so it flies on an arc curving forward and down); back: the same arc
+    //   upward. Tilt it left / right: the ship slides sideways; lift it / lower it: the ship slides up / down; twist it: the ship
+    //   rolls round its forward axis. Let go: everything back to the middle (the slides stop, the nod and roll stay where they
+    //   are). Without the grip, a circle drawn in the air with the left hand (one full round, a palm or a forearm wide) is 0: orbit
+    //   the target. X: leave VR, Y: Esc (let go of the target), stick press: C (a game: helm / walk).
+    //   RIGHT HAND, the throttle and the pointer: the stick forward / back is the speed. Near rest it is smooth (forward and back,
+    //   with a short stop at zero); past level 1 the usual exponential levels take over, one per push (repeating while held), and
+    //   coming back down they end in the smooth part again. The hand points: a line comes out of it, and what it points at (its
+    //   name, its kind, its distance) is written on a small panel on the hand; the trigger takes it as the target (T). A: Space
+    //   (speed zero), B: Tab (the next target), grip: 0 (orbit), stick press: freeze, stick sideways: roll ([ / ]).
+    // A gamepad (outside VR, no hands) keeps the stick mapping: left stick sideways A / D, left trigger R, left grip F.
+    const XR_STEP_AT = 0.55; // a stick past this is a key press
+    const XR_REPEAT = 0.32; // s between repeated presses while held
+    const XR_TILT = [0.06, 0.45]; // rad: the stick's dead zone and full tilt (3.5°, 26°)
+    const XR_TWIST = [0.1, 0.7]; // rad: the twist's dead zone and full twist
+    const XR_LIFT = [0.02, 0.15]; // m: the lift's dead zone and full lift
+    const XR_NOD_RATE = 0.7; // rad/s at full tilt
+    const XR_SMOOTH_RATE = 0.55; // levels per second in the smooth part of the throttle, at full stick
+    const XR_AIM = 0.045; // rad: how far off the pointing line an object may be and still be pointed at (2.5°)
+    const xrKey = (key, code = '') => {
+      // (the keys' own path, so whatever a key does there it does here)
+      document.dispatchEvent(new KeyboardEvent('keydown', { key, code, bubbles: true }));
+      document.dispatchEvent(new KeyboardEvent('keyup', { key, code, bubbles: true }));
+    };
+    const band = (v, [dead, full]) => {
+      const a = Math.abs(v);
+      return a <= dead ? 0 : Math.sign(v) * Math.min(1, (a - dead) / (full - dead));
+    };
+    // the rotation that takes the matrix A's axes to B's, as a rotation vector (axis × angle, radians) in the reference space
+    const turnBetweenPoses = (A, B) => {
+      const r = (M, row, col) => M[col * 4 + row];
+      const D = (i, j) => r(B, i, 0) * r(A, j, 0) + r(B, i, 1) * r(A, j, 1) + r(B, i, 2) * r(A, j, 2); // B · Aᵀ
+      const v = [(D(2, 1) - D(1, 2)) / 2, (D(0, 2) - D(2, 0)) / 2, (D(1, 0) - D(0, 1)) / 2];
+      const sn = Math.hypot(...v), cs = (D(0, 0) + D(1, 1) + D(2, 2) - 1) / 2;
+      const ang = Math.atan2(sn, cs);
+      return sn > 1e-9 ? v.map((x) => (x / sn) * ang) : [0, 0, 0];
+    };
+    // what the right hand points at: the object whose ball is nearest the pointing line (by angle), within XR_AIM
+    const xrPointed = (ray) => (ray ? xrPointedAlong([ray[12], ray[13], ray[14]], [-ray[8], -ray[9], -ray[10]]) : null); // (the ray's −Z)
+    // the same for a ray in the room (a point and a direction, metres): a hand's pointing ray
+    const xrPointedAlong = (from, along) => {
+      if (!allObjects().length) return null;
+      const { origin, forward: F, right: Rt, up: U, scale: S } = xrRig();
+      const org = [0, 1, 2].map((i) => origin[i] + (Rt[i] * from[0] + U[i] * from[1] - F[i] * from[2]) * S);
+      const dir = [0, 1, 2].map((i) => Rt[i] * along[0] + U[i] * along[1] - F[i] * along[2]);
+      let best = null;
+      for (const o of allObjects()) {
+        if (!o.mesh.positions.length && !o.inst) continue;
+        const b = ballOf(o);
+        const v = vsub(b.center, org);
+        const d = Math.hypot(...v);
+        if (d <= b.radius || d === 0) continue;
+        const cs = (v[0] * dir[0] + v[1] * dir[1] + v[2] * dir[2]) / d;
+        if (cs <= 0) continue;
+        const score = Math.acos(Math.min(1, cs)) - Math.asin(Math.min(1, b.radius / d));
+        if (score < XR_AIM && (!best || score < best.score)) best = { obj: o, score, gap: d - b.radius };
+      }
+      return best;
+    };
+    // one full circle of the left hand: the last 1.6 s of its places, round their middle, on their own plane
+    const xrCircle = (pts) => {
+      if (pts.length < 12 || pts[pts.length - 1].t - pts[0].t < 400) return false;
+      const c = [0, 1, 2].map((k) => pts.reduce((a, q) => a + q.p[k], 0) / pts.length);
+      const rel = pts.map((q) => vsub(q.p, c));
+      const n = [0, 0, 0];
+      for (let i = 0; i < rel.length; i++) {
+        const a = rel[i], b = rel[(i + 1) % rel.length];
+        n[0] += a[1] * b[2] - a[2] * b[1];
+        n[1] += a[2] * b[0] - a[0] * b[2];
+        n[2] += a[0] * b[1] - a[1] * b[0];
+      }
+      const nl = Math.hypot(...n);
+      if (!nl) return false;
+      const N = n.map((x) => x / nl);
+      const flat = rel.map((v) => {
+        const k = v[0] * N[0] + v[1] * N[1] + v[2] * N[2];
+        return v.map((x, i) => x - N[i] * k);
+      });
+      const radii = flat.map((v) => Math.hypot(...v));
+      const mean = radii.reduce((a, x) => a + x, 0) / radii.length;
+      if (mean < 0.05 || mean > 0.35 || Math.min(...radii) < mean * 0.35) return false;
+      let swept = 0;
+      for (let i = 1; i < flat.length; i++) {
+        const a = flat[i - 1], b = flat[i];
+        const cr = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        swept += Math.atan2(cr[0] * N[0] + cr[1] * N[1] + cr[2] * N[2], a[0] * b[0] + a[1] * b[1] + a[2] * b[2]);
+      }
+      return Math.abs(swept) > 1.85 * Math.PI;
+    };
+    // the throttle: v in −1..1 (forward positive: the right stick pushed, the right fist pushed ahead). Within speed level ±1 it is
+    // smooth (the level follows it, with a short stop at zero); beyond, past XR_STEP_AT, it steps the exponential levels like W / S,
+    // again every XR_REPEAT while held
+    const xrThrottle = (ty, now, dt) => {
+      const rep = (xrState.repeat ??= {});
+      const hands = (xrState.hands ??= { pts: [] });
+      const stepKey = (id, v, plus, minus) => {
+        const dir = v > XR_STEP_AT ? 1 : v < -XR_STEP_AT ? -1 : 0;
+        const was = rep[id];
+        if (!dir) return void delete rep[id];
+        if (!was || was.dir !== dir || now - was.t > XR_REPEAT * 1000) {
+          rep[id] = { dir, t: now };
+          dir > 0 ? plus() : minus();
+        }
+      };
+      const ry = -ty;
+      if (!ty) delete rep.ry, (hands.hold = 0);
+      else if (!ui.view.frozen) {
+        const f = level.f;
+        const inSmooth = Math.abs(f) < 1 - 1e-9 || (f * ty < 0 && Math.abs(f) <= 1 + 1e-9);
+        if (inSmooth && now >= (hands.hold ?? 0)) {
+          speed('f', 0); // (what a speed key does first: into flight, the throttle back to 1)
+          let g = Math.max(-1, Math.min(1, f + ty * XR_SMOOTH_RATE * dt));
+          if (f !== 0 && Math.sign(g) !== Math.sign(f)) ((g = 0), (hands.hold = now + 450)); // a short stop at zero
+          if (Math.abs(g) >= 1 - 1e-9) ((g = Math.sign(g)), (hands.hold = now + 450), (rep.ry = { dir: Math.sign(ry), t: now + 450 - XR_REPEAT * 1000 }));
+          level.f = g;
+        } else if (!inSmooth) {
+          // (a step that lands on ±1 waits a moment before the smooth part takes over)
+          const step = (d) => (speed('f', d), Math.abs(level.f) === 1 && (hands.hold = now + 450));
+          stepKey('ry', ry, () => step(-1), () => step(1)); // forward (ry < 0): W
+        }
+      }
+    };
+    const xrFly = (pads, dt, now) => {
+      if (drive()) return;
+      const L = pads.find((p) => p.hand === 'left'), R = pads.find((p) => p.hand === 'right');
+      const stick = (p) => (p ? (p.axes.length >= 4 ? [p.axes[2], p.axes[3]] : [p.axes[0] ?? 0, p.axes[1] ?? 0]) : [0, 0]);
+      const [lx] = stick(L), [rx, ry] = stick(R);
+      const rep = (xrState.repeat ??= {});
+      const hands = (xrState.hands ??= { pts: [] });
+      // a stick direction as a key: a press when it goes past XR_STEP_AT, again every XR_REPEAT while it stays there
+      const stepKey = (id, v, plus, minus) => {
+        const dir = v > XR_STEP_AT ? 1 : v < -XR_STEP_AT ? -1 : 0;
+        const was = rep[id];
+        if (!dir) return void delete rep[id];
+        if (!was || was.dir !== dir || now - was.t > XR_REPEAT * 1000) {
+          rep[id] = { dir, t: now };
+          dir > 0 ? plus() : minus();
+        }
+      };
+      const dz = (v) => (Math.abs(v) > XR_DEAD ? (v - Math.sign(v) * XR_DEAD) / (1 - XR_DEAD) : 0);
+      const prev = (xrState.prevButtons ??= {});
+      const press = (p, i) => {
+        if (!p) return false;
+        const k = `${p.hand}${i}`, on = Boolean(p.buttons[i]), was = prev[k];
+        prev[k] = on;
+        return on && !was;
+      };
+      const cockpit = Boolean(L?.grip); // (real hands: the virtual cockpit; a gamepad: the sticks)
+
+      // the throttle (right stick up / down): smooth within level ±1, the exponential levels beyond
+      if (!xrState.ws?.shipOn) xrThrottle(-dz(ry), now, dt); // (stick forward: positive; the hands' ship function has its own)
+      if (!ui.view.frozen && space() && dz(rx)) roll = wrapPitch(roll + dz(rx) * ROLL_RATE * dt); // (the right stick sideways: roll)
+
+      if (cockpit) {
+        // the flight stick (left grip held)
+        const gripOn = Boolean(L.buttons[1]);
+        if (gripOn && !hands.grab) ((hands.grab = { m: Float32Array.from(L.grip) }), L.buzz(0.3, 30), (hands.pts = []));
+        if (!gripOn && hands.grab) ((hands.grab = null), (hands.stick = null));
+        if (hands.grab && !ui.view.frozen) {
+          const g = hands.grab.m, m = L.grip;
+          const rv = turnBetweenPoses(g, m); // the turn since the grip, in the reference space (x right, y up, −z ahead)
+          const nod = band(-rv[0], XR_TILT); // forward: the top goes ahead
+          const side = band(-rv[2], XR_TILT); // right: the top goes right
+          const twist = band(-rv[1], XR_TWIST); // right: clockwise seen from above
+          const lift = band(m[13] - g[13], XR_LIFT);
+          hands.stick = { nod, side, twist, lift };
+          if (nod) turn(0, nod * XR_NOD_RATE * dt); // (turn: the ship's nod in the banked picture; positive: the nose down)
+          if (twist && space()) roll = wrapPitch(roll + twist * ROLL_RATE * dt);
+          if (side || lift) {
+            if (!fly && !orbiting()) enterFly();
+            const { right: Rt, up: Up } = shipBasis();
+            const v = unitNow() * Math.max(1, pace(Math.abs(level.f))); // (the slide keeps up with the speed)
+            fit.center = fit.center.map((c, i) => c + (Rt[i] * side + Up[i] * lift) * v * dt);
+          }
+        }
+        // the orbit circle (left hand, grip not held)
+        if (!hands.grab) {
+          hands.pts.push({ t: now, p: [L.grip[12], L.grip[13], L.grip[14]] });
+          while (hands.pts.length && now - hands.pts[0].t > 1600) hands.pts.shift();
+          if (now > (hands.circleAt ?? 0) && xrCircle(hands.pts)) {
+            hands.pts = [];
+            hands.circleAt = now + 1500;
+            toggleOrbit();
+            L.buzz(0.6, 90);
+            xrLog('left hand circle: orbit');
+          }
+        }
+      } else {
+        stepKey('lx', lx, () => speed('r', 1), () => speed('r', -1)); // D / A
+        if (press(L, 0)) speed('u', 1);
+        if (press(L, 1)) speed('u', -1);
+      }
+
+      // the right hand points
+      hands.ray = R?.ray ?? null;
+      hands.pointed = cockpit && hands.ray ? xrPointed(hands.ray) : null;
+      if (press(R, 0)) {
+        const o = hands.pointed?.obj;
+        if (o) {
+          locked = o.id;
+          lookAt(o);
+          R.buzz(0.5, 50);
+        } else xrKey('t', 'KeyT'); // (pointing at nothing: what is straight ahead, as T)
+      }
+      if (press(R, 1)) toggleOrbit();
+      if (press(R, 4)) stop();
+      if (press(R, 5)) xrKey('Tab', 'Tab');
+      if (press(L, 5)) xrKey('Escape', 'Escape'); // Y: Esc (lets go of the target; the camera stays where it is)
+      if (press(L, 3) && game) ACTIONS.helm.run();
+      if (press(L, 4)) return void xrState.session?.end(); // X: out of VR
+      if (press(R, 3)) toggleFreeze(); // right stick press: freeze
+    };
+    // ---- The VR workshop on VRTSH, "The Solution is at Hand" (src/vrtsh.ts, VR-WORKSHOP.md). On the ground (not in a star map,
+    // not in the car), once the controllers are put down and the hands are seen. Each hand always has one function; the back of
+    // the hand carries the icons of the functions it can take, and the other hand's index fingertip pokes one to choose it. The
+    // chosen one stands bigger in front of the back of the hand, tilted to the eyes.
+    //   LEFT: 8 materials (a little cube of each: poke a block with the left index to paint it), grab (a fist or a pinch on an
+    //   object takes it), cube (close the fist and open it: a 5 cm cube appears there).
+    //   RIGHT: grab, and exit in the far corner (hold a fist: out of VR).
+    // Everything is in the room's metres (the reference space) and goes into the scene through the rig (xrRig: on the ground the
+    // room's floor is the scene's floor). Every step is undoable.
+    const v3 = {
+      add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+      sub: (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]],
+      mul: (a, k) => [a[0] * k, a[1] * k, a[2] * k],
+      dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+      cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+      len: (a) => Math.hypot(a[0], a[1], a[2]),
+      unit: (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; },
+      mid: (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2],
+    };
+    const rigidInv = (m) => {
+      const r = [m[0], m[4], m[8], 0, m[1], m[5], m[9], 0, m[2], m[6], m[10], 0, 0, 0, 0, 1];
+      r[12] = -(r[0] * m[12] + r[4] * m[13] + r[8] * m[14]);
+      r[13] = -(r[1] * m[12] + r[5] * m[13] + r[9] * m[14]);
+      r[14] = -(r[2] * m[12] + r[6] * m[13] + r[10] * m[14]);
+      return r;
+    };
+    const xform = (m, p) => [m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12], m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13], m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]];
+    // room (reference space, metres) <-> scene, through the rig
+    const roomToScene = () => {
+      const { origin: o, forward: F, right: Rt, up: U, scale: S } = xrRig();
+      const dir = (d) => [0, 1, 2].map((i) => (Rt[i] * d[0] + U[i] * d[1] - F[i] * d[2]) * S);
+      return {
+        p: (r) => v3.add(o, dir(r)),
+        d: dir,
+        back: (q) => { const d = v3.sub(q, o); return [v3.dot(Rt, d) / S, v3.dot(U, d) / S, -v3.dot(F, d) / S]; },
+      };
+    };
+    // a convex object's faces as planes (outward), and whether a scene point is inside (within `margin`)
+    const facePlanes = (mesh) => {
+      const P = mesh.positions;
+      const c = P.reduce((a, q) => v3.add(a, q), [0, 0, 0]).map((x) => x / Math.max(1, P.length));
+      const out = [];
+      for (const [fi, f] of mesh.faces.entries()) {
+        if (f.v.length < 3) continue;
+        const n = [0, 0, 0];
+        let fc = [0, 0, 0];
+        for (let i = 0; i < f.v.length; i++) {
+          const a = P[f.v[i]], b = P[f.v[(i + 1) % f.v.length]];
+          n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+          n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+          n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+          fc = v3.add(fc, a);
+        }
+        fc = v3.mul(fc, 1 / f.v.length);
+        let u = v3.unit(n);
+        if (v3.dot(u, v3.sub(fc, c)) < 0) u = v3.mul(u, -1);
+        out.push({ p: fc, n: u, fi });
+      }
+      return out;
+    };
+    const insideConvex = (mesh, q, margin = 0) => {
+      const planes = facePlanes(mesh);
+      return planes.length > 3 && planes.every((pl) => v3.dot(v3.sub(q, pl.p), pl.n) <= margin);
+    };
+    const meshVolume = (mesh) => {
+      const P = mesh.positions;
+      let v = 0;
+      for (const f of mesh.faces) for (let i = 1; i + 1 < f.v.length; i++) v += v3.dot(P[f.v[0]], v3.cross(P[f.v[i]], P[f.v[i + 1]]));
+      return Math.abs(v) / 6;
+    };
+    // a ray (scene) into a convex object: the nearest entry point and the face it enters by
+    const rayConvex = (mesh, o, d) => {
+      const planes = facePlanes(mesh);
+      let tIn = 0, tOut = Infinity, face = -1;
+      for (let i = 0; i < planes.length; i++) {
+        const { p, n } = planes[i];
+        const dn = v3.dot(d, n), dist = v3.dot(v3.sub(p, o), n);
+        if (Math.abs(dn) < 1e-12) {
+          if (dist < 0) return null;
+          continue;
+        }
+        const t = dist / dn;
+        if (dn < 0) t > tIn && ((tIn = t), (face = i));
+        else tOut = Math.min(tOut, t);
+      }
+      return face >= 0 && tIn <= tOut ? { t: tIn, point: v3.add(o, v3.mul(d, tIn)), normal: planes[face].n, fi: planes[face].fi } : null;
+    };
+    // what a hand may take or cut: the loose objects, up to 1.5 m across (not the floor or the bench)
+    // what a hand may take, paint or cut: every loose object, of any size, instances too (the Lark's parts); not the floor, the
+    // bench or the ghost of a replay
+    // ---- The workshop's scene. On the ground: the scene itself. In flight (a game's ship in VR, the cabin): the ship's own objects,
+    // in metres in the ship's frame, drawn round you by the ship's renderer, while the universe goes by outside; so every tool works
+    // on board as it does on the ground (VR-WORKSHOP.md, "On board"). The cabin rig says where the room lies in the ship: first
+    // the helm's eye where your eyes were when the flight began, then where the move / fly functions take you; a turn of the cabin
+    // turns the universe with it, so the ship's nose and the sky ahead stay together.
+    const cabinOn = () => Boolean(game?.cabin && space() && game.mode === 'ship' && xrState.session && xrState.pilot);
+    const cabinRig = () => {
+      if (xrState.cabin) return xrState.cabin;
+      const hy = game.helm.yaw ?? 0, e = game.helm.eye, P = xrState.pilot;
+      const fS = [Math.sin(hy), 0, -Math.cos(hy)], rS = [Math.cos(hy), 0, Math.sin(hy)];
+      // ship(p) = origin + right·p.x + up·p.y − forward·p.z, and ship(pilot) = the helm's eye
+      return (xrState.cabin = { origin: [0, 1, 2].map((i) => e[i] - (rS[i] * P[0] + (i === 1 ? P[1] : 0) - fS[i] * P[2])), forward: fS, right: rS });
+    };
+    const cabinToRoom = (C) => (q) => {
+      const d = [q[0] - C.origin[0], q[1] - C.origin[1], q[2] - C.origin[2]];
+      return [d[0] * C.right[0] + d[2] * C.right[2], d[1], -(d[0] * C.forward[0] + d[2] * C.forward[2])];
+    };
+    const cabinR2S = () => {
+      const C = cabinRig();
+      const dir = (d) => [0, 1, 2].map((i) => C.right[i] * d[0] + (i === 1 ? d[1] : 0) - C.forward[i] * d[2]);
+      return { p: (r) => v3.add(C.origin, dir(r)), d: dir, back: cabinToRoom(C) };
+    };
+    // the angle the cabin has turned from the ship's heading (radians, right positive): the universe turns with it
+    const cabinTurn = () => {
+      const C = xrState.cabin;
+      if (!C || !game) return 0;
+      const hy = game.helm.yaw ?? 0, fS = [Math.sin(hy), 0, -Math.cos(hy)], rS = [Math.cos(hy), 0, Math.sin(hy)];
+      return Math.atan2(v3.dot(C.forward, rS), v3.dot(C.forward, fS));
+    };
+    const cabinDirty = () => (game.cabinVer = (game.cabinVer ?? 0) + 1);
+    let cabinUid = 0;
+    const groundWS = { cabin: false, all: () => allObjects(), workable: () => workable(), create: (n, m) => create(n, m), change: (o, m) => change(o, m), erase: (o) => erase(o), has: (o) => has(o), restore: (o) => restore(o), r2s: () => roomToScene() };
+    const cabinWS = {
+      cabin: true,
+      all: () => game.cabin,
+      workable: () => game.cabin.filter((o) => o.mesh.faces.length),
+      create: (name, mesh) => {
+        const o = { id: `cab-n${++cabinUid}`, name, mesh };
+        game.cabin.push(o);
+        cabinDirty();
+        history.push(() => cabinWS.erase(o));
+        return o;
+      },
+      change: (o, mesh) => {
+        const live = game.cabin.find((x) => x.id === o.id) ?? o;
+        live.mesh = mesh;
+        cabinDirty();
+      },
+      erase: (o) => {
+        game.cabin = game.cabin.filter((x) => x.id !== o.id);
+        cabinDirty();
+      },
+      has: (o) => game.cabin.some((x) => x.id === o.id),
+      restore: (o) => (game.cabin.push(o), cabinDirty()),
+      r2s: () => cabinR2S(),
+    };
+    let WS = groundWS;
+    const workable = () => allObjects().filter((o) => o.mesh.faces.length && !/^(floor|bench |vr-ghost)/.test(o.name ?? ''));
+    // is a scene point on (or within `margin` of) an object: its box first (kept per mesh); then, for a simple solid (a block, a
+    // panel, a carved block: convex), behind every face plane; a complex one (letters, a ship's part) counts by its box
+    const boxOf = new WeakMap();
+    const meshBox = (mesh) => {
+      let b = boxOf.get(mesh);
+      if (!b) {
+        const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+        for (const q of mesh.positions) for (let i = 0; i < 3; i++) ((lo[i] = Math.min(lo[i], q[i])), (hi[i] = Math.max(hi[i], q[i])));
+        boxOf.set(mesh, (b = { lo, hi }));
+      }
+      return b;
+    };
+    const touches = (o, q, margin = 0) => {
+      const { lo, hi } = meshBox(o.mesh);
+      for (let i = 0; i < 3; i++) if (q[i] < lo[i] - margin || q[i] > hi[i] + margin) return false;
+      return o.mesh.faces.length > 14 || insideConvex(o.mesh, q, margin);
+    };
+    const wsNote = (ws, text) => ((ws.note = text), (ws.noteAt = performance.now()), xrLog(`workshop: ${text}`));
+    const TSH_CUBE = 0.05; // the little cube's edge (m)
+    const TSH_MATERIALS = ['wood', 'brick', 'lacquer-blue', 'steel', 'copper', 'gold', 'glass', 'ruby-glass'];
+    const TSH_EXIT_HOLD = 0.7; // s of fist on exit
+    // ---- The starship with bare hands (VR-WORKSHOP.md, "The starship"). In space the hands keep all their VRTSH functions; the
+    // left hand's **ship** function is one of them (two-handed: chosen on either hand, it takes the other one too; choosing
+    // anything else puts it down: the ship keeps its speed and its course).
+    //   LEFT FIST, like a joystick: tilted left / right, the ship turns left / right in its own horizontal plane (yaw).
+    //   RIGHT FIST, held flat (the back of the hand up): pushed ahead = W, pulled back = S (the throttle: smooth within ±1, then the
+    //   exponential steps, as the right stick does).
+    //   RIGHT INDEX AIMS + LEFT PINCH: T, the target is what the right hand points at (or what is straight ahead).
+    // The dashboard: a little console in the air (a body you can take with a pinch or a fist and put where you like, whatever
+    // the hand's function; the other tools do not touch it) with keys to poke (Space, Esc, Tab, 0, [ and ], [ ] held: roll) and
+    // a slider for the star map's field of view (its zoom: the sky only, not the cockpit or the hands).
+    // the bare-hand stick, gentler (a fast-turning sky in the headset sickens, and a wrist trembles): a wider dead zone (7°), full at
+    // 34°, a squared curve (fine near the middle), at most 0.3 rad/s (17°/s) round, 0.25 rad/s up / down, 0.25 rad/s round a
+    // target, and eased in and out (about a third of a second) so a sudden tilt does not jerk the sky
+    const XR_HAND_TILT = [0.12, 0.6], XR_HAND_YAW = 0.3, XR_HAND_NOD = 0.25, XR_HAND_SWING = 0.25, XR_HAND_EASE = 0.35;
+    const XR_ROLL_SOFT = 0.4; // (the roll keys in the headset: 24°/s instead of 60°/s)
+    const soft = (v) => Math.sign(v) * v * v;
+    const XR_PUSH = [0.03, 0.12]; // m: the right fist's dead zone and full push
+    const DASH_KEYS = [
+      { key: ' ', code: 'Space', label: 'space', sub: 'stop' },
+      { key: 'Escape', code: 'Escape', label: 'esc', sub: 'free' },
+      { key: 'Tab', code: 'Tab', label: 'tab', sub: 'next' },
+      { key: '0', code: 'Digit0', label: '0', sub: 'orbit' },
+      { key: '[', code: 'BracketLeft', label: '[', sub: 'roll', hold: true },
+      { key: ']', code: 'BracketRight', label: ']', sub: 'roll', hold: true },
+      { key: 'search', code: 'search', label: '⌕', sub: 'find', local: true }, // (opens the dashboard's own keyboard: the find box)
+      { key: 'bug', code: 'bug', label: 'bug', sub: 'report', local: true }, // (a debug report, as the right hand's debug function)
+    ];
+    const DASH_PITCH = 0.078, DASH_KEY = 0.068; // m: from one key to the next, a key's size
+    const DASH_W = DASH_KEYS.length * DASH_PITCH + 0.03, DASH_H = 0.17, DASH_T = 0.035; // the body: across, up the face, thick
+    const DASH_KEYS_Y = 0.032, DASH_SLIDER_Y = -0.048, DASH_SLIDER_W = DASH_W - 0.08; // on the face: the keys' row, the slider
+    // the dashboard's pose (the middle of its face, x across, y up the face, z out of the face): first 40 cm ahead of where the
+    // pilot's eyes were when the flight began, 36 cm below them, tilted to them; then where the hands put it
+    // (where it appears: in front of you wherever you take the controls, like a desk in an open office: 40 cm ahead of the eyes,
+    // 36 cm lower, tilted to them; put the controls down and it is gone, take them up somewhere else and it is there)
+    const dashPose = (ws, head) => {
+      if (ws.dashPose) return ws.dashPose;
+      if (!head) return null;
+      const eye = [head[12], head[13], head[14]];
+      const fw = v3.unit([-head[8], 0, -head[10]]);
+      const c = v3.add(eye, v3.add(v3.mul(fw, 0.4), [0, -0.36, 0]));
+      const z = v3.unit(v3.sub(eye, c)), x = v3.unit(v3.cross([0, 1, 0], z));
+      return (ws.dashPose = { c, x, y: v3.unit(v3.cross(z, x)), z });
+    };
+    const dashLocal = (P, q) => { const d = v3.sub(q, P.c); return [v3.dot(d, P.x), v3.dot(d, P.y), v3.dot(d, P.z)]; };
+    const dashAt = (P, lx, ly, lz = 0) => v3.add(P.c, v3.add(v3.mul(P.x, lx), v3.add(v3.mul(P.y, ly), v3.mul(P.z, lz))));
+    const dashKeysOf = (P) => DASH_KEYS.map((k, i) => ({ ...k, lx: (i - (DASH_KEYS.length - 1) / 2) * DASH_PITCH, at: dashAt(P, (i - (DASH_KEYS.length - 1) / 2) * DASH_PITCH, DASH_KEYS_Y, 0.004) }));
+    const skyZoom = () => 1; // (the sky FOV slider is gone: at ×1 it is right; the zoom code stays for later)
+    // the find keyboard's keys in the dashboard's frame (local x, y), above its face
+    const DASH_KB_PITCH = 0.034;
+    const dashKbKeys = () => {
+      const out = [];
+      const rows = TYPE_ROWS.length;
+      TYPE_ROWS.forEach((row, r) => {
+        const widths = row.map((k) => TYPE_WIDE[k] ?? 1);
+        const total = widths.reduce((a, b) => a + b, 0);
+        let x = -total / 2;
+        row.forEach((key, i) => {
+          const w = widths[i];
+          out.push({ key, w, lx: (x + w / 2) * DASH_KB_PITCH, ly: -(DASH_H / 2 + 0.025 + (r + 0.5) * DASH_KB_PITCH) });
+          x += w;
+        });
+      });
+      return out;
+    };
+    // a hand on the body: a pinch (between thumb and index) or a fist (the palm) inside it, or within 2 cm
+    const onDash = (P, q) => {
+      const [a, b, c] = dashLocal(P, q);
+      return Math.abs(a) < DASH_W / 2 + 0.02 && Math.abs(b) < DASH_H / 2 + 0.02 && c < 0.025 && c > -DASH_T - 0.02;
+    };
+    let dashHead = null;
+    const xrDash = (ws, st, hands, head) => {
+      dashHead = head;
+      const P = dashPose(ws, head);
+      if (!P) return void (ws.dash = null);
+      // taking it and carrying it: the hand that holds it moves and turns it with the wrist
+      const held = (ws.dashHeld ??= {});
+      for (const side of ['left', 'right']) {
+        const h = hands[side], g = st[side].g;
+        const closing = Boolean(h && g && (g.pinch || g.fist));
+        const cur = held[side];
+        if (closing && !cur && !held[side === 'left' ? 'right' : 'left']) {
+          const q = g.pinch ? v3.mid(h.joints['thumb-tip'], h.joints['index-finger-tip']) : g.palm;
+          // (only a hand that closes on it: one that closed somewhere else and comes in does not take it)
+          held[side] = g.fistFor < 0.25 && !ws.dashWasClosed?.[side] && onDash(P, q) ? { inv0: rigidInv(h.wrist), P0: { ...P } } : { none: true };
+          if (held[side].inv0) wsNote(ws, 'dashboard: carried');
+        } else if (closing && cur?.inv0) {
+          const D = mul4(h.wrist, cur.inv0);
+          const dir = (v) => v3.unit([D[0] * v[0] + D[4] * v[1] + D[8] * v[2], D[1] * v[0] + D[5] * v[1] + D[9] * v[2], D[2] * v[0] + D[6] * v[1] + D[10] * v[2]]);
+          ws.dashPose = { c: xform(D, cur.P0.c), x: dir(cur.P0.x), y: dir(cur.P0.y), z: dir(cur.P0.z) };
+        } else if (!closing && cur) held[side] = null;
+        (ws.dashWasClosed ??= {})[side] = closing;
+      }
+      const P2 = ws.dashPose;
+      const busy = (side) => Boolean(held[side]?.inv0);
+      // the keys and the slider: a fingertip of a hand that is not carrying it
+      const down = (ws.dashDown ??= new Set());
+      const tips = ['left', 'right'].filter((s2) => !busy(s2)).map((s2) => hands[s2]?.joints['index-finger-tip']).filter(Boolean).map((t) => dashLocal(P2, t));
+      for (const k of DASH_KEYS.map((k, i) => ({ ...k, lx: (i - (DASH_KEYS.length - 1) / 2) * DASH_PITCH }))) {
+        let inside = false, near = false;
+        for (const [a, b, c] of tips) {
+          const dx = Math.abs(a - k.lx), dy = Math.abs(b - DASH_KEYS_Y);
+          if (dx < DASH_KEY / 2 && dy < DASH_KEY / 2 && c < 0.014 && c > -0.04) inside = true;
+          if (dx < DASH_KEY / 2 + 0.01 && dy < DASH_KEY / 2 + 0.01 && c < 0.028 && c > -0.06) near = true;
+        }
+        const was = down.has(k.key);
+        if (inside && !was) {
+          down.add(k.key);
+          if (k.key === 'bug') xrState.debugShot = { hands, head: dashHead, st: { left: st.left.fn?.id, right: st.right.fn?.id, lg: st.left.g, rg: st.right.g } };
+          else if (k.local) ((ws.kbOn = !ws.kbOn), ws.kbOn && (ws.searchText ??= ''));
+          else if (k.hold) document.dispatchEvent(new KeyboardEvent('keydown', { key: k.key, code: k.code, bubbles: true }));
+          else xrKey(k.key, k.code);
+          wsNote(ws, k.key === 'bug' ? 'debug: capturing…' : k.local ? (ws.kbOn ? 'find: type a name, enter' : 'find closed') : `${k.label}: ${k.sub}`);
+        } else if (!near && was) {
+          down.delete(k.key);
+          if (k.hold) document.dispatchEvent(new KeyboardEvent('keyup', { key: k.key, code: k.code, bubbles: true }));
+        }
+      }
+      // the find keyboard (⌕): QWERTZ in the dashboard's plane, under it (the line with the text stays in view above the keys); a fingertip types, enter finds and targets (the desktop's
+      // Enter search: case and accents do not matter, kinds too), esc / exit closes it
+      ws.kb = null;
+      if (ws.kbOn) {
+        const kdown = (ws.kbDown ??= new Set());
+        const keys = dashKbKeys();
+        for (const k of keys) {
+          let inside = false, near = false;
+          for (const [a, b, c] of tips) {
+            const dx = Math.abs(a - k.lx), dy = Math.abs(b - k.ly);
+            if (dx < (k.w * DASH_KB_PITCH) / 2 - 0.002 && dy < DASH_KB_PITCH / 2 - 0.002 && c < 0.014 && c > -0.04) inside = true;
+            if (dx < (k.w * DASH_KB_PITCH) / 2 + 0.006 && dy < DASH_KB_PITCH / 2 + 0.006 && c < 0.028 && c > -0.06) near = true;
+          }
+          const id = `${k.key}@${k.lx.toFixed(3)}`;
+          if (inside && !kdown.has(id)) {
+            kdown.add(id);
+            const t0 = ws.searchText ?? '';
+            if (k.key === 'enter') {
+              const name = t0.trim();
+              if (name) {
+                targetByName(name);
+                const lo = lockedObject();
+                wsNote(ws, lo ? `target: ${lo.name ?? lo.id}` : `no "${name}"`);
+                if (lo) ws.kbOn = false;
+              }
+            } else if (k.key === 'esc' || k.key === 'exit') ws.kbOn = false;
+            else if (k.key === 'del') ws.searchText = t0.slice(0, -1);
+            else if (k.key === 'space') ws.searchText = `${t0} `.slice(0, 40);
+            else ws.searchText = `${t0}${k.key.toLowerCase()}`.slice(0, 40);
+            // (what it would find: the first match, shown on the line)
+            try {
+              findInput.value = ws.searchText ?? '';
+              findShow();
+              ws.searchHint = ws.searchText ? (found[0]?.o?.name ?? '— nothing') : '';
+            } catch {
+              ws.searchHint = '';
+            }
+          } else if (!near && kdown.has(id)) kdown.delete(id);
+        }
+        ws.kb = { keys: keys.map((k) => ({ ...k, down: kdown.has(`${k.key}@${k.lx.toFixed(3)}`) })) };
+      }
+      ws.dash = { P: P2, keys: dashKeysOf(P2).map((k) => ({ ...k, down: down.has(k.key) })), held: busy('left') || busy('right'), busy };
+    };
+    // (out of space, out of VR: a held [ or ] is let go)
+    const xrDashRelease = (ws) => {
+      for (const k of DASH_KEYS) if (k.hold && ws?.dashDown?.has(k.key)) document.dispatchEvent(new KeyboardEvent('keyup', { key: k.key, code: k.code, bubbles: true }));
+      ws?.dashDown?.clear();
+      if (ws) ((ws.dash = null), (ws.dashPose = null), (ws.dashHeld = null));
+    };
+    // a ray seen through the zoomed sky: the direction it really has (the sky's zoom scales x and y in the head's frame)
+    const unzoomRay = (dir, head) => {
+      const z = skyZoom();
+      if (z === 1 || !head) return dir;
+      const hx = [head[0], head[1], head[2]], hy = [head[4], head[5], head[6]], hz = [head[8], head[9], head[10]];
+      const a = v3.dot(dir, hx) / z, b = v3.dot(dir, hy) / z, c = v3.dot(dir, hz);
+      return v3.unit(v3.add(v3.mul(hx, a), v3.add(v3.mul(hy, b), v3.mul(hz, c))));
+    };
+    const xrShipHands = (ws, st, hands, head, now) => {
+      const dt = ws.shipLast ? Math.min(0.1, (now - ws.shipLast) / 1000) : 0;
+      ws.shipLast = now;
+      const S = (ws.ship ??= {});
+      const on = st.left.fn?.kind === 'ship';
+      ws.shipOn = on;
+      // the dashboard comes with the controls: there while the ship function is held, gone when it is put down
+      if (on) xrDash(ws, st, hands, head);
+      else if (ws.dash || ws.dashPose) xrDashRelease(ws);
+      const fwNow = head ? v3.unit([-head[8], 0, -head[10]]) : [0, 0, -1];
+      if (!on) {
+        // (put down: the ship keeps its speed and its course)
+        Object.assign(S, { stick: null, push0: null, side: 0, nod: 0, sideTo: 0, nodTo: 0, ty: 0 });
+        ws.shipRay = null;
+        return;
+      }
+      const busy = ws.dash?.busy ?? (() => false);
+      const L = busy('left') ? null : st.left.g, R = busy('right') ? null : st.right.g, lh = hands.left, rh = hands.right;
+      // the left fist: the stick (its turn since the fist closed, about the way you face)
+      if (lh && L?.fist) {
+        S.stick ??= { m: Float32Array.from(lh.wrist), fw: fwNow };
+        const rv = turnBetweenPoses(S.stick.m, lh.wrist);
+        S.sideTo = soft(band(v3.dot(rv, S.stick.fw), XR_HAND_TILT)); // (the top to the right: positive)
+        // and the nod (R / F): tilted forward (the top ahead) the nose goes down, back: up, as the controller's stick does
+        const rightAx = v3.cross(S.stick.fw, [0, 1, 0]);
+        S.nodTo = soft(band(-v3.dot(rv, rightAx), XR_HAND_TILT));
+      } else ((S.stick = null), (S.sideTo = 0), (S.nodTo = 0));
+      // eased toward where the stick is (and back to still when the fist opens)
+      const ease = 1 - Math.exp(-dt / XR_HAND_EASE);
+      S.side = (S.side ?? 0) + ((S.sideTo ?? 0) - (S.side ?? 0)) * ease;
+      S.nod = (S.nod ?? 0) + ((S.nodTo ?? 0) - (S.nod ?? 0)) * ease;
+      if (Math.abs(S.side) < 1e-3 && !S.sideTo) S.side = 0;
+      if (Math.abs(S.nod) < 1e-3 && !S.nodTo) S.nod = 0;
+      {
+        // with a target in space: the ship goes round it on the sphere of its distance, nose on the target; else it turns
+        const tg = space() && locked && lockedObject();
+        if ((S.side || S.nod) && !ui.view.frozen) tg ? swingRound(tg, S.side * XR_HAND_SWING * dt, S.nod * XR_HAND_SWING * dt) : turn(S.side * XR_HAND_YAW * dt, S.nod * XR_HAND_NOD * dt);
+      }
+      // the right fist, held flat: the throttle (how far it went ahead since it closed)
+      if (rh && R?.fist && R.back[1] > 0.5) {
+        S.push0 ??= { at: [...R.palm], fw: fwNow };
+        S.ty = band(v3.dot(v3.sub(R.palm, S.push0.at), S.push0.fw), XR_PUSH);
+        xrThrottle(S.ty, now, dt);
+      } else if (S.push0) ((S.push0 = null), (S.ty = 0), xrThrottle(0, now, dt));
+      // the right index aims; a left pinch takes the target
+      const aiming = Boolean(R?.aim && !R.fist && R.rayFrom && R.rayDir);
+      const hit = aiming ? xrPointedAlong(R.rayFrom, unzoomRay(R.rayDir, head)) : null;
+      ws.shipRay = aiming ? { from: R.rayFrom, dir: R.rayDir, hit } : null;
+      if (L) for (const e of st.events) {
+        if (e.type !== 'pinchStart' || e.side !== 'left') continue;
+        if (hit?.obj) ((locked = hit.obj.id), lookAt(hit.obj), wsNote(ws, `target: ${hit.obj.name ?? hit.obj.id}`));
+        else (xrKey('t', 'KeyT'), wsNote(ws, 'T: the target ahead'));
+      }
+      ws.shipNote = `${S.side ? `turn ${S.side > 0 ? '→' : '←'}${Math.round(Math.abs(S.side) * 9)}  ` : ''}${S.nod ? `nod ${S.nod > 0 ? '↓' : '↑'}${Math.round(Math.abs(S.nod) * 9)}  ` : ''}${S.ty ? `thrust ${S.ty > 0 ? '+' : '−'}${Math.round(Math.abs(S.ty) * 9)}  ` : ''}speed ${xrLevel(level.f)}`;
+    };
+    // the target in the headset (the desktop's marks are not drawn in XR): four ticks round it, 50 m out from the eyes in its
+    // direction, as wide as it looks (at least 1°); green and turned 45° while orbiting it, as on the screen
+    const xrTargetLines = (head) => {
+      const t = space() && lockedObject();
+      if (!t || !head) return [];
+      const { origin: o, forward: F, right: Rt, up: U } = xrRig();
+      const b = ballOf(t);
+      const v = vsub(b.center, o), d = Math.hypot(...v);
+      if (!d) return [];
+      const dir = v3.unit([v3.dot(Rt, v), v3.dot(U, v), -v3.dot(F, v)]);
+      const ang = Math.max((1 * Math.PI) / 180, Math.min((8 * Math.PI) / 180, Math.asin(Math.min(1, b.radius / d)) * 1.2));
+      const D = 50, eye = [head[12], head[13], head[14]], mid = v3.add(eye, v3.mul(dir, D));
+      const r0 = v3.unit(v3.cross(dir, Math.abs(dir[1]) > 0.95 ? [1, 0, 0] : [0, 1, 0])), u0 = v3.cross(r0, dir);
+      const turn45 = orbit ? Math.PI / 4 : 0;
+      const w = D * Math.tan(ang), len = Math.max(w * 0.6, D * 0.006);
+      const col = orbit ? [0.22, 1, 0.08] : [1, 0.88, 0.55];
+      const out = [];
+      for (const [a, c] of [[1, 1], [-1, 1], [-1, -1], [1, -1]]) {
+        const diag = v3.unit(v3.add(v3.mul(r0, a), v3.mul(u0, c)));
+        const ct = Math.cos(turn45), st2 = Math.sin(turn45);
+        const along = v3.add(v3.mul(diag, ct), v3.mul(v3.cross(dir, diag), st2));
+        const m = v3.add(mid, v3.mul(diag, w + len / 2));
+        out.push(...v3.sub(m, v3.mul(along, len / 2)), ...col, 1, ...v3.add(m, v3.mul(along, len / 2)), ...col, 1);
+      }
+      return out;
+    };
+    // ---- The ship round you in VR: a game's ship (its `ship` scene, the LARK-4 of lark.game.json) drawn in metres over the
+    // universe, its helm's eye where the pilot's eyes were when the flight began, its nose ahead (the room's −z: where the rig
+    // turns the universe with the ship). A second renderer on the same WebGL2 context keeps its own buffers, so neither uploads
+    // the other's mesh every frame; it clears only the depth (xr.overlay).
+    const xrShip = { gpu: null, pending: false, mesh: null, parts: null, of: null, at: null };
+    // the ship is drawn in its own coordinates (the cabin objects as they are, cached by the renderer per object); where it lies in the
+    // room (the cabin rig) goes into the view matrix, so walking or turning in the cabin moves no vertex
+    const xrShipMesh = (gl) => {
+      const g = game, pilot = xrState.pilot;
+      if (!g || !space() || g.mode !== 'ship' || !pilot) return null;
+      window.__dbgShip ??= new URLSearchParams(location.search).get('dbgship');
+      if (window.__dbgShip === 'none') return null; // (local debugging)
+      if (!xrShip.gpu) {
+        if (!xrShip.pending) ((xrShip.pending = true), createGl(gl.canvas).then((x) => ((xrShip.gpu = x), xrLog('ship: renderer ready'))).catch((err) => xrLog(`ship: ${err?.message ?? err}`, true)));
+        return null;
+      }
+      if (xrShip.game !== g) ((xrShip.game = g), (xrShip.of = null));
+      cabinRig();
+      if (xrShip.of !== g.cabinVer) {
+        // (no merge of the whole ship on every change: the renderer builds from the parts, keeping the unchanged ones; the mesh it
+        // gets is only a new token that says something changed, the camera comes from the XR view)
+        xrShip.parts = g.cabin.map((o) => o.mesh);
+        xrShip.mesh = { positions: [], faces: [], cabinVer: g.cabinVer };
+        if (xrShip.of === null || xrShip.of === undefined) xrLog(`ship: ${g.doc.ship.scene} round the pilot (${g.cabin.reduce((n, o) => n + o.mesh.faces.length, 0)} faces, ${g.cabin.length} objects)`);
+        xrShip.of = g.cabinVer;
+      }
+      return xrShip.mesh;
+    };
+    // ship → room as a matrix (column-major), from the cabin rig: room = [right·(q−o), q.y − o.y, −forward·(q−o)]
+    const cabinMatrix = () => {
+      const C = cabinRig(), R = C.right, F = C.forward, o = C.origin;
+      return new Float32Array([R[0], 0, -F[0], 0, 0, 1, 0, 0, R[2], 0, -F[2], 0, -(R[0] * o[0] + R[2] * o[2]), -o[1], F[0] * o[0] + F[2] * o[2], 1]);
+    };
+    const xrShipDraw = (gl, layer, v, vp, mesh) => {
+      const glP = Float32Array.from(v.projectionMatrix);
+      const near = 0.05, far = 200;
+      glP[10] = -(far + near) / (far - near);
+      glP[14] = -(2 * far * near) / (far - near);
+      const P = Float32Array.from(glP);
+      for (const i of [2, 6, 10, 14]) P[i] = (glP[i] + glP[i + 1]) * 0.5;
+      const p = v.transform.position;
+      const eyeShip = cabinR2S().p([p.x, p.y, p.z]);
+      xrShip.gpu.render(mesh, orbitView({ yaw: 0, pitch: 0 }), { fit: { center: [0, 0, 0], radius: 1 }, palette: game.palette, parts: xrShip.parts, smooth: 40, studio: true, glow: false, xr: { framebuffer: layer.framebuffer, viewport: [vp.x, vp.y, vp.width, vp.height], projection: P, view: mul4(v.transform.inverse.matrix, cabinMatrix()), eye: eyeShip, overlay: true } });
+    };
+    // in space (a starship) the hands fly the ship: the left hand's ship function (two-handed), exit on the right
+    const tshFunctions = () => ({
+      left: [
+
+        // 8 materials: plain ones, metal, gold and glass among them (by name; the palette's first ones fill in what is missing)
+        ...TSH_MATERIALS.map((n) => materials.findIndex((mt) => mt.name === n))
+          .concat(materials.map((_, i) => i))
+          .filter((i, k, all) => i >= 0 && all.indexOf(i) === k)
+          .slice(0, 8)
+          .map((i) => ({ id: `mat${i}`, label: materials[i].name, kind: 'material', data: i })),
+        { id: 'grab', label: 'grab', kind: 'grab' },
+        // (the tools that make things in metres are left out in a star map without a ship: there the scene's unit is the light year,
+        // so a 5 cm cube would be a cube 5 cm × 9.5e15 big round the head: see the debug report of 18 Nov; with a ship they work in
+        // its cabin, in metres)
+        ...(space() && !cabinOn() ? [] : [{ id: 'cube', label: 'cube', kind: 'cube' }, { id: 'block', label: 'block between the hands', kind: 'block', both: true }]),
+        // fly (walk, turn, and up / down when armed) on this hand too
+        ...(space() && !cabinOn() ? [] : [{ id: 'fly', label: 'fly', kind: 'fly' }]),
+        // delete an object (where things are made in metres) and undo (everywhere)
+        ...(space() && !cabinOn() ? [] : [{ id: 'delete', label: 'delete object', kind: 'delete' }]),
+        { id: 'undo', label: 'undo', kind: 'undo' },
+        // (in space: the starship)
+        ...(space() ? [{ id: 'ship', label: 'starship', kind: 'ship', both: true }] : []),
+      ],
+      // (exit: on the right hand, in the far corner of its grid, away from the middle)
+      right: [
+        { id: 'grab', label: 'grab', kind: 'grab' },
+        ...(space() && !cabinOn()
+          ? []
+          : [
+              { id: 'build', label: 'build walls', kind: 'build', both: true },
+              { id: 'erase', label: 'erase walls', kind: 'erase', both: true },
+              { id: 'type', label: 'type', kind: 'type', both: true },
+              { id: 'saw', label: 'saw', kind: 'saw' },
+              // (no plain move: fly walks and turns the same, and goes up and down only when armed)
+              { id: 'fly', label: 'fly', kind: 'fly' },
+              { id: 'graffiti', label: 'graffiti sketch', kind: 'graffiti', both: true },
+            ]),
+        { id: 'debug', label: 'debug report', kind: 'debug' },
+        { id: 'exit', label: 'exit VR', kind: 'exit', slot: -1 },
+      ],
+    });
+    // ---- The wall builder (right hand). The room is a grid of 2 × 2 × 2 m cells; you stand in the middle of one. Until the first
+    // panel is laid the grid goes with you; the first panel fixes it (and after that it is found again from the panels there are).
+    // Point (the index out of a fist): down = a floor panel where the ray meets the floor, up = a ceiling panel where it meets the
+    // ceiling, sideways = a wall on the near side of the cell it points into (tip the finger a little down or up to reach
+    // farther: where the ray meets the floor or the ceiling decides the cell; level: 8 m). Not on the sides of your own cell. A
+    // thumb laid on the straight index lays it, a finger thick (2 cm), in the material chosen last. Erasing: aim at a panel and
+    // lay the thumb on the index.
+    const GRID = 2, PANEL_T = 0.02;
+    const EYE_HEIGHT = 1.68; // m: the eyes of a 180 cm person, standing
+    // the grid: an origin (a cell's middle on the floor) and its axes, in the scene
+    const gridFromPanel = (o) => {
+      const P = o.mesh.positions;
+      const c = bounds(o.mesh).center;
+      const edges = P.slice(1).map((q) => v3.sub(q, P[0])).filter((e) => v3.len(e) > 1e-6).sort((a, b) => v3.len(a) - v3.len(b));
+      const thin = v3.unit(edges[0]);
+      const longE = edges.find((e) => v3.len(e) > 1 && Math.abs(v3.dot(v3.unit(e), thin)) < 0.1 && Math.abs(v3.unit(e)[1]) < 0.5);
+      if (!longE) return null;
+      const Y = [0, 1, 0];
+      if (Math.abs(thin[1]) > 0.9) {
+        const X = v3.unit([longE[0], 0, longE[2]]), Z = v3.cross(X, Y);
+        return { O: [c[0], c[1] < 1 ? c[1] : c[1] - GRID, c[2]], X, Y, Z };
+      }
+      const A = v3.unit([thin[0], 0, thin[2]]), B = v3.cross(A, Y);
+      return { O: v3.sub(v3.add(c, v3.mul(A, GRID / 2)), [0, GRID / 2, 0]), X: A, Y, Z: B };
+    };
+    const panels = () => WS.all().filter((o) => /^panel-/.test(o.name ?? ''));
+    const xrGrid = (ws, head, R2S) => {
+      if (ws.grid && panels().length) return ws.grid;
+      const first = panels()[0];
+      if (first) return (ws.grid = gridFromPanel(first));
+      ws.grid = null;
+      if (!head) return null;
+      // (no panel yet: the grid goes with you, its cell's middle under your head, its axes the way you face; its floor where
+      // your feet are: the eyes' height less EYE_HEIGHT, as the room's own floor may be guessed wrong)
+      const fw = v3.unit([-head[8], 0, -head[10]]);
+      return { O: R2S.p([head[12], head[13] - EYE_HEIGHT, head[14]]), X: v3.unit(R2S.d(v3.cross(fw, [0, 1, 0]))), Y: [0, 1, 0], Z: v3.unit(R2S.d(v3.mul(fw, -1))) };
+    };
+    const toGrid = (g, q) => { const d = v3.sub(q, g.O); return [v3.dot(d, g.X), v3.dot(d, g.Y), v3.dot(d, g.Z)]; };
+    const fromGrid = (g, u) => v3.add(g.O, v3.add(v3.add(v3.mul(g.X, u[0]), v3.mul(g.Y, u[1])), v3.mul(g.Z, u[2])));
+    const slotKey = (u, axis) => `${axis}:${u.map((x) => Math.round(x * 2) / 2).join(':')}`;
+    const thinOf = (o) => {
+      const P = o.mesh.positions;
+      const e = P.slice(1).map((q) => v3.sub(q, P[0])).filter((d) => v3.len(d) > 1e-6).sort((a, b) => v3.len(a) - v3.len(b))[0];
+      return e ? v3.unit(e) : [0, 1, 0];
+    };
+    // a panel's slot: its middle in grid units, the grid axis it is thin along
+    const panelKey = (g, o) => {
+      const t = thinOf(o);
+      const k = [g.X, g.Y, g.Z].map((a) => Math.abs(v3.dot(a, t)));
+      const axis = ['u', 'v', 'w'][k.indexOf(Math.max(...k))];
+      return slotKey(toGrid(g, bounds(o.mesh).center), axis);
+    };
+    // the slot a pointing ray asks for: { centre (grid units), axis, ok, why }
+    // which slot: the side walls along the way you face first (a corridor's walls), then the floor, then the ceiling, then the
+    // wall across your way: the ray's part along each, weighted in that order, the biggest wins
+    const SLOT_WEIGHT = { side: 2, floor: 1.45, ceiling: 1.25, across: 1 };
+    const buildSlot = (g, from, dir, headG, headFw) => {
+      const r0 = toGrid(g, from);
+      const d = [v3.dot(dir, g.X), v3.dot(dir, g.Y), v3.dot(dir, g.Z)];
+      // the level you are on (moving up and down changes it): its floor and its ceiling
+      const lv = Math.floor((headG[1] - 0.2) / GRID) * GRID;
+      const at = (h) => (Math.abs(d[1]) > 1e-3 ? (h - r0[1]) / d[1] : Infinity);
+      const cellOf = (q) => [Math.round(q[0] / GRID), Math.round(q[2] / GRID)];
+      const own = cellOf(headG);
+      const R = 12;
+      const towards = (t) => v3.add(r0, v3.mul(d, Math.min(t, R)));
+      const fwG = [v3.dot(headFw, g.X), 0, v3.dot(headFw, g.Z)];
+      const H = Math.abs(fwG[0]) >= Math.abs(fwG[2]) ? 0 : 2, C = 2 - H;
+      const score = {
+        side: Math.abs(d[C]) * SLOT_WEIGHT.side,
+        floor: d[1] < 0 ? -d[1] * SLOT_WEIGHT.floor : 0,
+        ceiling: d[1] > 0 ? d[1] * SLOT_WEIGHT.ceiling : 0,
+        across: Math.abs(d[H]) * SLOT_WEIGHT.across,
+      };
+      const kind = Object.entries(score).reduce((a, b) => (b[1] > a[1] ? b : a))[0];
+      if (kind === 'floor' || kind === 'ceiling') {
+        const h = kind === 'floor' ? lv : lv + GRID;
+        const t = at(h);
+        if (!(t > 0 && t < R)) return null;
+        const q = towards(t), [i, k] = cellOf(q);
+        return { centre: [i * GRID, h, k * GRID], axis: 'v', hit: q, ok: true };
+      }
+      // a wall: the cell is where the ray meets the floor or the ceiling (tip the finger to reach farther), else 8 m out
+      const t = d[1] < -0.02 ? at(lv) : d[1] > 0.02 ? at(lv + GRID) : 8;
+      const q = towards(t > 0 ? t : 8), [i, k] = cellOf(q);
+      if (i === own[0] && k === own[1]) return { hit: q, ok: false, why: 'too close' };
+      const major = kind === 'side' ? C : H;
+      const centre = [i * GRID, lv + GRID / 2, k * GRID];
+      centre[major] -= Math.sign(d[major] || 1) * (GRID / 2); // the near side of that cell
+      const axis = major === 0 ? 'u' : 'w';
+      // (a side of your own cell: not there)
+      const ou = own[0] * GRID, ow = own[1] * GRID;
+      const onOwn = major === 0 ? Math.abs(Math.abs(centre[0] - ou) - GRID / 2) < 0.01 && Math.abs(centre[2] - ow) < 0.01 : Math.abs(Math.abs(centre[2] - ow) - GRID / 2) < 0.01 && Math.abs(centre[0] - ou) < 0.01;
+      return { centre, axis, hit: q, ok: !onOwn, why: onOwn ? 'too close' : '' };
+    };
+    const panelMesh = (g, slot, mt) => {
+      const size = slot.axis === 'v' ? [GRID, PANEL_T, GRID] : slot.axis === 'u' ? [PANEL_T, GRID, GRID] : [GRID, GRID, PANEL_T];
+      const solid = box({ size, at: fromGrid(g, slot.centre), axes: [g.X, g.Y, g.Z], color: mt.color });
+      return { ...solid, faces: solid.faces.map((f) => ({ ...f, mat: mt.name })) };
+    };
+    const xrBuild = (ws, st, hands, head, now, R2S, done) => {
+      const R = st.right, g = R.g;
+      ws.build = null;
+      const kind = R.fn?.kind;
+      if ((kind !== 'build' && kind !== 'erase') || !g) return;
+      const grid = xrGrid(ws, head, R2S);
+      if (!grid) return;
+      ws.build = { grid, kind, ray: null, slot: null, target: null };
+      // (a two-handed skill) the right hand aims with the index straight; a left pinch lays it there (or erases it)
+      if (!(g.aim || g.point) || g.fist || !g.rayFrom) return;
+      const from = R2S.p(g.rayFrom), dir = v3.unit(R2S.d(g.rayDir));
+      const clicked = st.events.some((e) => e.type === 'pinchStart' && e.side === 'left'); // (the left hand lays it)
+      if (kind === 'build') {
+        const headG = head ? toGrid(grid, R2S.p([head[12], head[13], head[14]])) : toGrid(grid, from);
+        const headFw = head ? v3.unit(R2S.d(v3.unit([-head[8], 0, -head[10]]))) : grid.Z.map((x) => -x);
+        const slot = buildSlot(grid, from, dir, headG, headFw);
+        if (!slot) return;
+        const taken = slot.centre && panels().some((o) => panelKey(grid, o) === slotKey(slot.centre, slot.axis));
+        if (taken) ((slot.ok = false), (slot.why = 'taken'));
+        ws.build.slot = slot;
+        ws.build.ray = [g.rayFrom, R2S.back(fromGrid(grid, slot.hit))];
+        if (clicked && slot.ok && slot.centre) {
+          const mt = materials[ui.paint.current] ?? materials[0];
+          const o = WS.create(`panel-${slot.axis === 'v' ? (slot.centre[1] > 0 ? 'ceiling' : 'floor') : 'wall'}-${shortId()}`, panelMesh(grid, slot, mt));
+          if (!ws.grid) ws.grid = grid; // (the first panel fixes the grid)
+          ws.piece = o.id;
+          done();
+          wsNote(ws, `${o.name.split('-')[1]} laid`);
+        } else if (clicked && !slot.ok) wsNote(ws, slot.why === 'taken' ? 'there is one there already' : 'not on your own cell');
+      } else {
+        let best = null;
+        for (const o of panels()) {
+          const h = rayConvex(o.mesh, from, dir);
+          if (h && (!best || h.t < best.t)) best = { ...h, o };
+        }
+        ws.build.ray = [g.rayFrom, best ? R2S.back(best.point) : v3.add(g.rayFrom, v3.mul(g.rayDir, 6))];
+        ws.build.target = best?.o ?? null;
+        if (clicked && best) {
+          WS.erase(best.o);
+          const o = best.o;
+          { const W = WS; history.push(() => W.has(o) || W.restore(o)); }
+          done();
+          wsNote(ws, `${o.name.split('-')[1]} erased`);
+        }
+      }
+    };
+    // ---- The typewriter (a two-handed skill). First a point on a surface: the right hand aims at it (index out), a left pinch
+    // takes it. Then a plain keyboard (QWERTZ) lies in front of you at hand height, tilted toward you; a fingertip on a key types
+    // it. The words stand out of the surface at the point, 8 cm high. enter: a new line, del: the last letter, esc: the words
+    // go and a new point can be taken, exit: the words stay and both hands get back what they had.
+    const TYPE_H = 0.08;
+    // a plain keyboard (QWERTZ, as in Hungary) in front of you at hand height, tilted toward you like one on a desk
+    const TYPE_ROWS = [
+      ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', 'del'],
+      ['Q', 'W', 'E', 'R', 'T', 'Z', 'U', 'I', 'O', 'P', '+'],
+      ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', 'enter'],
+      ['Y', 'X', 'C', 'V', 'B', 'N', 'M', ',', '.', '-', '/'],
+      ['esc', '?', '!', 'space', ':', "'", '_', 'exit'],
+    ];
+    const TYPE_WIDE = { del: 1.6, enter: 1.9, space: 4, esc: 1.4, exit: 1.4 };
+    const TYPE_PITCH = 0.036, TYPE_TILT = 0.5; // m between keys; rad the keyboard leans toward you
+    const TYPE_WORD = { space: 'space', del: 'del', enter: 'enter', esc: 'esc', exit: 'exit' };
+    const typeKeysAt = (T) => {
+      // T.c: the keyboard's middle, T.fw: the flat way you faced when it came; its rows run across that, back to front
+      const fw = T.fw, right = v3.cross(fw, [0, 1, 0]);
+      const ct = Math.cos(TYPE_TILT), st2 = Math.sin(TYPE_TILT);
+      const back = v3.add(v3.mul(fw, ct), [0, st2, 0]); // (up the keyboard: away from you and up)
+      const z = v3.unit(v3.cross(right, back)); // the keys' face, toward you and up
+      const out = [];
+      TYPE_ROWS.forEach((row, r) => {
+        const widths = row.map((k) => TYPE_WIDE[k] ?? 1);
+        const total = widths.reduce((a, b) => a + b, 0);
+        let x = -total / 2;
+        row.forEach((key, i) => {
+          const w = widths[i];
+          const along = (x + w / 2) * TYPE_PITCH, up = ((TYPE_ROWS.length - 1) / 2 - r) * TYPE_PITCH;
+          out.push({ key, w, at: v3.add(T.c, v3.add(v3.mul(right, along), v3.mul(back, up))), x: right, y: v3.unit(back), z });
+          x += w;
+        });
+      });
+      return out;
+    };
+    const typeFrame = (T, R2S, head) => {
+      const n = T.n;
+      let up = v3.sub([0, 1, 0], v3.mul(n, n[1]));
+      if (v3.len(up) < 0.3) {
+        // a floor or a ceiling: the letters' up is away from where you stand
+        const d = head ? v3.sub(T.p, R2S.p([head[12], head[13], head[14]])) : [0, 0, -1];
+        up = v3.sub(d, v3.mul(n, v3.dot(d, n)));
+      }
+      up = v3.unit(up);
+      return { origin: v3.add(T.p, v3.mul(n, 0.002)), right: v3.cross(up, n), up, normal: n, height: TYPE_H };
+    };
+    const typeMesh = (T, frame, mt) => {
+      const parts = T.text.split('\n').map((line, i) => (line.trim() ? textMesh(line, { ...frame, origin: v3.sub(frame.origin, v3.mul(frame.up, i * TYPE_H * 1.6)) }, { mat: mt.name, color: mt.color }) : null)).filter(Boolean);
+      return parts.length ? merge(...parts) : { positions: [], faces: [] };
+    };
+    // ---- Graffiti (the right hand, two-handed): the desktop's sketch (5) with bare hands, straight lines so the faces stay simple.
+    // The right index aims at a surface, every left pinch puts a point there: the outline goes from point to point, in the plane
+    // of the first point's surface. A point on the first one again (within 2.5 cm, after 2 more) closes it: the outline becomes a
+    // face, its own object, 2 mm above the surface, in the material chosen last. Then the extrusion: a right fist moved along the
+    // face's normal pulls it out into a prism (or pushes it in), live; opening the fist fixes it (each pull one undo step). The next
+    // left pinch starts a new outline. While an outline is open, a right fist takes its last point back.
+    const GRAF_LIFT = 0.002, GRAF_CLOSE = 0.025;
+    const grafPrism = (ring, n, h) => {
+      const mt = materials[ui.paint.current] ?? materials[0];
+      const face = (v) => ({ v, color: mt.color, mat: mt.name });
+      const k = ring.length;
+      if (Math.abs(h) < 0.001) return { positions: ring.map((q) => [...q]), faces: [face(ring.map((_, i) => i))] };
+      const top = ring.map((q) => v3.add(q, v3.mul(n, h)));
+      const faces = [face(ring.map((_, i) => k + i)), face(ring.map((_, i) => k - 1 - i))];
+      for (let i = 0; i < k; i++) { const j = (i + 1) % k; faces.push(face([i, j, k + j, k + i])); }
+      return { positions: [...ring, ...top], faces: h < 0 ? faces.map((f) => ({ ...f, v: [...f.v].reverse() })) : faces };
+    };
+    const xrGraffiti = (ws, st, now, R2S, done) => {
+      const R = st.right;
+      if (R.fn?.kind !== 'graffiti') return void (ws.graf = null);
+      const G = (ws.graf ??= { pts: [], ray: null, made: null });
+      const g = R.g;
+      let hit = null;
+      G.ray = null;
+      if (g && (g.aim || g.point) && !g.fist && g.rayFrom) {
+        const from = R2S.p(g.rayFrom), dir = v3.unit(R2S.d(g.rayDir));
+        for (const o of WS.all()) {
+          if (!o.mesh.faces.length || o.inst || /^vr-ghost/.test(o.name ?? '')) continue;
+          const h = rayConvex(o.mesh, from, dir);
+          if (h && (!hit || h.t < hit.t)) hit = h;
+        }
+        if (hit && v3.dot(hit.normal, dir) > 0) hit = { ...hit, normal: v3.mul(hit.normal, -1) }; // (the side facing the hand)
+        if (hit && G.pts.length) {
+          // on the outline's plane: the first point's surface
+          const { p: p0, n: n0 } = G.pts[0];
+          const t = v3.dot(v3.sub(p0, from), n0) / (v3.dot(dir, n0) || 1e-9);
+          hit = t > 0 ? { ...hit, point: v3.add(from, v3.mul(dir, t)), normal: n0 } : null;
+          if (hit && G.pts.length >= 3 && v3.len(v3.sub(hit.point, p0)) < GRAF_CLOSE) hit = { ...hit, point: p0, closes: true };
+        }
+        G.ray = [g.rayFrom, hit ? R2S.back(hit.point) : v3.add(g.rayFrom, v3.mul(g.rayDir, 4)), Boolean(hit), Boolean(hit?.closes)];
+      }
+      const pinched = st.events.some((e) => e.type === 'pinchStart' && e.side === 'left');
+      if (pinched && hit) {
+        if (G.made && !G.pull) G.made = null; // (a new outline: the last face stays as it is)
+        if (!G.made) {
+          if (hit.closes) {
+            const n = v3.unit(G.pts[0].n), ring = G.pts.map((q) => v3.add(q.p, v3.mul(n, GRAF_LIFT)));
+            const o = WS.create(`sketch-${shortId()}`, grafPrism(ring, n, 0));
+            G.made = { id: o.id, ring, n, h: 0 };
+            G.pts = [];
+            done();
+            wsNote(ws, 'a face: a right fist pulls it out along its normal');
+          } else {
+            G.pts.push({ p: hit.point, n: v3.unit(hit.normal), room: R2S.back(hit.point) });
+            wsNote(ws, `sketch: ${G.pts.length} point${G.pts.length === 1 ? '' : 's'}${G.pts.length >= 3 ? ' · back on the first closes it' : ''}`);
+          }
+        }
+      }
+      // the right fist: pulls the face out (or takes the last point back while the outline is open)
+      const fist = Boolean(g?.fist);
+      if (fist && !G.fistOn) {
+        G.fistOn = true;
+        const o = G.made && WS.all().find((x) => x.id === G.made.id);
+        if (o) G.pull = { at: R2S.p(g.palm), h0: G.made.h, mesh0: o.mesh };
+        else if (G.pts.length) (G.pts.pop(), wsNote(ws, `sketch: point taken back (${G.pts.length} left)`));
+      } else if (fist && G.pull) {
+        const o = WS.all().find((x) => x.id === G.made.id);
+        if (o) {
+          G.made.h = G.pull.h0 + v3.dot(v3.sub(R2S.p(g.palm), G.pull.at), G.made.n);
+          WS.change(o, grafPrism(G.made.ring, G.made.n, G.made.h));
+          wsNote(ws, `extrude ${(G.made.h * 100).toFixed(1)} cm`);
+        } else ((G.pull = null), (G.made = null));
+      } else if (!fist && G.fistOn) {
+        G.fistOn = false;
+        const P = G.pull;
+        G.pull = null;
+        const o = P && WS.all().find((x) => x.id === G.made?.id);
+        if (o && o.mesh !== P.mesh0) {
+          const M = G.made, h0 = P.h0, W = WS;
+          history.push(() => { if (W.has(o)) W.change(o, P.mesh0); if (ws.graf?.made === M) M.h = h0; });
+          done();
+        }
+      }
+    };
+    const xrType = (ws, st, hands, head, now, R2S, done) => {
+      const R = st.right, Lh = st.left;
+      if (R.fn?.kind !== 'type') return void (ws.type = null);
+      const T = (ws.type ??= { phase: 'point', text: '', obj: null, rot: 0 });
+      const pinched = st.events.some((e) => e.type === 'pinchStart' && e.side === 'left');
+      if (T.phase === 'point') {
+        T.ray = null;
+        const g = R.g;
+        if (!g || !(g.aim || g.point) || g.fist || !g.rayFrom) return;
+        const from = R2S.p(g.rayFrom), dir = v3.unit(R2S.d(g.rayDir));
+        let best = null;
+        for (const o of WS.all()) {
+          if (!o.mesh.faces.length || o.inst || /^vr-ghost/.test(o.name ?? '')) continue;
+          const h = rayConvex(o.mesh, from, dir);
+          if (h && (!best || h.t < best.t)) best = h;
+        }
+        T.ray = [g.rayFrom, best ? R2S.back(best.point) : v3.add(g.rayFrom, v3.mul(g.rayDir, 4)), Boolean(best)];
+        if (pinched && best && head) {
+          const fw = v3.unit([-head[8], 0, -head[10]]);
+          Object.assign(T, { phase: 'keys', ray: null, p: best.point, n: best.normal, text: '', obj: null, fw, c: v3.add([head[12], head[13] - 0.45, head[14]], v3.mul(fw, 0.38)), latch: {} });
+          wsNote(ws, 'type: the keyboard is in front of you');
+        }
+        return;
+      }
+      // the keys: a fingertip types; a left pinch moved sideways turns the ring
+      const keys = typeKeysAt(T);
+      T.hover = null;
+      const pressed = [];
+      for (const side of ['left', 'right']) {
+        const tip = hands[side]?.joints['index-finger-tip'];
+        if (!tip) continue;
+        let near = null, bd = Infinity;
+        for (const k of keys) {
+          const d = v3.len(v3.sub(tip, k.at));
+          if (d < bd) ((bd = d), (near = k));
+        }
+        if (near && bd < 0.02 + (near.w - 1) * 0.018) {
+          T.hover = near.key;
+          if (T.latch[side] !== near.key) ((T.latch[side] = near.key), pressed.push(near.key));
+        } else if (bd > 0.04) T.latch[side] = null;
+      }
+      if (!pressed.length) return;
+      const mt = materials[ui.paint.current] ?? materials[0];
+      for (const key of pressed) {
+        if (key === 'exit') {
+          T.obj = null;
+          ws.type = null;
+          tsh.release();
+          wsNote(ws, 'typing done');
+          return;
+        }
+        if (key === 'esc') {
+          const o = T.obj && WS.all().find((x) => x.id === T.obj.id);
+          if (o) WS.erase(o);
+          Object.assign(T, { phase: 'point', text: '', obj: null });
+          wsNote(ws, 'the words are gone: take a new point');
+          return;
+        }
+        T.text = key === 'space' ? `${T.text} ` : key === 'enter' ? `${T.text}\n` : key === 'del' ? T.text.slice(0, -1) : T.text + key;
+      }
+      const mesh = typeMesh(T, typeFrame(T, R2S, head), mt);
+      const o = T.obj && WS.all().find((x) => x.id === T.obj.id);
+      if (o) WS.change(o, mesh);
+      else if (mesh.faces.length) T.obj = WS.create(`text-${shortId()}`, mesh);
+      done();
+      wsNote(ws, `“${T.text.replace(/\n/g, ' ⏎ ').slice(-28)}”`);
+    };
+    // ---- The block between the hands (a two-handed skill): put the two hands together (open), pull them apart: a block grows
+    // between them, the palms its opposite corners (in the frame you face). It follows the hands while they move; as soon as they
+    // nearly stop (both slower than 12 cm/s for a quarter second) it stays. Hands back together before that: it is gone.
+    const BLOCK_STILL = 0.12, BLOCK_HOLD = 0.25;
+    const xrBlock = (ws, st, head, now, R2S, done) => {
+      if (st.left.fn?.kind !== 'block') return void (ws.make = null);
+      const L = st.left.g, R = st.right.g;
+      const dt = ws.blockAt ? Math.min(0.1, (now - ws.blockAt) / 1000) : 0;
+      ws.blockAt = now;
+      const pl = L?.palm, pr = R?.palm;
+      const mt = materials[ui.paint.current] ?? materials[0];
+      const mk = ws.make;
+      const blockMesh = (frame) => {
+        const loc = [pl, pr].map((p) => [v3.dot(p, frame.x), v3.dot(p, frame.y), v3.dot(p, frame.z)]);
+        const lo = [0, 1, 2].map((k) => Math.min(loc[0][k], loc[1][k])), hi = [0, 1, 2].map((k) => Math.max(loc[0][k], loc[1][k]));
+        const size = [0, 1, 2].map((k) => Math.max(0.02, hi[k] - lo[k]));
+        const cl = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2);
+        const centre = v3.add(v3.add(v3.mul(frame.x, cl[0]), v3.mul(frame.y, cl[1])), v3.mul(frame.z, cl[2]));
+        const axes = [frame.x, frame.y, frame.z].map((a) => v3.unit(R2S.d(a)));
+        const solid = box({ size, at: R2S.p(centre), axes, color: mt.color });
+        return { mesh: { ...solid, faces: solid.faces.map((f) => ({ ...f, mat: mt.name })) }, size };
+      };
+      const cm = (size) => size.map((x) => Math.round(x * 100)).join(' × ') + ' cm';
+      if (!pl || !pr) {
+        if (mk?.id) done(); // (a hand lost: the block stays as it is)
+        ws.make = null;
+        return;
+      }
+      const gap = v3.len(v3.sub(pl, pr));
+      const open = !L.fist && !R.fist && !L.pinch && !R.pinch;
+      if (!mk) {
+        if (gap < 0.07 && open) ws.make = { armed: true };
+      } else if (!mk.id) {
+        if (gap > 0.1) {
+          const fw = head ? v3.unit([-head[8], 0, -head[10]]) : [0, 0, -1];
+          const frame = { x: v3.cross(fw, [0, 1, 0]), y: [0, 1, 0], z: v3.mul(fw, -1) };
+          const b = blockMesh(frame);
+          const o = WS.create(`block-${shortId()}`, b.mesh);
+          Object.assign(mk, { id: o.id, frame, last: [pl, pr], still: 0 });
+          ws.piece = o.id;
+          wsNote(ws, `block ${cm(b.size)}`);
+        }
+      } else {
+        const o = WS.all().find((x) => x.id === mk.id);
+        if (!o) ws.make = null;
+        else if (gap < 0.05) {
+          WS.erase(o);
+          ws.make = { armed: true };
+          ws.piece = null;
+          wsNote(ws, 'block taken back');
+        } else {
+          const moved = Math.max(v3.len(v3.sub(pl, mk.last[0])), v3.len(v3.sub(pr, mk.last[1])));
+          mk.last = [pl, pr];
+          mk.still = dt && moved / dt < BLOCK_STILL ? mk.still + dt : 0;
+          if (mk.still > BLOCK_HOLD) {
+            ws.make = null;
+            done();
+            wsNote(ws, `block made · hands together for the next`);
+          } else {
+            const b = blockMesh(mk.frame);
+            WS.change(o, b.mesh);
+            wsNote(ws, `block ${cm(b.size)}`);
+          }
+        }
+      }
+    };
+    // ---- The saw (right hand): a fist. Its blade is the plane of the hand through the middle of the fist; where it meets an object
+    // (the fist within 12 cm of it) the cut line shows on it, and it cuts there at once (the bigger piece stays); moving on, it keeps
+    // cutting and takes away what the hand has come through (held still it waits, turning back out does not cut). One fist = one
+    // undo step. A cut that would leave a broken solid, or a piece bigger than the object, is not made.
+    const xrSaw = (ws, st, now, R2S, done) => {
+      const R = st.right, g = R.g;
+      ws.sawLine = null;
+      const endCarve = () => {
+        const c = ws.carve;
+        ws.carve = null;
+        const o = c && WS.all().find((x) => x.id === c.id);
+        if (o && o.mesh !== c.mesh0) (history.push(() => WS.has(o) && WS.change(o, c.mesh0)), done());
+      };
+      if (R.fn?.kind !== 'saw' || !g?.fist) return void endCarve();
+      const mt = materials[ui.paint.current] ?? materials[0];
+      const at = R2S.p(g.palm);
+      const plane = { point: at, n: v3.unit(R2S.d(g.back)) };
+      const segs = (o, pl) => {
+        try {
+          return sectionSegments(o.mesh, pl);
+        } catch {
+          return [];
+        }
+      };
+      // the safeguard: a sawn piece is only ever a part of what was there when the fist closed. Every point of it must be a real
+      // number inside that first box (a hair of slack), every face a real polygon of its own points, and it can be no bigger and
+      // hold no more volume; anything else (a broken cut) is thrown away and the object stays as it was.
+      const sane = (pc, box0, vol0) => {
+        if (!pc?.positions?.length || !pc.faces?.length) return false;
+        const { lo, hi, slack } = box0;
+        for (const q of pc.positions) {
+          if (!q || q.length !== 3) return false;
+          for (let k = 0; k < 3; k++) if (!Number.isFinite(q[k]) || q[k] < lo[k] - slack || q[k] > hi[k] + slack) return false;
+        }
+        const n = pc.positions.length;
+        for (const f of pc.faces) if (!f?.v || f.v.length < 3 || f.v.some((k) => !Number.isInteger(k) || k < 0 || k >= n)) return false;
+        const vol = meshVolume(pc);
+        return Number.isFinite(vol) && vol > 0 && vol <= vol0 * 1.001;
+      };
+      const boxOf = (m) => {
+        const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+        for (const q of m.positions) for (let k = 0; k < 3; k++) ((lo[k] = Math.min(lo[k], q[k])), (hi[k] = Math.max(hi[k], q[k])));
+        return { lo, hi, slack: 1e-4 * Math.max(1e-6, Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])) };
+      };
+      const cutOnce = (o, pl, front) => {
+        // (what the object was when this fist closed: the limit for every cut of it)
+        const c = ws.carve;
+        const first = c?.id === o.id ? c.mesh0 : o.mesh;
+        if (c && c.id === o.id && !c.box0) ((c.box0 = boxOf(first)), (c.vol0 = meshVolume(first)));
+        const box0 = c?.box0 ?? boxOf(first), vol0 = c?.vol0 ?? meshVolume(first);
+        let cut = null;
+        try {
+          cut = saw(o.mesh, pl, { color: mt.color, mat: mt.name });
+        } catch {
+          return false;
+        }
+        const r0 = bounds(o.mesh).radius;
+        const pieces = (cut ? [...cut.front, ...cut.back] : []).filter((pc) => {
+          try {
+            return pc.faces.length >= 4 && bounds(pc).radius <= r0 * 1.02 && health(pc).allSolid && sane(pc, box0, vol0);
+          } catch {
+            return false;
+          }
+        });
+        if (pieces.length < 2) return false;
+        const keep = pieces.reduce((a, b) => (meshVolume(b) > meshVolume(a) ? b : a));
+        if (front && v3.dot(v3.sub(bounds(keep).center, pl.point), pl.n) <= 0) return false;
+        xrState.lastEdit = { id: o.id, mesh: o.mesh, at: performance.now(), W: WS }; // (if the next frames fail, this cut is taken back)
+        WS.change(o, keep);
+        return true;
+      };
+      const obj = WS.workable().find((x) => touches(x, at, 0.12) && segs(x, plane).length);
+      if (ws.carve && obj?.id !== ws.carve.id) endCarve();
+      if (obj && !ws.carve) {
+        ws.carve = { id: obj.id, mesh0: obj.mesh, last: g.palm, t: now };
+        if (cutOnce(obj, plane, false)) ws.piece = obj.id;
+      } else if (obj && ws.carve) {
+        const c = ws.carve;
+        const move = v3.sub(g.palm, c.last);
+        if (v3.len(move) > 0.002 && now - c.t > 30) {
+          const d = v3.unit(move);
+          let n = g.back;
+          if (v3.dot(n, d) < 0) n = v3.mul(n, -1);
+          const across = v3.dot(n, d) > 0.3;
+          if (cutOnce(obj, { point: at, n: v3.unit(R2S.d(n)) }, across)) ws.piece = obj.id;
+          c.last = g.palm;
+          c.t = now;
+        }
+      }
+      const live = obj && WS.all().find((x) => x.id === obj.id);
+      if (live) ws.sawLine = segs(live, plane).map(([a, b]) => [R2S.back(a), R2S.back(b)]);
+    };
+    // ---- Moving (right hand). A fist drawing circles that stand upright, in the plane of the way you face: rolling forward (the
+    // top of the circle going ahead) walks forward, backward walks back, as fast as the circles go (a round a second: 1.6 m/s).
+    // An upright hand (in a wall's plane, fingers straight and together): you turn toward where it points (the farther off, the faster;
+    // straight ahead: still). The rig keeps where it left you (xrState.walk).
+    const WALK_PER_RAD = 0.25; // m per radian of circling
+    const xrMove = (ws, st, hands, head, now, done) => {
+      // (fly on either hand; the right one wins when both have it)
+      const flies = (x) => x.fn?.kind === 'move' || x.fn?.kind === 'fly';
+      const R = flies(st.right) ? st.right : st.left, g = R.g;
+      ws.moving = null;
+      if ((R.fn?.kind !== 'move' && R.fn?.kind !== 'fly') || !g || !head) {
+        ws.circle = [];
+        ws.walkV = 0;
+        ws.upV = 0;
+        ws.lastFist = null;
+        return;
+      }
+      const dt = ws.moveAt ? Math.min(0.1, (now - ws.moveAt) / 1000) : 0;
+      ws.moveAt = now;
+      const fw = v3.unit([-head[8], 0, -head[10]]), rightR = v3.cross(fw, [0, 1, 0]);
+      const hp = [head[12], head[13], head[14]];
+      const base = () => (WS.cabin ? cabinRig() : (xrState.walk ??= (() => { const r = xrRig(); return { origin: [...r.origin], forward: [...r.forward], right: [...r.right] }; })()));
+      // circles: the fist's last 0.8 s in the upright plane ahead (a: along the way you face, b: up)
+      let v = 0;
+      if (g.fist) {
+        const pts = (ws.circle ??= []);
+        pts.push({ t: now, a: v3.dot(g.palm, fw), b: g.palm[1] });
+        while (pts.length > 6 && now - pts[0].t > 800) pts.shift(); // (0.8 s, but never fewer than 6 places)
+        if (pts.length >= 5) {
+          const ca = pts.reduce((s, q) => s + q.a, 0) / pts.length, cb = pts.reduce((s, q) => s + q.b, 0) / pts.length;
+          const rad = pts.reduce((s, q) => s + Math.hypot(q.a - ca, q.b - cb), 0) / pts.length;
+          let swept = 0;
+          for (let i = 1; i < pts.length; i++) {
+            const a0 = Math.atan2(pts[i - 1].b - cb, pts[i - 1].a - ca), a1 = Math.atan2(pts[i].b - cb, pts[i].a - ca);
+            let da = a1 - a0;
+            if (da > Math.PI) da -= 2 * Math.PI;
+            if (da < -Math.PI) da += 2 * Math.PI;
+            swept += da;
+          }
+          const span = (pts[pts.length - 1].t - pts[0].t) / 1000;
+          // rolling forward: the top goes ahead, so the angle falls (a ahead, b up): forward = −swept
+          // (round, not a line: an upright stroke is the up / down move, not a circle)
+          const sa = Math.max(...pts.map((q) => q.a)) - Math.min(...pts.map((q) => q.a)), sb = Math.max(...pts.map((q) => q.b)) - Math.min(...pts.map((q) => q.b));
+          const round = Math.min(sa, sb) > 0.35 * Math.max(sa, sb);
+          if (round && rad > 0.04 && rad < 0.4 && Math.abs(swept) > 0.8) v = (-swept / span) * WALK_PER_RAD;
+        }
+      } else ws.circle = [];
+      // up and down (fly) are armed first, so they do not mix with walking: an OPEN hand moved up (8 cm) arms rising, then close
+      // the fist and pull it down: up you go (like a rope); an open hand moved down arms sinking, then the fist pushed up takes you
+      // down. The fist keeps that mode until it opens; meanwhile it does not walk.
+      if (R.fn.kind === 'fly') {
+        const closing = g.fist && !ws.lastFist;
+        if (!g.fist) {
+          ws.vMode = null;
+          const y = g.palm[1];
+          if (!ws.openTrack || now - ws.openTrack.t > 1000) ws.openTrack = { y0: y, t: now };
+          const dy = y - ws.openTrack.y0;
+          if (Math.abs(dy) > 0.08) ((ws.vArm = { dir: dy > 0 ? 'up' : 'down', t: now }), (ws.openTrack = { y0: y, t: now }));
+        } else if (closing) {
+          ws.vMode = ws.vArm && now - ws.vArm.t < 1500 ? ws.vArm.dir : null;
+          ws.vArm = null;
+          ws.openTrack = null;
+        }
+      } else ((ws.vMode = null), (ws.vArm = null));
+      if (ws.vMode) v = 0; // (an armed fist climbs or sinks, it does not walk)
+      ws.walkV = (ws.walkV ?? 0) + (v - (ws.walkV ?? 0)) * Math.min(1, dt * 6);
+      let up = 0;
+      if (g.fist && dt > 0 && ws.lastFist) {
+        const vel = v3.mul(v3.sub(g.palm, ws.lastFist), 1 / dt);
+        ws.fistVel = ws.fistVel ? v3.add(ws.fistVel, v3.mul(v3.sub(vel, ws.fistVel), Math.min(1, dt * 10))) : vel;
+        const fv = ws.fistVel;
+        // armed for rising: the fist pulled down lifts you; armed for sinking: the fist pushed up lowers you (× 1.5 the hand's speed)
+        if (ws.vMode === 'up' && fv[1] < -0.05) up = -fv[1] * 1.5;
+        else if (ws.vMode === 'down' && fv[1] > 0.05) up = -fv[1] * 1.5;
+      } else ws.fistVel = null;
+      ws.lastFist = g.fist ? g.palm : null;
+      ws.upV = (ws.upV ?? 0) + (up - (ws.upV ?? 0)) * Math.min(1, dt * 8);
+      if (ws.vMode && Math.abs(ws.upV) <= 0.02) ws.moving = ws.vMode === 'up' ? 'rising armed: pull the fist down' : 'sinking armed: push the fist up';
+      else if (R.fn.kind === 'fly' && ws.vArm && now - ws.vArm.t < 1500) ws.moving = ws.vArm.dir === 'up' ? 'rise: now a fist, pull down' : 'sink: now a fist, push up';
+      if (Math.abs(ws.upV) > 0.02) {
+        const w = base();
+        w.origin = v3.add(w.origin, [0, ws.upV * dt, 0]);
+        ws.moving = `${ws.upV > 0 ? 'up' : 'down'} ${Math.abs(ws.upV).toFixed(1)} m/s`;
+        ws.walked = true;
+      }
+      if (Math.abs(ws.walkV) > 0.02) {
+        const w = base();
+        const step = ws.walkV * dt;
+        // (forward in the scene: the head's flat forward through the rig)
+        const f = v3.unit([0, 1, 2].map((i) => w.right[i] * fw[0] - w.forward[i] * fw[2]));
+        w.origin = v3.add(w.origin, v3.mul(f, step));
+        ws.moving = `walking ${ws.walkV > 0 ? 'forward' : 'back'} ${Math.abs(ws.walkV).toFixed(1)} m/s`;
+        ws.walked = true;
+      }
+      // turning: an upright open hand (a blade); toward where its fingers point
+      const open = !g.fist && !g.point && !g.pinch;
+      if (open && Math.abs(g.back[1]) < 0.35) { // (the hand upright, in a wall's plane, fingers straight: a blade)
+        const ff = v3.unit([g.forward[0], 0, g.forward[2]]);
+        const off = Math.atan2(v3.dot(ff, rightR), v3.dot(ff, fw));
+        const dead = 0.2;
+        if (Math.abs(off) > dead) {
+          const phi = (off - Math.sign(off) * dead) * 1.6 * dt; // rad this frame; > 0: to the right
+          const w = base();
+          const headScene = (W) => v3.add(W.origin, [0, 1, 2].map((i) => W.right[i] * hp[0] + hp[1] * (i === 1 ? 1 : 0) - W.forward[i] * hp[2]));
+          const before = headScene(w);
+          const c = Math.cos(phi), sn = Math.sin(phi);
+          const F2 = v3.add(v3.mul(w.forward, c), v3.mul(w.right, sn)), R2 = v3.sub(v3.mul(w.right, c), v3.mul(w.forward, sn));
+          w.forward = F2;
+          w.right = R2;
+          const after = headScene(w);
+          w.origin = v3.add(w.origin, v3.sub(before, after));
+          ws.moving = `turning ${off > 0 ? 'right' : 'left'}`;
+          ws.walked = true;
+        }
+      }
+    };
+    // ---- VR tape: recording the workshop, the live link, playing back (VR-WORKSHOP.md). What is kept is exactly what the workshop
+    // gets each frame: the head's pose and the joints of both hands (in the room, 0.1 mm), with the start: the scene, the rig (where
+    // the room lies in the scene), each hand's function, the material. Playing feeds the same frames to the same workshop code, so
+    // it builds the scene again as the hands did; the camera follows the recorded head and a ghost shows the hands.
+    //   Recording: the right hand's record function (hold a fist: start; again: stop); it is downloaded as a .vr.json file.
+    //   The live link: ?vrlink=ws://localhost:8787 (remembered here; ?vrlink= alone forgets it) sends every frame to a WebSocket
+    //   while in the workshop (tools/vr-link.mjs saves them to files and passes them on). A page opened with
+    //   ?vrwatch=ws://localhost:8787 plays them live: what the headset does, on the desktop. play (sys) opens a .vr.json too.
+    const VR_FORMAT = '3draft-vr-recording';
+    const r4 = (x) => Math.round(x * 1e4) / 1e4;
+    const packHand = (h) => (h ? { j: TSH_JOINTS.flatMap((n) => (h.joints[n] ? h.joints[n].map(r4) : [null, null, null])), w: Array.from(h.wrist, r4), ...(h.palm ? { p: Array.from(h.palm, r4) } : {}) } : null);
+    const unpackHand = (o) => {
+      if (!o) return undefined;
+      const joints = {};
+      TSH_JOINTS.forEach((n, i) => o.j[i * 3] !== null && o.j[i * 3] !== undefined && (joints[n] = [o.j[i * 3], o.j[i * 3 + 1], o.j[i * 3 + 2]]));
+      return { joints, wrist: o.w, ...(o.p ? { palm: o.p } : {}) };
+    };
+    const downloadText = (name, text) => {
+      const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+      const a = Object.assign(document.createElement('a'), { href: url, download: name });
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+    };
+    const vrTape = (() => {
+      let rec = null; // { head: the start, frames, t0 }
+      let t0 = 0; // the link's frame clock
+      let link = null, linkUrl = null, started = false, retry = 0;
+      const snapshot = () => {
+        const r = xrRig();
+        return {
+          format: VR_FORMAT,
+          version: 1,
+          at: new Date().toISOString(),
+          scene: sceneFile(nameEl.value || 'vr'),
+          rig: { origin: [...r.origin], forward: [...r.forward], right: [...r.right] },
+          tsh: tsh ? { left: tsh.fn('left')?.id ?? null, right: tsh.fn('right')?.id ?? null } : null,
+          current: ui.paint.current,
+        };
+      };
+      const send = (o) => {
+        if (link?.readyState !== 1) return;
+        if (link.bufferedAmount > 4e6) return; // (a slow link: frames are dropped rather than piled up)
+        link.send(JSON.stringify(o));
+      };
+      const connect = (url) => {
+        linkUrl = url;
+        try {
+          link = new WebSocket(url);
+        } catch (err) {
+          xrLog(`vr link: ${err.message}`, true);
+          return;
+        }
+        link.onopen = () => ((retry = 0), (started = false), send({ type: 'hello', role: 'headset', ua: navigator.userAgent }), xrLog(`vr link: open ${url}`));
+        link.onclose = () => {
+          link = null;
+          if (linkUrl) setTimeout(() => connect(linkUrl), Math.min(10000, 1000 * 2 ** retry++));
+        };
+        link.onerror = () => {};
+      };
+      return {
+        connect,
+        get linked() {
+          return link?.readyState === 1;
+        },
+        get recording() {
+          return Boolean(rec);
+        },
+        clock: () => {
+          const s2 = rec ? Math.floor((performance.now() - rec.t0) / 1000) : 0;
+          return `${Math.floor(s2 / 60)}:${String(s2 % 60).padStart(2, '0')}`;
+        },
+        // every XR frame, before the workshop sees it
+        frame: (hands, head, now) => {
+          if (vrPlayer.on || space() || drive()) return;
+          if (!(hands.left || hands.right)) return;
+          if (!started && link?.readyState === 1) ((started = true), (t0 = now), send({ type: 'start', ...snapshot() }));
+          const f = { t: Math.round(now - (rec ? rec.t0 : t0)), h: head ? Array.from(head, r4) : null, l: packHand(hands.left), r: packHand(hands.right) };
+          if (rec) rec.frames.push(f);
+          if (started) send({ type: 'f', ...f, t: Math.round(now - t0) });
+        },
+        start: () => {
+          rec = { head: snapshot(), frames: [], t0: performance.now() };
+          send({ type: 'rec', on: true });
+        },
+        stop: () => {
+          if (!rec) return null;
+          const out = { ...rec.head, duration: Math.round(performance.now() - rec.t0), frames: rec.frames };
+          rec = null;
+          send({ type: 'rec', on: false });
+          window.vrrec.last = out;
+          downloadText(`vr-${out.at.replace(/[:.]/g, '-')}.vr.json`, JSON.stringify(out));
+          return out;
+        },
+        end: () => {
+          if (rec) vrTape.stop();
+          if (started) send({ type: 'end' });
+          started = false;
+        },
+      };
+    })();
+    // the player: a recording (all its frames, in their time) or the live link (each frame as it comes)
+    const vrPlayer = (() => {
+      const P = { on: false, queue: [], raf: 0, base: 0, clock: 0, file: null, ghost: null };
+      const ghostMesh = (hands, head, R2S) => {
+        const parts = [];
+        const bone = (a, b, w, color = '#e8dfc4') => {
+          const A = R2S.p(a), B = R2S.p(b), d = v3.sub(B, A), L = v3.len(d);
+          if (L < 1e-4) return;
+          const ey = v3.mul(d, 1 / L), ez = v3.unit(v3.cross(ey, Math.abs(ey[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0])), ex = v3.cross(ey, ez);
+          parts.push(box({ size: [w, L, w], at: v3.mid(A, B), axes: [ex, ey, ez], color }));
+        };
+        for (const side of ['left', 'right']) {
+          const h = hands[side];
+          if (!h) continue;
+          for (const chain of TSH_BONES) for (let i = 1; i < chain.length; i++) if (h.joints[chain[i - 1]] && h.joints[chain[i]]) bone(h.joints[chain[i - 1]], h.joints[chain[i]], 0.012);
+        }
+        if (head) {
+          // the head: a little box where the eyes were, its nose along the look
+          const at = [head[12], head[13], head[14]], fw = [-head[8], -head[9], -head[10]];
+          bone(at, v3.add(at, v3.mul(fw, 0.12)), 0.08, '#2fb8c0');
+        }
+        if (xrState.ws?.extra) parts.push(xrState.ws.extra);
+        return parts.length ? merge(...parts) : { positions: [], faces: [] };
+      };
+      const step = (f) => {
+        const hands = {};
+        const l = unpackHand(f.l), r = unpackHand(f.r);
+        if (l) hands.left = l;
+        if (r) hands.right = r;
+        const head = f.h;
+        xrWorkshop(hands, head, P.base + f.t);
+        const R2S = roomToScene();
+        // the camera: a little behind and above where the head was, looking where it looked (so the hands are in sight)
+        if (head) {
+          const fw = v3.unit(R2S.d([-head[8], -head[9], -head[10]]));
+          const eye = v3.add(R2S.p([head[12], head[13], head[14]]), v3.add(v3.mul(fw, -0.45), [0, 0.25, 0]));
+          lookFrom(eye, (Math.atan2(fw[0], -fw[2]) * 180) / Math.PI, (-Math.asin(Math.max(-1, Math.min(1, fw[1]))) * 180) / Math.PI + 12);
+        }
+        const g = P.ghost && allObjects().find((o) => o.id === P.ghost.id);
+        if (g) change(g, ghostMesh(hands, head, R2S));
+      };
+      const loop = () => {
+        P.raf = 0;
+        if (!P.on) return;
+        let n = 0;
+        if (P.file) {
+          // the recording's frames that are due by now
+          const t = performance.now() - P.clock;
+          while (P.queue.length && P.queue[0].t <= t) (step(P.queue.shift()), n++);
+          if (!P.queue.length) return void P.stop();
+        } else while (P.queue.length) (step(P.queue.shift()), n++);
+        if (n) redraw();
+        P.raf = requestAnimationFrame(loop);
+      };
+      P.begin = async (head, file = null) => {
+        if (P.on) P.stop(false);
+        await loadScene(head.scene, true);
+        xrState.walk = { origin: [...head.rig.origin], forward: [...head.rig.forward], right: [...head.rig.right] };
+        xrState.ws = {};
+        tsh = createTsh(tshFunctions());
+        if (head.tsh?.left) tsh.choose('left', head.tsh.left);
+        if (head.tsh?.right) tsh.choose('right', head.tsh.right);
+        if (Number.isInteger(head.current)) ui.paint.current = head.current;
+        const ghost = create('vr-ghost', { positions: [], faces: [] });
+        history.pop(); // (the ghost is no step to undo)
+        Object.assign(P, { on: true, queue: file ? [...file] : [], file, base: 0, clock: performance.now(), ghost });
+        sceneNote(file ? 'playing a VR recording' : 'watching the VR link live');
+        P.raf ||= requestAnimationFrame(loop);
+      };
+      P.push = (f) => {
+        if (!P.on) return;
+        P.queue.push(f);
+        P.raf ||= requestAnimationFrame(loop);
+      };
+      P.stop = (note = true) => {
+        if (P.raf) cancelAnimationFrame(P.raf);
+        P.raf = 0;
+        if (!P.on) return;
+        P.on = false;
+        const g = P.ghost && allObjects().find((o) => o.id === P.ghost.id);
+        if (g) erase(g);
+        P.ghost = null;
+        xrState.walk = null;
+        if (xrState.ws) xrState.ws.on = false;
+        if (note) sceneNote('VR playback ended');
+        redraw();
+      };
+      return P;
+    })();
+    // the desktop side: ?vrwatch=<ws url> plays the live link; ?vrlink=<ws url> (in the headset) sends to it
+    {
+      const q = new URLSearchParams(location.search);
+      let url = q.get('vrlink');
+      try {
+        if (url) localStorage.setItem('3draft.vrlink', url);
+        else if (q.has('vrlink')) localStorage.removeItem('3draft.vrlink');
+        else url = localStorage.getItem('3draft.vrlink');
+      } catch {}
+      if (url && !q.has('vrwatch')) vrTape.connect(url);
+      const watch = q.get('vrwatch');
+      if (watch) {
+        const open = () => {
+          const w = new WebSocket(watch);
+          w.onopen = () => (w.send(JSON.stringify({ type: 'hello', role: 'watcher' })), sceneNote(`VR link: watching ${watch}`));
+          w.onmessage = async (e) => {
+            let m;
+            try {
+              m = JSON.parse(e.data);
+            } catch {
+              return;
+            }
+            if (m.type === 'start') await vrPlayer.begin(m);
+            else if (m.type === 'f') vrPlayer.push(m);
+            else if (m.type === 'end') vrPlayer.stop();
+          };
+          w.onclose = () => setTimeout(open, 2000);
+        };
+        open();
+      }
+      // for code and for Claude: vrrec.play(recording or its JSON text), vrrec.stop(), vrrec.last (the last recording made here)
+      const asRec = (d) => (typeof d === 'string' ? JSON.parse(d) : d);
+      window.vrrec = { play: (d) => ((d = asRec(d)), vrPlayer.begin(d, d.frames)), stop: () => vrPlayer.stop(), last: null, tape: vrTape };
+    }
+    // ---- A sky behind a ground scene (a scene's `backdrop: 'deepsky'`, the VR workshop): the deep sky's stars, galaxies and its
+    // glowing cloud, far off in the headset (400 m out from the eyes), fixed in the scene's directions, so they turn with the near
+    // scene when you turn. Only to look at: they are no objects, no targets, nothing to take. Drawn after the scene with the depth
+    // test on, so the floor and the walls hide what is behind them.
+    let sceneBackdrop = null;
+    // the scene file's own unit (`unit: "m"`) and `metadata` (an OpenStreetMap area's source, licence, origin): kept and saved
+    // back; a map scene (metres) reads its speeds in km/h and its distances in m and km
+    let sceneUnit = null, sceneMeta = null;
+    const metric = () => sceneUnit === 'm' || /^(m|metres?|meters?)$/i.test(String(sceneMeta?.units ?? ''));
+    const kmhText = (v) => { const k = Math.abs(v) * 3.6; return `${k < 10 ? k.toFixed(1) : k.toFixed(0)} km/h`; };
+    const metreText = (d) => (d < 1000 ? `${d < 10 ? d.toFixed(1) : d.toFixed(0)} m` : `${(d / 1000).toFixed(d < 10000 ? 2 : 1)} km`);
+    const backdropData = { promise: null, pts: null };
+    const loadBackdrop = (name) => {
+      if (backdropData.promise) return;
+      backdropData.promise = sceneOf(name).then((d) => {
+        const out = [];
+        const hex = (h) => [parseInt(h.slice(1, 3), 16) / 255, parseInt(h.slice(3, 5), 16) / 255, parseInt(h.slice(5, 7), 16) / 255];
+        for (const o of d.objects ?? []) {
+          if (!o.at || (o.proto !== 'star' && o.proto !== 'ghost')) continue;
+          const l = Math.hypot(...o.at);
+          if (!l) continue;
+          const [r, g, b] = o.color ? hex(o.color) : [1, 1, 1];
+          out.push(o.at[0] / l, o.at[1] / l, o.at[2] / l, r, g, b, o.proto === 'ghost' ? 0.55 : 1, o.proto === 'ghost' ? 4.5 : 2.6);
+        }
+        const c = d.cloud;
+        if (c?.p) {
+          for (let i = 0; i < c.n; i++) {
+            const x = c.p[i * 3], y = c.p[i * 3 + 1], z = c.p[i * 3 + 2], l = Math.hypot(x, y, z);
+            if (!l) continue;
+            const col = c.c?.[i] ?? 0xffffff;
+            out.push(x / l, y / l, z / l, ((col >> 16) & 255) / 255, ((col >> 8) & 255) / 255, (col & 255) / 255, ((c.l?.[i] ?? 128) / 255) * 0.5, 1.6);
+          }
+        }
+        backdropData.pts = new Float32Array(out);
+        xrLog(`backdrop: ${out.length / 8} points of the ${name}`);
+      }).catch((err) => xrLog(`backdrop: ${err.message}`, true));
+    };
+    let backdropGl = null;
+    const xrBackdrop = (gl, P, V, headRoom) => {
+      if (!sceneBackdrop || space()) return;
+      loadBackdrop(sceneBackdrop);
+      if (!backdropData.pts) return;
+      if (!backdropGl || backdropGl.gl !== gl) {
+        const sh = (type, src) => { const x = gl.createShader(type); gl.shaderSource(x, src); gl.compileShader(x); if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) xrLog(`backdrop shader: ${gl.getShaderInfoLog(x)}`, true); return x; };
+        const prog = gl.createProgram();
+        gl.attachShader(prog, sh(gl.VERTEX_SHADER, '#version 300 es\nin vec3 aDir; in vec4 aCol; in float aSize; uniform mat4 uP, uV; uniform mat3 uRot; uniform vec3 uHead; out vec4 vCol; void main() { vCol = aCol; gl_Position = uP * uV * vec4(uHead + uRot * aDir * 400.0, 1.0); gl_PointSize = aSize; }'));
+        gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, '#version 300 es\nprecision mediump float; in vec4 vCol; out vec4 o; void main() { vec2 d = gl_PointCoord * 2.0 - 1.0; float f = max(0.0, 1.0 - dot(d, d)); o = vec4(vCol.rgb * vCol.a * f, 0.0); }'));
+        gl.linkProgram(prog);
+        const vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+        const buf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, backdropData.pts, gl.STATIC_DRAW);
+        const at = (n, size, off) => { const l = gl.getAttribLocation(prog, n); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, size, gl.FLOAT, false, 32, off); };
+        at('aDir', 3, 0);
+        at('aCol', 4, 12);
+        at('aSize', 1, 28);
+        gl.bindVertexArray(null);
+        backdropGl = { gl, prog, vao, n: backdropData.pts.length / 8, U: Object.fromEntries(['uP', 'uV', 'uRot', 'uHead'].map((u) => [u, gl.getUniformLocation(prog, u)])) };
+      }
+      const B = backdropGl;
+      // scene directions into the room: the rig's axes as the rows
+      const { forward: F, right: Rt, up: Up } = xrRig();
+      const rot = [Rt[0], Up[0], -F[0], Rt[1], Up[1], -F[1], Rt[2], Up[2], -F[2]];
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LEQUAL);
+      gl.depthMask(false);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE);
+      gl.useProgram(B.prog);
+      gl.uniformMatrix4fv(B.U.uP, false, P);
+      gl.uniformMatrix4fv(B.U.uV, false, V);
+      gl.uniformMatrix3fv(B.U.uRot, false, rot);
+      gl.uniform3f(B.U.uHead, headRoom[0], headRoom[1], headRoom[2]);
+      gl.bindVertexArray(B.vao);
+      gl.drawArrays(gl.POINTS, 0, B.n);
+      gl.bindVertexArray(null);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+    };
+    let tsh = null;
+    const xrWorkshop = (hands, head, now) => {
+      const ws = (xrState.ws ??= {});
+      const on = !drive() && Boolean(hands.left || hands.right);
+      ws.on = on;
+      ws.hands = hands;
+      ws.headAt = head ? [head[12], head[13], head[14]] : null;
+      WS = cabinOn() ? cabinWS : groundWS; // (in flight: the ship's cabin is the workshop)
+      ws.extra = null;
+      if (!on) return void (ws.shipOn = false);
+      tsh ??= createTsh(tshFunctions());
+      // (out of space: the ship function is put down, whoever had it)
+      if (ws.inSpace && !space() && tsh.fn('left')?.kind === 'ship') tsh.release();
+      ws.inSpace = space();
+      // (the palette can change: the materials follow it)
+      const want = `${tshFunctions().left.map((f) => `${f.id}:${f.label}`).join()}|${tshFunctions().right.map((f) => f.id).join()}|${cabinOn()}`;
+      if (want !== ws.fnKey) ((ws.fnKey = want), tsh.setFunctions('left', tshFunctions().left), tsh.setFunctions('right', tshFunctions().right));
+      // (saved a moment after a change too, so a browser that drops the page does not lose it)
+      if (ws.dirtyAt && now - ws.dirtyAt > 1500 && !vrPlayer.on) ((ws.dirtyAt = 0), saveWorkshop());
+      const R2S = WS.r2s();
+      const st = tsh.update(hands, head, now);
+      ws.st = st;
+      const done = () => ((ws.used = true), (ws.dirtyAt = performance.now()));
+      for (const e of st.events) if (e.type === 'choose') wsNote(ws, `${e.side} hand: ${e.fn.label ?? e.fn.id}`);
+      const matOf = (fn) => materials[fn?.kind === 'material' ? fn.data : ui.paint.current] ?? materials[0];
+
+      // grab (either hand with that function): a fist or a pinch on an object (or within 4 cm of it) takes it; it moves and
+      // turns with that wrist until let go
+      const grabs = (ws.grabs ??= {});
+      for (const side of ['left', 'right']) {
+        const h = hands[side], g = st[side].g, fn = st[side].fn;
+        const holding = Boolean(h && g && fn?.kind === 'grab' && (g.fist || g.pinch));
+        const cur = grabs[side];
+        if (holding && !cur) {
+          const at = R2S.p(g.pinch ? v3.mid(h.joints['thumb-tip'], h.joints['index-finger-tip']) : g.palm);
+          const other = grabs[side === 'left' ? 'right' : 'left'];
+          const o = WS.workable().find((x) => x.id !== other?.id && touches(x, at, 0.04));
+          grabs[side] = o ? { id: o.id, inv0: rigidInv(h.wrist), room0: o.mesh.positions.map(R2S.back), mesh0: o.mesh } : { none: true };
+          if (o) ((ws.piece = o.id), wsNote(ws, `holding ${o.name}`));
+        } else if (holding && cur?.id) {
+          const o = WS.all().find((x) => x.id === cur.id);
+          if (o) {
+            const D = mul4(h.wrist, cur.inv0);
+            WS.change(o, { ...o.mesh, positions: cur.room0.map((r) => R2S.p(xform(D, r))) });
+          } else grabs[side] = { none: true };
+        } else if (!holding && cur) {
+          grabs[side] = null;
+          const o = cur.id && WS.all().find((x) => x.id === cur.id);
+          if (o && o.mesh !== cur.mesh0) (done(), history.push(() => WS.has(o) && WS.change(o, cur.mesh0)));
+        }
+      }
+
+      const L = st.left, lh = hands.left;
+      // a material: the left index fingertip poked into a block paints all of it (once, until the finger comes out)
+      if (L.fn?.kind === 'material' && lh) {
+        ui.paint.current = L.fn.data;
+        const tip = R2S.p(lh.joints['index-finger-tip']);
+        const o = WS.workable().find((x) => touches(x, tip, 0.006));
+        if (o && ws.painted !== o.id) {
+          ws.painted = o.id;
+          const mt = matOf(L.fn), before = o.mesh;
+          if (o.mesh.faces.some((f) => f.mat !== mt.name || f.color !== mt.color)) {
+            history.push(() => WS.has(o) && WS.change(o, before));
+            WS.change(o, { ...o.mesh, faces: o.mesh.faces.map((f) => ({ ...f, color: mt.color, mat: mt.name })) });
+            done();
+            ws.piece = o.id;
+            wsNote(ws, `${o.name} painted ${mt.name}`);
+          }
+        } else if (!o) ws.painted = null;
+      } else ws.painted = null;
+      // cube: a fist opened makes a little cube there, on the palm's side, square to the way you face
+      if (L.fn?.kind === 'cube') {
+        for (const e of st.events) {
+          if (e.type !== 'fistOpen' || e.side !== 'left' || e.heldFor < 0.12 || !L.g) continue;
+          const roomAt = v3.sub(L.g.palm, v3.mul(L.g.back, 0.045));
+          const fw = head ? v3.unit([-head[8], 0, -head[10]]) : [0, 0, -1];
+          const right = v3.unit(R2S.d(v3.cross(fw, [0, 1, 0]))), up = v3.unit(R2S.d([0, 1, 0]));
+          const mt = materials[ui.paint.current] ?? materials[0];
+          const solid = box({ size: [TSH_CUBE, TSH_CUBE, TSH_CUBE], at: R2S.p(roomAt), axes: [right, up, v3.cross(right, up)], color: mt.color });
+          const o = WS.create(`cube-${shortId()}`, { ...solid, faces: solid.faces.map((f) => ({ ...f, mat: mt.name })) });
+          ws.piece = o.id;
+          done();
+          wsNote(ws, `a cube (${mt.name})`);
+        }
+      }
+      // exit (the right hand): a fist held for a moment leaves VR
+      const Rr = st.right;
+      ws.exitHold = Rr.fn?.kind === 'exit' && Rr.g?.fist ? Math.min(1, Rr.g.fistFor / TSH_EXIT_HOLD) : 0;
+      if (ws.exitHold >= 1 && !vrPlayer.on) return void xrState.session?.end();
+      // record (the right hand): a fist held for a moment starts the recording, again: stops and saves it
+      ws.recHold = Rr.fn?.kind === 'rec' && Rr.g?.fist && !ws.recLatch ? Math.min(1, Rr.g.fistFor / TSH_EXIT_HOLD) : 0;
+      if (!Rr.g?.fist) ws.recLatch = false;
+      if (ws.recHold >= 1 && !vrPlayer.on) ((ws.recLatch = true), vrTape.recording ? vrTape.stop() : vrTape.start(), wsNote(ws, vrTape.recording ? 'recording' : 'recording saved'));
+      // debug (the right hand): a fist held for a moment sends a debug report (what the headset sees and the state) to the store
+      ws.recHold = ws.recHold || (Rr.fn?.kind === 'debug' && Rr.g?.fist && !ws.dbgLatch ? Math.min(1, Rr.g.fistFor / TSH_EXIT_HOLD) : 0);
+      if (!Rr.g?.fist) ws.dbgLatch = false;
+      if (Rr.fn?.kind === 'debug' && ws.recHold >= 1 && !ws.dbgLatch) ((ws.dbgLatch = true), (xrState.debugShot = { hands, head, st: { left: st.left.fn?.id, right: st.right.fn?.id, lg: st.left.g, rg: st.right.g } }), wsNote(ws, 'debug: capturing…'));
+      if (space()) xrShipHands(ws, st, hands, head, now);
+      else ((ws.shipOn = false), (ws.dash = null));
+      xrBuild(ws, st, hands, head, now, R2S, done);
+      xrType(ws, st, hands, head, now, R2S, done);
+      xrBlock(ws, st, head, now, R2S, done);
+      xrSaw(ws, st, now, R2S, done);
+      xrGraffiti(ws, st, now, R2S, done);
+      // undo (the left hand): every fist closed takes back one step (a cube, a cut, a paint, a stroke, a delete…)
+      for (const e of st.events) {
+        if (e.type !== 'fistClose' || st[e.side]?.fn?.kind !== 'undo') continue;
+        if (!history.length) { wsNote(ws, 'undo: nothing left'); continue; }
+        undo();
+        ws.dirtyAt = performance.now();
+        wsNote(ws, `undone (${history.length} step${history.length === 1 ? '' : 's'} left)`);
+      }
+      // delete object (the left hand): a fist or a pinch on an object (or within 4 cm of it) takes it away; one undo brings it back
+      const Dl = st.left;
+      if (Dl.fn?.kind === 'delete' && hands.left && Dl.g) {
+        const h = hands.left, g = Dl.g;
+        if ((g.fist || g.pinch) && !ws.delLatch) {
+          ws.delLatch = true;
+          const at = R2S.p(g.pinch ? v3.mid(h.joints['thumb-tip'], h.joints['index-finger-tip']) : g.palm);
+          const o = WS.workable().find((x) => touches(x, at, 0.04));
+          if (o) {
+            WS.erase(o);
+            { const W = WS; history.push(() => W.has(o) || W.restore(o)); }
+            done();
+            wsNote(ws, `${o.name ?? 'object'} deleted`);
+          } else wsNote(ws, 'delete: close the hand on an object');
+        } else if (!g.fist && !g.pinch) ws.delLatch = false;
+      } else ws.delLatch = false;
+      xrMove(ws, st, hands, head, now, done);
+
+      // the little material cubes of the icons: real meshes (they show what the material is like: its colour, its glass),
+      // drawn with the scene this frame
+      const cubes = [];
+      for (const side of ['left', 'right'])
+        for (const ic of space() ? [] : st[side].icons) {
+          if (ic.fn.kind !== 'material') continue;
+          const mt = materials[ic.fn.data];
+          if (!mt) continue;
+          const k = ic.big ? 0.6 : ic.hover ? 0.75 : 0.6;
+          const turn = ic.big ? now / 1600 : 0;
+          const ca = Math.cos(turn), sa = Math.sin(turn);
+          const ax = v3.add(v3.mul(ic.x, ca), v3.mul(ic.z, sa)), az = v3.sub(v3.mul(ic.z, ca), v3.mul(ic.x, sa));
+          const axes = [ax, ic.y, az].map((a) => v3.unit(R2S.d(a)));
+          const solid = box({ size: [ic.size * k, ic.size * k, ic.size * k], at: R2S.p(ic.at), axes, color: mt.color });
+          cubes.push({ ...solid, faces: solid.faces.map((f) => ({ ...f, mat: mt.name })) });
+        }
+      ws.extra = cubes.length ? merge(...cubes) : null;
+    };
+    // the icons that are not materials, drawn on a canvas
+    const tshIconPaint = (kind, c, W, H) => {
+      c.lineCap = c.lineJoin = 'round';
+      c.strokeStyle = '#f2eee0';
+      c.fillStyle = '#f2eee0';
+      c.lineWidth = W * 0.06;
+      const u = W / 100;
+      if (kind === 'grab') {
+        // a fist: four knuckles over a palm, a thumb across
+        c.beginPath();
+        c.roundRect(22 * u, 40 * u, 56 * u, 38 * u, 10 * u);
+        c.stroke();
+        for (let i = 0; i < 4; i++) {
+          c.beginPath();
+          c.roundRect((24 + i * 13.5) * u, 24 * u, 12 * u, 22 * u, 6 * u);
+          c.stroke();
+        }
+        c.beginPath();
+        c.moveTo(24 * u, 62 * u);
+        c.lineTo(52 * u, 56 * u);
+        c.stroke();
+      } else if (kind === 'ship') {
+        // a starship seen from above: an arrowhead with two engines
+        c.beginPath();
+        c.moveTo(50 * u, 14 * u);
+        c.lineTo(78 * u, 78 * u);
+        c.lineTo(50 * u, 64 * u);
+        c.lineTo(22 * u, 78 * u);
+        c.closePath();
+        c.stroke();
+        c.beginPath();
+        c.moveTo(38 * u, 84 * u);
+        c.lineTo(38 * u, 92 * u);
+        c.moveTo(62 * u, 84 * u);
+        c.lineTo(62 * u, 92 * u);
+        c.stroke();
+      } else if (kind === 'cube') {
+        // a cube seen from a corner
+        const P = (x, y) => [x * u, y * u];
+        const lines = [[P(50, 18), P(80, 33)], [P(80, 33), P(50, 48)], [P(50, 48), P(20, 33)], [P(20, 33), P(50, 18)], [P(20, 33), P(20, 67)], [P(80, 33), P(80, 67)], [P(50, 48), P(50, 82)], [P(20, 67), P(50, 82)], [P(50, 82), P(80, 67)]];
+        c.beginPath();
+        for (const [a, b] of lines) (c.moveTo(...a), c.lineTo(...b));
+        c.stroke();
+      } else if (kind === 'build' || kind === 'erase') {
+        // a panel standing on a floor panel (erase: crossed out)
+        c.beginPath();
+        c.moveTo(18 * u, 72 * u);
+        c.lineTo(50 * u, 86 * u);
+        c.lineTo(82 * u, 72 * u);
+        c.lineTo(50 * u, 58 * u);
+        c.closePath();
+        c.moveTo(50 * u, 58 * u);
+        c.lineTo(50 * u, 18 * u);
+        c.lineTo(82 * u, 32 * u);
+        c.lineTo(82 * u, 72 * u);
+        c.stroke();
+        if (kind === 'erase') {
+          c.strokeStyle = '#ff8a5c';
+          c.beginPath();
+          c.moveTo(20 * u, 20 * u);
+          c.lineTo(80 * u, 80 * u);
+          c.moveTo(80 * u, 20 * u);
+          c.lineTo(20 * u, 80 * u);
+          c.stroke();
+        }
+      } else if (kind === 'fly') {
+        // a circle and arrows up and down
+        c.beginPath();
+        c.arc(36 * u, 50 * u, 18 * u, Math.PI * 0.25, Math.PI * 1.9);
+        c.stroke();
+        c.beginPath();
+        c.moveTo(74 * u, 22 * u);
+        c.lineTo(74 * u, 78 * u);
+        c.moveTo(64 * u, 32 * u);
+        c.lineTo(74 * u, 22 * u);
+        c.lineTo(84 * u, 32 * u);
+        c.moveTo(64 * u, 68 * u);
+        c.lineTo(74 * u, 78 * u);
+        c.lineTo(84 * u, 68 * u);
+        c.stroke();
+      } else if (kind === 'move') {
+        // a circle rolling forward, an arrow ahead
+        c.beginPath();
+        c.arc(40 * u, 50 * u, 22 * u, Math.PI * 0.25, Math.PI * 1.9);
+        c.stroke();
+        c.beginPath();
+        c.moveTo(66 * u, 50 * u);
+        c.lineTo(88 * u, 50 * u);
+        c.moveTo(78 * u, 40 * u);
+        c.lineTo(88 * u, 50 * u);
+        c.lineTo(78 * u, 60 * u);
+        c.stroke();
+      } else if (kind === 'block') {
+        // two hands' corners and the block between
+        c.beginPath();
+        c.rect(30 * u, 34 * u, 40 * u, 32 * u);
+        c.stroke();
+        c.beginPath();
+        c.moveTo(14 * u, 34 * u);
+        c.lineTo(14 * u, 18 * u);
+        c.lineTo(30 * u, 18 * u);
+        c.moveTo(86 * u, 66 * u);
+        c.lineTo(86 * u, 82 * u);
+        c.lineTo(70 * u, 82 * u);
+        c.stroke();
+      } else if (kind === 'saw') {
+        // a saw blade with teeth
+        c.beginPath();
+        c.moveTo(16 * u, 40 * u);
+        c.lineTo(84 * u, 40 * u);
+        for (let i = 0; i < 7; i++) (c.lineTo((84 - i * 10) * u, 60 * u), c.lineTo((79 - i * 10) * u, 48 * u));
+        c.lineTo(16 * u, 48 * u);
+        c.closePath();
+        c.stroke();
+        c.beginPath();
+        c.roundRect(4 * u, 34 * u, 14 * u, 20 * u, 4 * u);
+        c.stroke();
+      } else if (kind === 'type') {
+        // a key cap with a letter on it, two keys beside it
+        c.beginPath();
+        c.roundRect(28 * u, 24 * u, 44 * u, 44 * u, 8 * u);
+        c.stroke();
+        c.font = `700 ${30 * u}px system-ui, sans-serif`;
+        c.textAlign = 'center';
+        c.fillText('A', 50 * u, 57 * u);
+        c.beginPath();
+        c.roundRect(14 * u, 74 * u, 30 * u, 12 * u, 4 * u);
+        c.roundRect(56 * u, 74 * u, 30 * u, 12 * u, 4 * u);
+        c.stroke();
+      } else if (kind === 'rec') {
+        // a red dot in a ring (recording: the ring red too)
+        c.fillStyle = '#f1481c';
+        c.beginPath();
+        c.arc(50 * u, 50 * u, 18 * u, 0, Math.PI * 2);
+        c.fill();
+        c.strokeStyle = vrTape.recording ? '#f1481c' : '#f2eee0';
+        c.beginPath();
+        c.arc(50 * u, 50 * u, 32 * u, 0, Math.PI * 2);
+        c.stroke();
+      } else if (kind === 'undo') {
+        // an arrow bending back
+        c.beginPath();
+        c.arc(54 * u, 54 * u, 24 * u, Math.PI * 1.05, Math.PI * 2.3);
+        c.stroke();
+        c.beginPath();
+        c.moveTo(18 * u, 42 * u);
+        c.lineTo(30 * u, 58 * u);
+        c.lineTo(44 * u, 44 * u);
+        c.stroke();
+      } else if (kind === 'delete') {
+        // a cube crossed out
+        const P = (x, y) => [x * u, y * u];
+        const lines = [[P(50, 22), P(76, 35)], [P(76, 35), P(50, 48)], [P(50, 48), P(24, 35)], [P(24, 35), P(50, 22)], [P(24, 35), P(24, 64)], [P(76, 35), P(76, 64)], [P(50, 48), P(50, 78)], [P(24, 64), P(50, 78)], [P(50, 78), P(76, 64)]];
+        c.beginPath();
+        for (const [a, b] of lines) (c.moveTo(...a), c.lineTo(...b));
+        c.stroke();
+        c.strokeStyle = '#ff8a5c';
+        c.beginPath();
+        c.moveTo(16 * u, 16 * u);
+        c.lineTo(84 * u, 84 * u);
+        c.stroke();
+      } else if (kind === 'graffiti') {
+        // a spray can and a squiggle
+        c.beginPath();
+        c.roundRect(16 * u, 40 * u, 22 * u, 44 * u, 4 * u);
+        c.rect(22 * u, 32 * u, 10 * u, 8 * u);
+        c.stroke();
+        c.strokeStyle = '#ff8acb';
+        c.beginPath();
+        c.moveTo(48 * u, 70 * u);
+        c.bezierCurveTo(56 * u, 30 * u, 66 * u, 86 * u, 74 * u, 46 * u);
+        c.bezierCurveTo(78 * u, 30 * u, 86 * u, 34 * u, 88 * u, 24 * u);
+        c.stroke();
+      } else if (kind === 'debug') {
+        // a bug: a round body, six legs, two feelers
+        c.beginPath();
+        c.ellipse(50 * u, 56 * u, 16 * u, 22 * u, 0, 0, Math.PI * 2);
+        c.stroke();
+        c.beginPath();
+        for (const y of [44, 56, 68]) (c.moveTo(34 * u, y * u), c.lineTo(20 * u, (y - 6) * u), c.moveTo(66 * u, y * u), c.lineTo(80 * u, (y - 6) * u));
+        c.moveTo(44 * u, 35 * u);
+        c.lineTo(36 * u, 20 * u);
+        c.moveTo(56 * u, 35 * u);
+        c.lineTo(64 * u, 20 * u);
+        c.stroke();
+      } else if (kind === 'exit') {
+        // a door with an arrow out
+        c.strokeStyle = '#ff8a5c';
+        c.beginPath();
+        c.moveTo(56 * u, 20 * u);
+        c.lineTo(28 * u, 20 * u);
+        c.lineTo(28 * u, 80 * u);
+        c.lineTo(56 * u, 80 * u);
+        c.moveTo(44 * u, 50 * u);
+        c.lineTo(82 * u, 50 * u);
+        c.moveTo(70 * u, 38 * u);
+        c.lineTo(82 * u, 50 * u);
+        c.lineTo(70 * u, 62 * u);
+        c.stroke();
+      }
+    };
+    const icFrame = (ic) => [...ic.x, 0, ...ic.y, 0, ...ic.z, 0, ...ic.at, 1];
+    // the workshop in the headset: the hands (their bones), the icons on the backs of the hands, the chosen one's name
+    const xrWorkshopDraw = (gl, P, V, eyeFromRef, now) => {
+      const ws = xrState.ws;
+      if (!ws?.on || !ws.st) return;
+      const lines = [];
+      for (const side of ['left', 'right']) {
+        const h = ws.hands?.[side], g = ws.st[side].g;
+        if (!h || !g) continue;
+        const col = ws.grabs?.[side]?.id ? [1, 0.6, 0.25] : g.fist || g.pinch ? [0.35, 0.95, 0.85] : [0.92, 0.88, 0.72];
+        for (const chain of TSH_BONES)
+          for (let i = 1; i < chain.length; i++) {
+            const a = h.joints[chain[i - 1]], b = h.joints[chain[i]];
+            if (a && b) lines.push(...a, ...col, 0.9, ...b, ...col, 0.9);
+          }
+        // a square round the chosen and the touched icon
+        for (const ic of ws.st[side].icons) {
+          if (ic.big || !(ic.chosen || ic.hover)) continue;
+          const r = ic.size * 0.55, c2 = ic.hover ? [0.2, 0.75, 0.8] : [0.95, 0.93, 0.85];
+          const q = [[-r, -r], [r, -r], [r, r], [-r, r]].map(([a, b]) => v3.add(ic.at, v3.add(v3.mul(ic.x, a), v3.mul(ic.y, b))));
+          for (let i = 0; i < 4; i++) lines.push(...q[i], ...c2, 1, ...q[(i + 1) % 4], ...c2, 1);
+        }
+      }
+      // the builder: the floor grid round you, the ray, the slot it asks for (green: free, red: not there), the panel to erase
+      const B = ws.build;
+      if (B) {
+        const R2S = WS.r2s();
+        const gp = (u) => R2S.back(fromGrid(B.grid, u));
+        const gc = [0.55, 0.6, 0.5];
+        for (let k = -3; k <= 3; k++) {
+          const e = k * GRID + GRID / 2;
+          lines.push(...gp([e, 0.005, -3 * GRID - 1]), ...gc, 0.35, ...gp([e, 0.005, 3 * GRID + 1]), ...gc, 0.35);
+          lines.push(...gp([-3 * GRID - 1, 0.005, e]), ...gc, 0.35, ...gp([3 * GRID + 1, 0.005, e]), ...gc, 0.35);
+        }
+        if (B.ray) lines.push(...B.ray[0], 0.35, 0.95, 0.85, 0.9, ...B.ray[1], 0.35, 0.95, 0.85, 0.3);
+        const sl = B.slot;
+        if (sl?.centre) {
+          const h = GRID / 2, c3 = sl.ok ? [0.4, 1, 0.45] : [1, 0.3, 0.2];
+          const corners = sl.axis === 'v' ? [[-h, 0, -h], [h, 0, -h], [h, 0, h], [-h, 0, h]] : sl.axis === 'u' ? [[0, -h, -h], [0, h, -h], [0, h, h], [0, -h, h]] : [[-h, -h, 0], [h, -h, 0], [h, h, 0], [-h, h, 0]];
+          const q = corners.map((o) => gp(v3.add(sl.centre, o)));
+          for (let i = 0; i < 4; i++) lines.push(...q[i], ...c3, 1, ...q[(i + 1) % 4], ...c3, 1);
+          lines.push(...q[0], ...c3, 0.6, ...q[2], ...c3, 0.6, ...q[1], ...c3, 0.6, ...q[3], ...c3, 0.6);
+        }
+        if (B.target) {
+          // the panel's long edges, red
+          const P2 = B.target.mesh.positions.map((p) => R2S.back(p));
+          for (let i = 0; i < P2.length; i++)
+            for (let j = i + 1; j < P2.length; j++)
+              if (Math.abs(v3.len(v3.sub(P2[i], P2[j])) - GRID) < 0.05) lines.push(...P2[i], 1, 0.3, 0.2, 1, ...P2[j], 1, 0.3, 0.2, 1);
+        }
+      }
+      // the saw's cut line on the object
+      if (ws.sawLine) for (const [a, b] of ws.sawLine) lines.push(...a, 1, 0.25, 0.12, 1, ...b, 1, 0.25, 0.12, 1);
+      // the typewriter: the aim (phase one), the keys round you (phase two)
+      const T = ws.type;
+      if (T?.ray) {
+        lines.push(...T.ray[0], 0.35, 0.95, 0.85, 0.9, ...T.ray[1], 0.35, 0.95, 0.85, 0.3);
+        if (T.ray[2]) for (const ax of [[0.015, 0, 0], [0, 0.015, 0], [0, 0, 0.015]]) lines.push(...v3.sub(T.ray[1], ax), 1, 0.9, 0.3, 1, ...v3.add(T.ray[1], ax), 1, 0.9, 0.3, 1);
+      }
+      // graffiti: the aim (a cross where it meets a surface; green where it closes the outline), the outline and its rubber line
+      const GF = ws.graf;
+      if (GF?.ray) {
+        const c = GF.ray[3] ? [0.3, 1, 0.4] : [1, 0.55, 0.85];
+        lines.push(...GF.ray[0], ...c, 0.8, ...GF.ray[1], ...c, 0.25);
+        if (GF.ray[2]) for (const ax of [[0.01, 0, 0], [0, 0.01, 0], [0, 0, 0.01]]) lines.push(...v3.sub(GF.ray[1], ax), ...c, 1, ...v3.add(GF.ray[1], ax), ...c, 1);
+      }
+      if (GF?.pts.length) {
+        const q = GF.pts;
+        for (let i = 0; i + 1 < q.length; i++) lines.push(...q[i].room, 1, 0.55, 0.85, 1, ...q[i + 1].room, 1, 0.55, 0.85, 1);
+        if (GF.ray?.[2]) lines.push(...q[q.length - 1].room, 1, 0.55, 0.85, 0.6, ...GF.ray[1], 1, 0.55, 0.85, 0.6);
+      }
+      // the starship: the right hand's aim (bright on an object)
+      const SR = ws.shipRay;
+      if (SR) {
+        const c4 = SR.hit ? [1, 0.85, 0.35] : [0.35, 0.95, 0.85];
+        lines.push(...SR.from, ...c4, 0.9, ...v3.add(SR.from, v3.mul(SR.dir, 4)), ...c4, 0.15);
+      }
+      xrLines(gl, P, V, lines);
+      if (SR?.hit) {
+        const o = SR.hit.obj, label = `${o.name ?? o.id}`;
+        const tex = xrPanelTex(gl, 'ship-aim', 512, 80, label, (c, W, H) => {
+          c.fillStyle = 'rgba(14, 15, 12, 0.8)';
+          c.beginPath();
+          c.roundRect(2, 2, W - 4, H - 4, 16);
+          c.fill();
+          c.fillStyle = '#ffe2a8';
+          c.font = '600 36px system-ui, sans-serif';
+          c.textAlign = 'center';
+          c.fillText(`◎ ${label}`.slice(0, 28), W / 2, 52);
+        });
+        const at = v3.add(SR.from, v3.mul(SR.dir, 0.35));
+        const z = v3.unit(v3.sub(ws.headAt ?? v3.add(at, [0, 0, 1]), at)), x = v3.unit(v3.cross([0, 1, 0], z)), y = v3.cross(z, x);
+        xrQuad(gl, P, mul4(eyeFromRef, [...x, 0, ...y, 0, ...z, 0, ...v3.add(at, [0, 0.03, 0]), 1]), tex, 0.08, 0.0125);
+      }
+      if (ws.dash) {
+        // the dashboard as a hologram: a see-through cyan slab (its faces that look toward the eye, convex: no depth needed) with
+        // glowing edges, faint scan lines and a bright line sweeping across, the keys and the slider as light on its face
+        const D = ws.dash, Pd = D.P;
+        const eyeR = [eyeFromRef[12], eyeFromRef[13], eyeFromRef[14]];
+        // (the eye in the room: the inverse of the view's translation)
+        const E = [-(eyeFromRef[0] * eyeR[0] + eyeFromRef[1] * eyeR[1] + eyeFromRef[2] * eyeR[2]), -(eyeFromRef[4] * eyeR[0] + eyeFromRef[5] * eyeR[1] + eyeFromRef[6] * eyeR[2]), -(eyeFromRef[8] * eyeR[0] + eyeFromRef[9] * eyeR[1] + eyeFromRef[10] * eyeR[2])];
+        const hold = D.held;
+        const tint = hold ? '255, 176, 90' : '90, 230, 255'; // (carried: amber)
+        const sweep = Math.floor(((now / 1600) % 1) * 24); // the sweeping line's place (24 steps: the textures are kept)
+        const flick = 0.9 + 0.1 * Math.sin(now / 90) * Math.sin(now / 37); // a slight shimmer
+        const faceTex = (id, a0) => xrPanelTex(gl, `holo-${id}-${hold ? 1 : 0}-${id === 'top' ? sweep : 0}`, 256, 96, `${id}|${hold}|${id === 'top' ? sweep : 0}`, (c, W, H) => {
+          c.clearRect(0, 0, W, H);
+          c.fillStyle = `rgba(${tint}, ${a0})`;
+          c.fillRect(0, 0, W, H);
+          c.fillStyle = `rgba(${tint}, ${a0 * 0.9})`;
+          for (let y = 2; y < H; y += 6) c.fillRect(0, y, W, 1); // scan lines
+          if (id === 'top') {
+            const x = (sweep / 24) * W;
+            const g = c.createLinearGradient(x - 26, 0, x + 26, 0);
+            g.addColorStop(0, `rgba(${tint}, 0)`);
+            g.addColorStop(0.5, `rgba(${tint}, 0.35)`);
+            g.addColorStop(1, `rgba(${tint}, 0)`);
+            c.fillStyle = g;
+            c.fillRect(x - 26, 0, 52, H);
+          }
+          c.strokeStyle = `rgba(${tint}, 0.95)`;
+          c.lineWidth = 4;
+          c.shadowColor = `rgba(${tint}, 1)`;
+          c.shadowBlur = 8;
+          c.strokeRect(3, 3, W - 6, H - 6);
+        });
+        const mid = v3.sub(Pd.c, v3.mul(Pd.z, DASH_T / 2));
+        const faces = [
+          { n: Pd.z, at: Pd.c, x: Pd.x, y: Pd.y, hw: DASH_W / 2, hh: DASH_H / 2, tex: () => faceTex('top', 0.1 * flick) },
+          { n: v3.mul(Pd.z, -1), at: v3.sub(Pd.c, v3.mul(Pd.z, DASH_T)), x: v3.mul(Pd.x, -1), y: Pd.y, hw: DASH_W / 2, hh: DASH_H / 2, tex: () => faceTex('under', 0.05) },
+          ...[1, -1].map((k) => ({ n: v3.mul(Pd.y, k), at: v3.add(mid, v3.mul(Pd.y, (k * DASH_H) / 2)), x: v3.mul(Pd.x, k), y: Pd.z, hw: DASH_W / 2, hh: DASH_T / 2, tex: () => faceTex('side', 0.14) })),
+          ...[1, -1].map((k) => ({ n: v3.mul(Pd.x, k), at: v3.add(mid, v3.mul(Pd.x, (k * DASH_W) / 2)), x: v3.mul(Pd.y, -k), y: Pd.z, hw: DASH_H / 2, hh: DASH_T / 2, tex: () => faceTex('end', 0.14) })),
+        ];
+        let topSeen = false;
+        for (const f of faces) {
+          if (v3.dot(f.n, v3.sub(E, f.at)) <= 0) continue;
+          if (f.n === Pd.z) topSeen = true;
+          const z = v3.cross(f.x, f.y);
+          xrQuad(gl, P, mul4(eyeFromRef, [...f.x, 0, ...f.y, 0, ...z, 0, ...f.at, 1]), f.tex(), f.hw, f.hh);
+        }
+        if (topSeen) {
+          const onFace = (lx, ly, lz = 0.002) => dashAt(Pd, lx, ly, lz);
+          for (const k of D.keys) {
+            const tex = xrPanelTex(gl, `holo-${k.code}-${k.down ? 1 : 0}-${hold ? 1 : 0}`, 128, 128, `${k.code}|${k.down}|${hold}`, (c, W, H) => {
+              c.clearRect(0, 0, W, H);
+              const warn = k.key === 'Escape';
+              const col = warn ? '255, 120, 90' : tint;
+              c.fillStyle = `rgba(${col}, ${k.down ? 0.55 : 0.12})`;
+              c.beginPath();
+              c.roundRect(6, 6, W - 12, H - 12, 18);
+              c.fill();
+              c.shadowColor = `rgba(${col}, 1)`;
+              c.shadowBlur = k.down ? 18 : 10;
+              c.strokeStyle = `rgba(${col}, 0.95)`;
+              c.lineWidth = 4;
+              c.stroke();
+              c.fillStyle = k.down ? '#eaffff' : `rgba(${col}, 1)`;
+              c.textAlign = 'center';
+              c.font = k.label.length > 1 ? '700 34px system-ui, sans-serif' : '700 56px system-ui, sans-serif';
+              c.fillText(k.label, W / 2, k.label.length > 1 ? 60 : 66);
+              c.shadowBlur = 4;
+              c.font = '500 24px system-ui, sans-serif';
+              c.fillText(k.sub, W / 2, 104);
+            });
+            xrQuad(gl, P, mul4(eyeFromRef, [...Pd.x, 0, ...Pd.y, 0, ...Pd.z, 0, ...onFace(k.lx, DASH_KEYS_Y, k.down ? 0.001 : 0.006), 1]), tex, DASH_KEY / 2 - 0.002, DASH_KEY / 2 - 0.002);
+          }
+          // the find line (where the slider was): what is typed, and what it would find
+          const kbText = ws.searchText ?? '';
+          const label = ws.kbOn ? `⌕ ${kbText}▌` : '⌕ find: touch ⌕';
+          const hint = ws.kbOn ? ws.searchHint ?? '' : '';
+          const tex = xrPanelTex(gl, 'holo-find', 768, 96, `${label}|${hint}|${hold}`, (c, W, H) => {
+            c.clearRect(0, 0, W, H);
+            c.shadowColor = `rgba(${tint}, 1)`;
+            c.shadowBlur = 8;
+            c.fillStyle = ws.kbOn ? '#eaffff' : `rgba(${tint}, 0.8)`;
+            c.font = '600 32px system-ui, sans-serif';
+            c.fillText(label.slice(0, 34), 24, 42);
+            c.fillStyle = `rgba(${tint}, 0.85)`;
+            c.font = '500 24px system-ui, sans-serif';
+            c.fillText(hint.slice(0, 48), 24, 80);
+            c.strokeStyle = `rgba(${tint}, 0.6)`;
+            c.lineWidth = 2;
+            c.strokeRect(4, 4, W - 8, H - 8);
+          });
+          xrQuad(gl, P, mul4(eyeFromRef, [...Pd.x, 0, ...Pd.y, 0, ...Pd.z, 0, ...onFace(0, DASH_SLIDER_Y), 1]), tex, DASH_SLIDER_W / 2 + 0.012, 0.024);
+          // the keyboard (⌕): its keys as light, in the dashboard's plane above it
+          if (ws.kb) {
+            for (const k of ws.kb.keys) {
+              const word = k.key.length > 1;
+              const tk = xrPanelTex(gl, `holo-kb-${k.key}-${k.down ? 1 : 0}-${hold ? 1 : 0}`, word ? 128 : 64, 64, `${k.key}|${k.down}|${hold}`, (c, W, H) => {
+                c.clearRect(0, 0, W, H);
+                const col = k.key === 'enter' ? '140, 255, 170' : k.key === 'esc' || k.key === 'exit' ? '255, 120, 90' : tint;
+                c.fillStyle = `rgba(${col}, ${k.down ? 0.6 : 0.12})`;
+                c.beginPath();
+                c.roundRect(3, 3, W - 6, H - 6, 10);
+                c.fill();
+                c.shadowColor = `rgba(${col}, 1)`;
+                c.shadowBlur = 6;
+                c.strokeStyle = `rgba(${col}, 0.95)`;
+                c.lineWidth = 3;
+                c.stroke();
+                c.fillStyle = k.down ? '#eaffff' : `rgba(${col}, 1)`;
+                c.textAlign = 'center';
+                c.font = word ? '600 26px system-ui, sans-serif' : '700 36px system-ui, sans-serif';
+                c.fillText(k.key, W / 2, word ? 41 : 45);
+              });
+              xrQuad(gl, P, mul4(eyeFromRef, [...Pd.x, 0, ...Pd.y, 0, ...Pd.z, 0, ...onFace(k.lx, k.ly, k.down ? 0.001 : 0.004), 1]), tk, (k.w * DASH_KB_PITCH) / 2 - 0.002, DASH_KB_PITCH / 2 - 0.002);
+            }
+          }
+        }
+      }
+      if (T?.phase === 'keys') {
+        for (const k of typeKeysAt(T)) {
+          const word = TYPE_WORD[k.key];
+          const hot = T.hover === k.key;
+          const tex = xrPanelTex(gl, `key-${k.key}-${hot ? 1 : 0}`, Math.round(96 * k.w), 96, `${k.key}|${hot}`, (c, W, H) => {
+            c.fillStyle = hot ? 'rgba(47, 184, 192, 0.95)' : k.key === 'esc' || k.key === 'exit' ? 'rgba(120, 30, 12, 0.9)' : word ? 'rgba(70, 66, 52, 0.92)' : 'rgba(22, 24, 20, 0.88)';
+            c.beginPath();
+            c.roundRect(4, 4, W - 8, H - 8, 16);
+            c.fill();
+            c.fillStyle = hot ? '#04181a' : '#f2eee0';
+            c.font = word ? '700 26px system-ui, sans-serif' : '700 56px system-ui, sans-serif';
+            c.textAlign = 'center';
+            c.fillText(word ?? k.key, W / 2, word ? 58 : 68);
+          });
+          xrQuad(gl, P, mul4(eyeFromRef, [...k.x, 0, ...k.y, 0, ...k.z, 0, ...k.at, 1]), tex, (k.w * TYPE_PITCH) / 2 - 0.002, TYPE_PITCH / 2 - 0.002);
+        }
+        // the words so far, over the keyboard
+        const kk = typeKeysAt(T);
+        const f0 = { ...kk[0], at: v3.add(T.c, v3.add(v3.mul(kk[0].y, TYPE_PITCH * 3.6), [0, 0.02, 0])), x: kk[0].x };
+        f0.x = kk[0].x;
+        const at = f0.at;
+        const tex = xrPanelTex(gl, 'typed', 768, 96, T.text, (c, W, H) => {
+          c.fillStyle = 'rgba(14, 15, 12, 0.85)';
+          c.beginPath();
+          c.roundRect(2, 2, W - 4, H - 4, 18);
+          c.fill();
+          c.fillStyle = '#ffe2a8';
+          c.font = '600 44px ui-monospace, monospace';
+          c.textAlign = 'center';
+          c.fillText(`${T.text.replace(/\n/g, ' ⏎ ').slice(-26)}▌`, W / 2, 62);
+        });
+        xrQuad(gl, P, mul4(eyeFromRef, [...f0.x, 0, ...f0.y, 0, ...f0.z, 0, ...at, 1]), tex, 0.16, 0.02);
+      }
+      for (const side of ['left', 'right'])
+        for (const ic of ws.st[side].icons) {
+          if (ic.fn.kind === 'material' && space()) {
+            // (in a star map the material cubes cannot be real meshes: a flat swatch of the colour instead, glass see-through)
+            const mt = materials[ic.fn.data];
+            const tex = mt && xrPanelTex(gl, `swatch-${mt.name}-${mt.color}`, 64, 64, `${mt.color}|${mt.alpha}`, (c, W, H) => {
+              c.globalAlpha = Math.max(0.35, mt.alpha ?? 1);
+              c.fillStyle = mt.color;
+              c.beginPath();
+              c.roundRect(6, 6, W - 12, H - 12, 10);
+              c.fill();
+              c.globalAlpha = 1;
+              c.strokeStyle = mt.metal ? '#fff6d8' : 'rgba(242, 238, 224, 0.6)';
+              c.lineWidth = 3;
+              c.stroke();
+            });
+            if (tex) xrQuad(gl, P, mul4(eyeFromRef, icFrame(ic)), tex, (ic.size * (ic.big ? 0.6 : 0.45)), (ic.size * (ic.big ? 0.6 : 0.45)));
+          } else if (ic.fn.kind !== 'material') {
+            const hold = ic.big && ic.fn.kind === 'exit' ? ws.exitHold : ic.big && (ic.fn.kind === 'rec' || ic.fn.kind === 'debug') ? ws.recHold : 0;
+            const tex = xrPanelTex(gl, `icon-${ic.fn.kind}-${hold ? Math.round(hold * 10) : 0}-${ic.fn.kind === 'rec' && vrTape.recording ? 1 : 0}`, 128, 128, `${ic.fn.kind}|${Math.round(hold * 10)}|${ic.fn.kind === 'rec' && vrTape.recording}`, (c, W, H) => {
+              c.fillStyle = 'rgba(20, 22, 18, 0.82)';
+              c.beginPath();
+              c.roundRect(4, 4, W - 8, H - 8, 22);
+              c.fill();
+              if (hold) {
+                c.fillStyle = 'rgba(241, 72, 28, 0.55)';
+                c.fillRect(4, H - 4 - (H - 8) * hold, W - 8, (H - 8) * hold);
+              }
+              tshIconPaint(ic.fn.kind, c, W, H);
+            });
+            xrQuad(gl, P, mul4(eyeFromRef, icFrame(ic)), tex, ic.size / 2, ic.size / 2);
+          }
+          if (ic.big) {
+            // the chosen function's name under its big icon (and the last thing that happened)
+            const note = ((ic.fn.kind === 'move' || ic.fn.kind === 'fly') && ws.moving) || (ws.note && now - (ws.noteAt ?? 0) < 3000 ? ws.note : '') || (ic.fn.kind === 'ship' && ws.shipNote) || '';
+            const label = { exit: 'exit VR · hold a fist', cube: 'cube · open the fist', grab: 'grab · fist or pinch', build: 'walls · right aims, left pinches', erase: 'erase · right aims, left pinches', type: ws.type?.phase === 'keys' ? 'type · touch the keys' : 'type · right aims, left pinches', move: 'move · fist circles, upright hand turns', fly: 'fly · circles, turns, fist up / down', block: 'block · hands together, pull apart', saw: 'saw · a fist through it', debug: 'debug · hold a fist: report', ship: 'ship · L fist steers, R fist thrust', rec: vrTape.recording ? `● rec ${vrTape.clock()} · hold a fist: stop` : 'record · hold a fist' }[ic.fn.kind] ?? `${ic.fn.label} · poke a block`;
+            const tex = xrPanelTex(gl, `label-${side}`, 640, 96, `${label}|${note}`, (c, W, H) => {
+              c.fillStyle = 'rgba(14, 15, 12, 0.78)';
+              c.beginPath();
+              c.roundRect(2, 2, W - 4, H - 4, 18);
+              c.fill();
+              c.fillStyle = '#f2eee0';
+              c.font = '600 34px system-ui, sans-serif';
+              c.textAlign = 'center';
+              c.fillText(label, W / 2, 40);
+              c.fillStyle = '#9fe6d8';
+              c.font = '500 26px system-ui, sans-serif';
+              c.fillText(note.slice(0, 40), W / 2, 78);
+            });
+            const at = v3.add(ic.at, v3.mul(ic.y, ic.size * 0.8)); // (above it: below would hide the icons on the hand)
+            xrQuad(gl, P, mul4(eyeFromRef, icFrame({ ...ic, at })), tex, 0.0625, 0.0094);
+          }
+        }
+    };
+    // the same controls outside VR: the Gamepad API (the Quest's controllers when its browser hands them over, or any standard
+    // gamepad: its sticks and buttons take the places of the Touch ones: LT / LB / L3 / X / Y on the left, RT / RB / R3 / A / B on
+    // the right). X does nothing here (there is no VR to leave). Polled every frame while a pad is connected.
+    let padTimer = 0, padLast = 0;
+    const padsNow = () => {
+      const out = [];
+      for (const g of navigator.getGamepads?.() ?? []) {
+        if (!g || !g.connected) continue;
+        const b = (i) => Boolean(g.buttons[i]?.pressed);
+        // (an XR controller handed over outside a session, e.g. by an emulator extension, is left alone: it belongs to VR)
+        if (g.mapping === 'xr-standard' || g.hand) continue;
+        if (g.mapping !== 'standard' || g.axes.length < 4) continue;
+        {
+          out.push({ hand: 'left', axes: [0, 0, g.axes[0] ?? 0, g.axes[1] ?? 0], buttons: [b(6), b(4), false, b(10), b(2), b(3)] });
+          out.push({ hand: 'right', axes: [0, 0, g.axes[2] ?? 0, g.axes[3] ?? 0], buttons: [b(7), b(5), false, b(11), b(0), b(1)] });
+        }
+      }
+      return out;
+    };
+    let padWoke = false; // (nothing happens until a stick or a button is really used: a pad that only says hello does nothing)
+    const padLoop = (now) => {
+      padTimer = 0;
+      let pads;
+      try {
+        pads = padsNow();
+      } catch (err) {
+        return void console.warn('[pad] getGamepads failed:', err?.message ?? err);
+      }
+      if (!pads.length) return;
+      padTimer = requestAnimationFrame(padLoop);
+      if (xrState.session) return void (padLast = now); // (in VR the session's frame reads them)
+      const dt = padLast ? Math.min(0.1, (now - padLast) / 1000) : 0;
+      padLast = now;
+      const active = pads.some((p) => p.axes.some((v) => Math.abs(v) > XR_STEP_AT) || p.buttons.some(Boolean));
+      if (!padWoke && !active) return;
+      padWoke = true;
+      try {
+        xrFly(pads, dt, now);
+      } catch (err) {
+        console.warn('[pad]', err?.message ?? err);
+      }
+      if (active) redraw();
+    };
+    window.addEventListener('gamepadconnected', (e) => {
+      if (e.gamepad?.mapping !== 'standard') return; // (XR controllers and unknown layouts: only in VR)
+      sceneNote(`controller: ${e.gamepad.id} · sticks: A / D and nod (left), W / S and roll (right)`);
+      if (!padTimer) padTimer = requestAnimationFrame(padLoop);
+    });
+    // the rig: the headset's space hangs on the eye of the scene: scene point = origin + right·x + up·y − forward·z. In space it
+    // turns with the whole ship (heading, nod and roll: the cockpit turns, the stars stay); on the ground and in the car with the
+    // heading only (the horizon stays level)
+    // ---- Panels and lines in the headset (metres, the reference space). A panel is a 2D canvas drawn as a textured quad; its
+    // texture is uploaded only when its text changes. The flight readout hangs with the head, a little below the middle of the
+    // view (1.1 m ahead, 0.34 m down, tilted up to the eye): the speed (ly/s and the multiple of c), the speed levels, ORBIT /
+    // GRAVITY, the target, FROZEN, the stick. The hand panel sits on the right hand, over the pointing line: what the hand points
+    // at (or else the target), its kind and its distance. The pointing line itself and the stick are GL lines.
+    let xrUiGl = null;
+    const xrUi = (gl) => {
+      if (xrUiGl) return xrUiGl;
+      const sh = (type, src) => { const x = gl.createShader(type); gl.shaderSource(x, src); gl.compileShader(x); if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) xrLog(`ui shader: ${gl.getShaderInfoLog(x)}`, true); return x; };
+      const prog = (vs, fs) => {
+        const p = gl.createProgram();
+        gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
+        gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+        gl.linkProgram(p);
+        if (!gl.getProgramParameter(p, gl.LINK_STATUS)) xrLog(`ui program: ${gl.getProgramInfoLog(p)}`, true);
+        return p;
+      };
+      const quad = prog('#version 300 es\nin vec2 aXY; uniform mat4 uP, uM; uniform vec2 uHalf; out vec2 vUv; void main() { vUv = vec2(aXY.x * 0.5 + 0.5, 0.5 - aXY.y * 0.5); gl_Position = uP * uM * vec4(aXY * uHalf, 0.0, 1.0); }',
+        '#version 300 es\nprecision mediump float; in vec2 vUv; uniform sampler2D uT; out vec4 o; void main() { o = texture(uT, vUv); }');
+      const line = prog('#version 300 es\nin vec3 aPos; in vec4 aCol; uniform mat4 uP, uV; out vec4 vCol; void main() { vCol = aCol; gl_Position = uP * uV * vec4(aPos, 1.0); }',
+        '#version 300 es\nprecision mediump float; in vec4 vCol; out vec4 o; void main() { o = vec4(vCol.rgb * vCol.a, vCol.a); }');
+      const qVao = gl.createVertexArray();
+      gl.bindVertexArray(qVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1]), gl.STATIC_DRAW);
+      const a = gl.getAttribLocation(quad, 'aXY');
+      gl.enableVertexAttribArray(a);
+      gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 8, 0);
+      const lVao = gl.createVertexArray(), lBuf = gl.createBuffer();
+      gl.bindVertexArray(lVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, lBuf);
+      const ap = gl.getAttribLocation(line, 'aPos'), ac = gl.getAttribLocation(line, 'aCol');
+      gl.enableVertexAttribArray(ap);
+      gl.vertexAttribPointer(ap, 3, gl.FLOAT, false, 28, 0);
+      gl.enableVertexAttribArray(ac);
+      gl.vertexAttribPointer(ac, 4, gl.FLOAT, false, 28, 12);
+      gl.bindVertexArray(null);
+      const U = (p, names) => Object.fromEntries(names.map((n) => [n, gl.getUniformLocation(p, n)]));
+      xrLog('panels in the headset: ready');
+      return (xrUiGl = { quad, line, qVao, lVao, lBuf, Q: U(quad, ['uP', 'uM', 'uHalf', 'uT']), Ln: U(line, ['uP', 'uV']), panels: {} });
+    };
+    // a panel's texture: draw(ctx, w, h) paints it; `key` says when it has to be painted again
+    const xrPanelTex = (gl, id, w, h, key, draw) => {
+      const xg = xrUi(gl);
+      let p = xg.panels[id];
+      if (!p) {
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        p = xg.panels[id] = { tex, canvas, key: null };
+      }
+      if (p.key !== key) {
+        p.key = key;
+        const c = p.canvas.getContext('2d');
+        c.clearRect(0, 0, w, h);
+        draw(c, w, h);
+        gl.bindTexture(gl.TEXTURE_2D, p.tex);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, p.canvas);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      }
+      return p.tex;
+    };
+    const xrOverlayState = (gl, on) => {
+      if (on) {
+        gl.disable(gl.DEPTH_TEST);
+        gl.disable(gl.CULL_FACE);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      } else {
+        gl.bindVertexArray(null);
+        gl.disable(gl.BLEND);
+        gl.enable(gl.DEPTH_TEST);
+      }
+    };
+    // a quad of half size [hw, hh] metres, placed by M (eye from the quad's own frame)
+    const xrQuad = (gl, P, M, tex, hw, hh) => {
+      const xg = xrUi(gl);
+      xrOverlayState(gl, true);
+      gl.useProgram(xg.quad);
+      gl.uniformMatrix4fv(xg.Q.uP, false, P);
+      gl.uniformMatrix4fv(xg.Q.uM, false, M);
+      gl.uniform2f(xg.Q.uHalf, hw, hh);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.uniform1i(xg.Q.uT, 0);
+      gl.bindVertexArray(xg.qVao);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      xrOverlayState(gl, false);
+    };
+    // lines: [x, y, z, r, g, b, a] per point, two points a line, in the reference space (V: the eye's view matrix)
+    const xrLines = (gl, P, V, pts) => {
+      if (!pts.length) return;
+      const xg = xrUi(gl);
+      xrOverlayState(gl, true);
+      gl.useProgram(xg.line);
+      gl.uniformMatrix4fv(xg.Ln.uP, false, P);
+      gl.uniformMatrix4fv(xg.Ln.uV, false, V);
+      gl.bindVertexArray(xg.lVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, xg.lBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pts), gl.DYNAMIC_DRAW);
+      gl.drawArrays(gl.LINES, 0, pts.length / 7);
+      xrOverlayState(gl, false);
+    };
+    const xrLevel = (v) => (Number.isInteger(v) ? `${v > 0 ? '+' : ''}${v}` : `${v > 0 ? '+' : ''}${v.toFixed(2)}`);
+    const xrHudText = () => {
+      const lines = Array.from(flightEl.children, (c) => c.textContent.trim()).filter(Boolean);
+      const t = lockedObject();
+      const st = xrState.hands?.stick;
+      return {
+        speed: lines[0] ?? '',
+        rest: lines.slice(1).filter((x) => !/^v⃗/.test(x)),
+        levels: `speed ${xrLevel(level.f)}   side ${xrLevel(level.r)}   up ${xrLevel(level.u)}`,
+        target: t ? `◎ ${t.name ?? t.id}` : '',
+        stick: st ? `stick ${['nod', 'side', 'lift', 'twist'].map((k) => `${k[0]}${Math.round(st[k] * 9)}`).join(' ')}` : '',
+        frozen: ui.view.frozen,
+      };
+    };
+    const xrHudDraw = (gl, P, eyeFromHead) => {
+      const d = xrHudText();
+      const tex = xrPanelTex(gl, 'hud', 1024, 288, JSON.stringify(d), (c, W, H) => {
+        c.fillStyle = 'rgba(6, 10, 22, 0.62)';
+        c.beginPath();
+        c.roundRect(4, 4, W - 8, H - 8, 28);
+        c.fill();
+        c.strokeStyle = d.frozen ? 'rgba(120, 220, 255, 0.9)' : 'rgba(255, 214, 140, 0.55)';
+        c.lineWidth = 4;
+        c.stroke();
+        c.fillStyle = '#ffe2a8';
+        c.font = '700 84px system-ui, sans-serif';
+        c.fillText(d.speed || '0', 36, 104);
+        c.font = '500 46px system-ui, sans-serif';
+        c.fillStyle = '#cfd8ea';
+        c.fillText(d.levels, 36, 172);
+        if (d.stick) {
+          c.textAlign = 'right';
+          c.fillStyle = '#ffb59a';
+          c.font = '500 38px system-ui, sans-serif';
+          c.fillText(d.stick, W - 36, 104);
+          c.textAlign = 'left';
+          c.font = '500 46px system-ui, sans-serif';
+        }
+        c.fillStyle = '#9fe6d8';
+        const right = [d.frozen ? 'FROZEN' : '', ...d.rest].filter(Boolean).join(' · ');
+        c.fillText(`${d.target}${d.target && right ? '   ' : ''}${right}`.slice(0, 48), 36, 242);
+      });
+      // in head space: 1.1 m ahead, 0.34 m down, tilted up by 17° so it faces the eye
+      const a = 0.3, ca = Math.cos(a), sa = Math.sin(a);
+      xrQuad(gl, P, mul4(eyeFromHead, [1, 0, 0, 0, 0, ca, sa, 0, 0, -sa, ca, 0, 0, -0.34, -1.1, 1]), tex, 0.36, 0.1013);
+    };
+    // the frame meter: frames a second (from the real frame interval), the JavaScript's share of a frame and the frame time, refreshed
+    // twice a second; a small panel in head space, always in view (above the flight readout)
+    const xrFpsDraw = (gl, P, eyeFromHead) => {
+      const pf = xrState.perf;
+      if (!pf?.interval) return;
+      const now = performance.now();
+      if (!xrState.fpsShow || now - xrState.fpsShow.t > 500) xrState.fpsShow = { t: now, fps: Math.round(1000 / pf.interval), js: pf.frame, iv: pf.interval };
+      const F = xrState.fpsShow;
+      const col = F.fps >= 68 ? '#8cffaa' : F.fps >= 45 ? '#ffe28a' : '#ff8a6a';
+      const tex = xrPanelTex(gl, 'fps', 512, 96, `${F.fps}|${F.js.toFixed(1)}|${F.iv.toFixed(1)}`, (c, W, H) => {
+        c.clearRect(0, 0, W, H);
+        c.fillStyle = 'rgba(6, 10, 22, 0.55)';
+        c.beginPath();
+        c.roundRect(3, 3, W - 6, H - 6, 18);
+        c.fill();
+        c.fillStyle = col;
+        c.font = '700 54px system-ui, sans-serif';
+        c.fillText(`${F.fps} fps`, 22, 66);
+        c.fillStyle = '#cfd8ea';
+        c.font = '500 28px system-ui, sans-serif';
+        c.fillText(`js ${F.js.toFixed(1)} ms · frame ${F.iv.toFixed(1)} ms`, 200, 60);
+      });
+      const a = 0.2, ca = Math.cos(a), sa = Math.sin(a);
+      xrQuad(gl, P, mul4(eyeFromHead, [1, 0, 0, 0, 0, ca, sa, 0, 0, -sa, ca, 0, 0, -0.205, -1.1, 1]), tex, 0.14, 0.026);
+    };
+    // the right hand: the pointing line, the hand panel; the left: the stick while it is held
+    const xrHandsDraw = (gl, P, V, eyeFromRef) => {
+      const h = xrState.hands;
+      if (!h) return;
+      const lines = [];
+      const ray = h.ray;
+      if (ray) {
+        const o = [ray[12], ray[13], ray[14]], d = [-ray[8], -ray[9], -ray[10]];
+        const hit = Boolean(h.pointed);
+        const len = 6;
+        lines.push(...o, 0.35, 0.95, 0.85, hit ? 0.9 : 0.45, ...o.map((x, i) => x + d[i] * len), 0.35, 0.95, 0.85, 0);
+      }
+      const g = h.grab?.m;
+      if (g && h.stick) {
+        // the stick: from the fist at the grip (its middle) up 12 cm, dim; and the same from the fist now, bright
+        const base = [g[12], g[13] - 0.05, g[14]];
+        lines.push(...base, 1, 0.7, 0.45, 0.35, base[0], base[1] + 0.14, base[2], 1, 0.7, 0.45, 0.35);
+        const st = h.stick;
+        const tip = [base[0] + st.side * 0.07, base[1] + 0.14 + st.lift * 0.05, base[2] - st.nod * 0.07];
+        lines.push(...base, 1, 0.55, 0.3, 0.95, ...tip, 1, 0.55, 0.3, 0.95);
+      }
+      xrLines(gl, P, V, lines);
+      // the hand panel: what is pointed at, or the target
+      if (!ray) return;
+      const pick = h.pointed?.obj ?? lockedObject();
+      if (!pick) return;
+      const gap = h.pointed ? h.pointed.gap : (() => {
+        const b = ballOf(pick);
+        return Math.max(0, Math.hypot(...vsub(b.center, eyeNow())) - b.radius);
+      })();
+      const name = pick.name ?? pick.id, kind = categoryOf(pick) || (pick.figure ? 'figure' : 'object');
+      const dist = space() ? lyText(gap) : `${gap.toFixed(2)} m`;
+      const isTarget = pick.id === locked;
+      const tex = xrPanelTex(gl, 'hand', 640, 220, `${name}|${kind}|${dist}|${isTarget}|${Boolean(h.pointed)}`, (c, W, H) => {
+        c.fillStyle = 'rgba(4, 16, 18, 0.78)';
+        c.beginPath();
+        c.roundRect(3, 3, W - 6, H - 6, 22);
+        c.fill();
+        c.strokeStyle = isTarget ? 'rgba(57, 255, 20, 0.85)' : h.pointed ? 'rgba(90, 240, 220, 0.8)' : 'rgba(150, 160, 170, 0.6)';
+        c.lineWidth = 4;
+        c.stroke();
+        c.fillStyle = '#e8fffb';
+        c.font = '700 58px system-ui, sans-serif';
+        c.fillText(`${isTarget ? '◎ ' : ''}${name}`.slice(0, 20), 26, 72);
+        c.fillStyle = '#9fe6d8';
+        c.font = '500 38px system-ui, sans-serif';
+        c.fillText(kind.slice(0, 30), 26, 128);
+        c.fillStyle = '#ffe2a8';
+        c.font = '600 46px system-ui, sans-serif';
+        c.fillText(dist, 26, 190);
+      });
+      // over the hand: 6 cm up and 4 cm back from the pointing origin, tilted 40° up toward the eye
+      const a = -0.7, ca = Math.cos(a), sa = Math.sin(a);
+      const local = [1, 0, 0, 0, 0, ca, sa, 0, 0, -sa, ca, 0, 0, 0.07, 0.02, 1];
+      xrQuad(gl, P, mul4(eyeFromRef, mul4(ray, local)), tex, 0.09, 0.031);
+    };
+    const xrRig = () => {
+      const flat = (h) => ({ forward: [Math.sin(h), 0, -Math.cos(h)], right: [Math.cos(h), 0, Math.sin(h)], up: [0, 1, 0] });
+      // scale: scene units per metre of the headset's space (the head's moves and the eyes' distance are metres). A star map is
+      // in light years: true scale there (a step of the head or the 6 cm between the eyes are nothing against a light year), so
+      // the sky stays at infinity in both eyes; elsewhere the scene is in metres
+      if (drive() && car) return { origin: [car.p[0], car.p[1] + CAR_EYE, car.p[2]], ...flat(car.heading), scale: 1 };
+      // (on the ground the room's floor is the scene's floor, y = 0, under the eye: you stand in the scene at your own height)
+      if (!space()) {
+        // walked or turned with the hands (the workshop's move function): where that left you
+        if (xrState.walk) return { origin: [...xrState.walk.origin], forward: [...xrState.walk.forward], right: [...xrState.walk.right], up: [0, 1, 0], scale: 1 };
+        // a workbench (the VR workshop) puts you at it: its front edge 25 cm ahead of where you stand, facing it
+        const bench = allObjects().find((o) => o.name === 'bench top');
+        if (bench) {
+          const b = bounds(bench.mesh);
+          let hiZ = -Infinity;
+          for (const q of bench.mesh.positions) hiZ = Math.max(hiZ, q[2]);
+          return { origin: [b.center[0], 0, hiZ + 0.25], ...flat(0), scale: 1 };
+        }
+        const e = eyeNow();
+        return { origin: [e[0], 0, e[2]], ...flat(yaw), scale: 1 };
+      }
+      const B = shipBasis();
+      // (the cabin turned with the move function: the room's −z is no longer the ship's nose, so the universe turns as much)
+      const a = cabinOn() ? cabinTurn() : 0;
+      if (a) {
+        const c = Math.cos(a), sn = Math.sin(a);
+        const F = B.forward.map((v, i) => v * c + B.right[i] * sn), R = B.right.map((v, i) => v * c - B.forward[i] * sn);
+        return { origin: eyeNow(), ...B, forward: F, right: R, scale: 1 / (LY_KM * 1000) };
+      }
+      return { origin: eyeNow(), ...B, scale: 1 / (LY_KM * 1000) };
+    };
+    // Some IWER versions report a full-width left viewport and a zero-width
+    // right viewport. Validate the entire stereo pair; use the XR-provided
+    // rectangles unchanged on compliant runtimes (including a real Quest).
+    const xrEyeViewports = (layer, views) => {
+      const raw = views.map((v) => layer.getViewport(v));
+      const W = layer.framebufferWidth, H = layer.framebufferHeight;
+      const valid = (p) => p && [p.x, p.y, p.width, p.height].every(Number.isFinite)
+        && p.width > 0 && p.height > 0 && p.x >= 0 && p.y >= 0
+        && p.x + p.width <= W && p.y + p.height <= H;
+      const overlap = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width
+        && a.y < b.y + b.height && b.y < a.y + a.height;
+      if (raw.every(valid) && (raw.length !== 2 || !overlap(raw[0], raw[1]))) return raw;
+      if (views.length === 2 && W >= 2 && H >= 1) {
+        if (!xrState.viewportWarned) {
+          xrState.viewportWarned = true;
+          xrLog(`invalid XR stereo viewports (${raw.map((p, i) => `${views[i].eye}:${p ? [p.x, p.y, p.width, p.height].join(',') : 'null'}`).join(' / ')}) for ${W}×${H}; using equal-width fallback`, true);
+        }
+        const half = Math.floor(W / 2);
+        return [{ x: 0, y: 0, width: half, height: H }, { x: half, y: 0, width: W - half, height: H }];
+      }
+      return raw.map((p) => valid(p) ? p : null);
+    };
+    const xrFrameBody = (t, frame) => {
+      const session = frame.session;
+      if (session !== xrState.session) return; // (a frame still on its way after the end)
+      session.requestAnimationFrame(xrFrame);
+      // A bare XR test must never depend on the heavyweight scene update.
+      // This isolates session/layer/framebuffer/eye rendering from the editor entirely.
+      if (XR_TEST === '1') {
+        const xPressed = [...session.inputSources].some((src) => src.handedness === 'left' && Boolean(src.gamepad?.buttons?.[4]?.pressed));
+        if (xPressed && !xrState.testXPressed) {
+          xrLog('isolated XR test: left X pressed; ending session');
+          session.end();
+          return;
+        }
+        xrState.testXPressed = xPressed;
+        const pose = frame.getViewerPose(xrState.space);
+        const layer = session.renderState.baseLayer;
+        const gl = gpu?.context;
+        const n = ++xrState.frames;
+        if (n === 1) xrLog(`isolated frame: pose=${Boolean(pose)} layer=${Boolean(layer)} gl=${Boolean(gl)}`);
+        if (pose && layer && gl) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+          gl.disable(gl.SCISSOR_TEST);
+          gl.clearColor(0.05, 0.05, 0.08, 1);
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+          const viewports = xrEyeViewports(layer, pose.views);
+          pose.views.forEach((v, i) => {
+            const vp = viewports[i];
+            if (vp) xrTestDraw(gl, v, vp, t / 1000);
+          });
+          if (n <= 3) xrGlErrors(gl, `isolated frame ${n}`);
+        }
+        return;
+      }
+      // Count the frame before scene work: a failure in drawFrame must not
+      // produce an endless "first native XR frame" spam that evicts the error.
+      const frameNo = ++xrState.frames;
+      const T0 = performance.now(), mark = {};
+      xrState.phase = 'controllers';
+      if (frameNo === 1) xrLog('first native XR frame reached; updating scene');
+      const now = performance.now();
+      const dt = xrState.last ? Math.min(0.1, (now - xrState.last) / 1000) : 0;
+      xrState.last = now;
+      // the controllers: the stick to the car, the buttons to the note and a flash
+      const pads = xrPads(session, frame);
+      xrDrive(pads, dt, now);
+      try {
+        xrFly(pads, dt, now);
+      } catch (err) {
+        xrLog(`controllers: ${err?.message ?? err}`, true);
+      }
+      if (session !== xrState.session) return; // (X left VR)
+      try {
+        const hands = readHands(session, frame, xrState.space), head = frame.getViewerPose(xrState.space)?.transform.matrix ?? null;
+        // the pilot's place: where the eyes are when a flight in space begins (the ship's helm and the dashboard are put there)
+        if (!space() || frameNo === 1) (xrState.pilot && xrDashRelease(xrState.ws), (xrState.pilot = null), (xrState.cabin = null));
+        if (space() && !xrState.pilot && head) xrState.pilot = [head[12], head[13], head[14]];
+        vrTape.frame(hands, head, now); // (recorded / sent to the live link: exactly what the workshop gets)
+        mark.pre = performance.now();
+        xrWorkshop(hands, head, now);
+        mark.workshop = performance.now();
+      } catch (err) {
+        xrLog(`workshop: ${err?.message ?? err}`, true);
+      }
+      if (session !== xrState.session) return; // (EXIT VR on the workshop panel)
+      // (only the real buttons 0..5: the Quest's thumb rest, button 6, reads 'pressed' all the time a thumb lies on it; the old
+      // green sky flash on a press is gone: with the thumb rest it turned the whole sky green)
+      const pressed = pads.map((p) => p.buttons.slice(0, 6).map((b, i) => (b ? `${p.hand[0] ?? '?'}${i}` : '')).filter(Boolean).join(' ')).filter(Boolean).join(' ');
+      if (pressed !== xrState.pressed) {
+        xrState.pressed = pressed;
+        if (pressed) xrLog(`pressed ${pressed}`);
+      }
+      xrSay(xrState.mono ? 'in EM' : 'in VR');
+      xrNote?.classList.toggle('press', Boolean(pressed));
+      // one frame of the program (it also renders the desktop picture and leaves xrArgs)
+      queued = false;
+      xrState.phase = 'drawFrame';
+      const D0 = performance.now();
+      drawFrame();
+      mark.drawFrame = performance.now() - D0;
+      xrState.phase = 'viewerPose';
+      const pose = frame.getViewerPose(xrState.space);
+      const layer = session.renderState.baseLayer;
+      const n = frameNo;
+      const gl = gpu?.context;
+      if (!pose || !layer || !gl || (!xrArgs && XR_TEST !== '1')) {
+        const why = !pose ? 'no viewer pose' : !layer ? 'no base layer' : !gl ? 'no WebGL2 context' : 'no picture to draw yet (xrArgs: the view is not the WebGL2 view, or the frame did not render)';
+        if (n <= 5 || n % 300 === 0) xrLog(`frame ${n}: nothing drawn: ${why}`, true);
+        if (pose && layer && gl) {
+          // (at least a colour, so the headset is not black: dark red = the 3Draft picture is missing)
+          gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+          gl.disable(gl.SCISSOR_TEST);
+          gl.clearColor(0.3, 0.05, 0.05, 1);
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        }
+        return;
+      }
+      const viewports = xrEyeViewports(layer, pose.views);
+      if (n <= 3) xrLog(`frame ${n}: ${pose.views.length} views · framebuffer ${layer.framebufferWidth}×${layer.framebufferHeight} · ${pose.views.map((v, i) => { const vp = viewports[i]; return `${v.eye} ${vp ? `${vp.x},${vp.y} ${vp.width}×${vp.height}` : 'no viewport'}`; }).join(' · ')}${XR_TEST ? ` · test ${XR_TEST}` : ''}`);
+      xrState.phase = 'xrRig and eye transforms';
+      const { origin: worldOrigin, forward: F, right: Rt, up: U, scale: S } = xrRig();
+      const origin = xrArgs.origin ? vsub(worldOrigin, xrArgs.origin) : worldOrigin; // (the floating origin)
+      const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      // scene -> headset: rows right, up, −forward; column-major
+      const toHead = [Rt[0], U[0], -F[0], 0, Rt[1], U[1], -F[1], 0, Rt[2], U[2], -F[2], 0, -dot3(Rt, origin), -dot3(U, origin), dot3(F, origin), 1];
+      const toScene = (p) => [0, 1, 2].map((i) => origin[i] + (Rt[i] * p.x + U[i] * p.y - F[i] * p.z) * S);
+      // an eye's view matrix in scene units: the headset's (metres: its translation is the head's place and the eye's offset)
+      // with the translation scaled to the scene, after the rig (toHead, in scene units)
+      const eyeView = (inv) => {
+        const m = Float32Array.from(inv);
+        if (S !== 1) ((m[12] *= S), (m[13] *= S), (m[14] *= S));
+        return mul4(m, toHead);
+      };
+      // The XR device gives an OpenGL projection in metres, but the 3Draft shader
+      // expects a WebGPU-style 0..1 depth projection. The star scene is in
+      // light-years: convert the clipping distances to scene units as well.
+      const xrProjection = (raw) => {
+        const glP = Float32Array.from(raw);
+        // (the star map's zoom, the dashboard's slider: the sky only)
+        const zoom = space() ? skyZoom() : 1;
+        if (zoom !== 1) for (const i of [0, 4, 8, 1, 5, 9]) glP[i] *= zoom;
+        const near = 0.05 * S;
+        const far = space() ? 1e9 : 1e5;
+        glP[10] = -(far + near) / (far - near);
+        glP[14] = -(2 * far * near) / (far - near);
+        const engineP = Float32Array.from(glP);
+        // OpenGL [-w,+w] -> 3Draft/WebGPU [0,+w].
+        for (const i of [2, 6, 10, 14]) engineP[i] = (glP[i] + glP[i + 1]) * 0.5;
+        return { glP, engineP };
+      };
+      const sky = now < xrState.flashUntil ? [0.08, 0.35, 0.12] : (xrArgs.opts.background ?? [0.02, 0.02, 0.03]);
+      // (the workshop's icon cubes go in with the scene this frame)
+      const extraNow = xrState.ws?.on && xrState.ws.extra ? shiftMesh(xrState.ws.extra, xrArgs.origin) : null;
+      const sceneNow = extraNow ? merge(xrArgs.scene, extraNow) : xrArgs.scene;
+      // (the renderer builds from the parts when there are any: the icon cubes are one more part)
+      const partsNow = extraNow && xrArgs.opts.parts?.length ? [...xrArgs.opts.parts, extraNow] : xrArgs.opts.parts;
+      if (xrState.mono) {
+        const w = layer.framebufferWidth, h = layer.framebufferHeight;
+        const { glP: P, engineP } = xrProjection(pose.views[0].projectionMatrix);
+        P[0] = P[5] / (w / h);
+        P[8] = 0;
+        P[9] = 0;
+        engineP[0] = P[0];
+        engineP[5] = P[5];
+        engineP[8] = 0;
+        engineP[9] = 0;
+        const eye = toScene(pose.transform.position);
+        const Vm = eyeView(pose.transform.inverse.matrix);
+        gpu.render(xrArgs.scene, xrArgs.view, { ...xrArgs.opts, background: sky, xr: { framebuffer: layer.framebuffer, viewport: [0, 0, w, h], projection: engineP, view: Vm, eye } });
+        xrSkyDraw(gl, P, Vm, h, xrArgs.origin);
+        if (!drive()) xrHudDraw(gl, pose.views[0].projectionMatrix, new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]));
+        return;
+      }
+      let shipNow = null, targetNow = [];
+      try {
+        targetNow = xrTargetLines(pose.transform.matrix);
+        shipNow = xrShipMesh(gl);
+      } catch (err) {
+        xrLog(`ship: ${err?.message ?? err}`, true);
+      }
+      const E0 = performance.now();
+      let tMain = 0, tSky = 0, tShip = 0, tUi = 0, tq = 0;
+      const lap = () => {
+        const n2 = performance.now(), d = n2 - tq;
+        tq = n2;
+        return d;
+      };
+      for (const [i, v] of pose.views.entries()) {
+        const vp = viewports[i];
+        if (!vp) continue;
+        tq = performance.now();
+        const eye = toScene(v.transform.position);
+        const Ve = eyeView(v.transform.inverse.matrix);
+        const { glP, engineP } = xrProjection(v.projectionMatrix);
+        xrState.phase = `render ${v.eye} eye`;
+        const dq = XR_DBGQ; // (debugging the headset's picture: ?dbgmain=0 dbgsky=0 dbginst=0 dbgparts=0 dbgplanets=0)
+        gpu.render(dq.get('dbgparts') === '0' ? { positions: [], faces: [] } : sceneNow, xrArgs.view, { ...xrArgs.opts, ...(dq.get('dbgplanets') === '0' ? { planets: undefined } : {}), ...(dq.get('dbginst') === '0' ? { instances: undefined } : {}), ...(dq.get('dbgmain') === '0' ? { planets: undefined, instances: undefined, screens: undefined } : {}), parts: dq.get('dbgparts') === '0' || dq.get('dbgmain') === '0' ? undefined : partsNow, background: sky, xr: { framebuffer: layer.framebuffer, viewport: [vp.x, vp.y, vp.width, vp.height], projection: engineP, view: Ve, eye } });
+        tMain += lap();
+        if (dq.get('dbgsky') !== '0') xrSkyDraw(gl, glP, Ve, vp.height, xrArgs.origin);
+        if (dq.get('dbghole') !== '0') xrHoleDraw(gl, glP, Ve, vp, xrArgs.origin, layer.framebuffer);
+        xrBackdrop(gl, v.projectionMatrix, v.transform.inverse.matrix, [v.transform.position.x, v.transform.position.y, v.transform.position.z]);
+        if (targetNow.length) xrLines(gl, glP, v.transform.inverse.matrix, targetNow); // (with the sky's zoom: it is on the sky)
+        tSky += lap();
+        if (shipNow) xrShipDraw(gl, layer, v, vp, shipNow);
+        tShip += lap();
+        // (the floating readout and the frame meter: only at the helm, the starship function in hand)
+        const hudOn = !drive() && (!xrState.ws?.on || (space() && xrState.ws.shipOn));
+        if (hudOn) xrHudDraw(gl, v.projectionMatrix, mul4(v.transform.inverse.matrix, pose.transform.matrix));
+        if (!drive() && !xrState.ws?.on) xrHandsDraw(gl, v.projectionMatrix, v.transform.inverse.matrix, v.transform.inverse.matrix);
+        xrWorkshopDraw(gl, v.projectionMatrix, v.transform.inverse.matrix, v.transform.inverse.matrix, now);
+        if (hudOn) xrFpsDraw(gl, v.projectionMatrix, mul4(v.transform.inverse.matrix, pose.transform.matrix));
+        tUi += lap();
+        if (XR_TEST === '2') xrTestDraw(gl, v, vp, t / 1000);
+        if (n <= 3) xrGlErrors(gl, `the ${v.eye} eye, frame ${n}`);
+        if (i === 0 && xrState.debugShot) {
+          const shot = xrState.debugShot;
+          xrState.debugShot = null;
+          let png = null;
+          try {
+            png = xrReadEye(gl, layer, vp);
+          } catch (err) {
+            xrLog(`debug: no picture (${err?.message ?? err})`, true);
+          }
+          xrDebugSend({ ...shot, png, eye, view: v, glP, pose, sceneNow, partsNow, shipNow });
+        }
+      }
+      if (n > 3 && n % 120 === 0) xrGlErrors(gl, `frame ${n}`);
+      // where the frame's time went (ms, JavaScript on the main thread; the GPU's own time shows as the gap to the frame interval)
+      {
+        const T1 = performance.now();
+        const sample = { frame: T1 - T0, input: (mark.pre ?? T0) - T0, workshop: (mark.workshop ?? mark.pre ?? T0) - (mark.pre ?? T0), drawFrame: mark.drawFrame ?? 0, eyes: T1 - E0, main: tMain, sky: tSky, ship: tShip, ui: tUi, interval: xrState.lastT ? t - xrState.lastT : 0 };
+        xrState.lastT = t;
+        const P = (xrState.perf ??= {});
+        for (const [k, v] of Object.entries(sample)) P[k] = P[k] === undefined ? v : P[k] + (v - P[k]) * 0.05;
+        if (n % 600 === 0) xrLog(`perf (ms, averages): ${Object.entries(P).map(([k, v]) => `${k} ${v.toFixed(1)}`).join(' · ')}`);
+      }
+    };
+    // ---- The debug report (the right hand's debug function): what the left eye sees (a quarter-size picture of the XR framebuffer, read
+    // right after it is drawn) and the state round it, kept in this browser (localStorage 3draft-xr-debug)
+    const XR_DBGQ = new URLSearchParams(location.search);
+    const xrReadEye = (gl, layer, vp) => {
+      const W = vp.width, H = vp.height, px = new Uint8Array(W * H * 4);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+      gl.readPixels(vp.x, vp.y, W, H, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      const k = 4, w = Math.floor(W / k), h = Math.floor(H / k);
+      const cv = Object.assign(document.createElement('canvas'), { width: w, height: h });
+      const c = cv.getContext('2d'), img = c.createImageData(w, h);
+      for (let y = 0; y < h; y++)
+        for (let x = 0; x < w; x++) {
+          const a = ((H - 1 - y * k) * W + x * k) * 4, b = (y * w + x) * 4; // (WebGL rows go up)
+          img.data[b] = px[a];
+          img.data[b + 1] = px[a + 1];
+          img.data[b + 2] = px[a + 2];
+          img.data[b + 3] = 255;
+        }
+      c.putImageData(img, 0, 0);
+      return cv.toDataURL('image/png');
+    };
+    const xrDebugSend = async (d) => {
+      const r4 = (v) => (Array.isArray(v) || ArrayBuffer.isView(v) ? Array.from(v, (x) => Math.round(x * 1e5) / 1e5) : v);
+      const boxOfMesh = (m) => {
+        const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+        for (const q of m?.positions ?? []) for (let k = 0; k < 3; k++) ((lo[k] = Math.min(lo[k], q[k])), (hi[k] = Math.max(hi[k], q[k])));
+        return { lo: r4(lo), hi: r4(hi) };
+      };
+      const inBox = (b, q, m = 0) => [0, 1, 2].every((k) => q[k] >= b.lo[k] - m && q[k] <= b.hi[k] + m);
+      let report;
+      try {
+        const rig = xrRig();
+        const eye = [...d.eye];
+        // the objects round the eye: the ones whose box holds it, and the biggest ones
+        const objs = allObjects().map((o) => ({ o, b: boxOfMesh(o.mesh) }));
+        const holding = objs.filter(({ b }) => inBox(b, eye, 1e-9)).slice(0, 40).map(({ o, b }) => ({ name: o.name, faces: o.mesh.faces.length, ...b, mats: [...new Set(o.mesh.faces.slice(0, 50).map((f) => f.mat ?? f.color))].slice(0, 6) }));
+        const size = ({ b }) => Math.hypot(b.hi[0] - b.lo[0], b.hi[1] - b.lo[1], b.hi[2] - b.lo[2]);
+        const biggest = objs.filter((x) => Number.isFinite(size(x))).sort((a, b) => size(b) - size(a)).slice(0, 12).map(({ o, b }) => ({ name: o.name, faces: o.mesh.faces.length, ...b }));
+        // the same with the parts the renderer got (they are relative to the floating origin, like the eye here)
+        const partsHolding = (d.partsNow ?? []).map((m, k) => ({ k, b: boxOfMesh(m), m })).filter(({ b }) => inBox(b, eye, 1e-12)).slice(0, 20).map(({ k, b, m }) => ({ part: k, name: allObjects()[k]?.name ?? null, faces: m.faces.length, ...b, mats: [...new Set(m.faces.slice(0, 50).map((f) => f.mat ?? f.color))].slice(0, 6) }));
+        const ship = game?.cabin ? { faces: game.cabin.reduce((n, o) => n + o.mesh.faces.length, 0), objects: game.cabin.length, cabin: xrState.cabin ?? null, gpu: Boolean(xrShip.gpu) } : { gpu: Boolean(xrShip.gpu), mesh: null };
+        const headAt = d.head ? [d.head[12], d.head[13], d.head[14]] : null;
+        report = {
+          format: '3draft-debug', version: 1, at: new Date().toISOString(), engine: displayVersion(version), ua: navigator.userAgent,
+          scene: nameEl.value || null, objects: allObjects().length, space: space(), drive: drive(), vehicle,
+          flight: { yaw: r4(yaw), pitch: r4(pitch), roll: r4(roll), level: { ...level }, locked, orbit: Boolean(orbit), frozen: ui.view.frozen, skyZoom: skyZoom() },
+          game: game ? { title: game.doc.title, mode: game.mode, helm: game.helm, ship: game.doc.ship?.scene, meshFaces: game.mesh?.faces.length } : null,
+          rig: { origin: r4(rig.origin), forward: r4(rig.forward), right: r4(rig.right), up: r4(rig.up), scale: rig.scale },
+          pilot: xrState.pilot, walk: xrState.walk, head: d.head ? r4(d.head) : null, headInShip: null,
+          eyeScene: r4(eye), eyeView: r4(d.view?.transform?.inverse?.matrix), projection: r4(d.view?.projectionMatrix), glP: r4(d.glP),
+          render: { background: xrArgs?.opts?.background ?? null, transparent: xrArgs?.opts?.transparent ?? null, panel: getComputedStyle(document.documentElement).getPropertyValue('--panel').trim(), sceneFaces: d.sceneNow?.faces?.length ?? null, parts: d.partsNow?.length ?? null, opts: Object.keys(xrArgs?.opts ?? {}), sceneBox: d.sceneNow ? boxOfMesh(d.sceneNow) : null },
+          ship, holding, partsHolding, origin: xrArgs?.origin ?? null, biggest,
+          hands: { left: Boolean(d.hands?.left), right: Boolean(d.hands?.right), fn: { left: d.st?.left, right: d.st?.right }, gestures: { left: d.st?.lg && { fist: d.st.lg.fist, pinch: d.st.lg.pinch, aim: d.st.lg.aim }, right: d.st?.rg && { fist: d.st.rg.fist, pinch: d.st.rg.pinch, aim: d.st.rg.aim } } },
+          ws: xrState.ws ? { on: xrState.ws.on, shipOn: xrState.ws.shipOn, note: xrState.ws.note, dash: xrState.ws.dashPose ?? null } : null,
+          frames: xrState.frames, frameErrs: xrState.frameErrs ?? 0, glErrs: xrState.errs ?? 0,
+          perf: xrState.perf ? Object.fromEntries(Object.entries(xrState.perf).map(([k, v]) => [k, +v.toFixed(2)])) : null,
+          lastError: (() => { try { return localStorage.getItem('3draft-xr-error'); } catch { return null; } })(),
+          log: xrState.log.slice(-80),
+          picture: d.png,
+        };
+      } catch (err) {
+        report = { format: '3draft-debug', version: 1, at: new Date().toISOString(), failed: String(err?.stack ?? err), log: xrState.log.slice(-80), picture: d.png };
+      }
+      const name = `debug-${report.at.replace(/[:.]/g, '-')}`;
+      try {
+        localStorage.setItem('3draft-xr-debug', JSON.stringify({ ...report, picture: location.hostname === 'localhost' ? report.picture : null }));
+        xrLog(`debug: kept in this browser (3draft-xr-debug, ${name})`);
+        if (xrState.ws) wsNote(xrState.ws, `debug kept: ${name.slice(6, 25)}`);
+      } catch (err) {
+        xrLog(`debug: not kept (${err.message})`, true);
+      }
+    };
+    const xrFrame = (t, frame) => {
+      try {
+        xrFrameBody(t, frame);
+        xrState.errRun = 0;
+      } catch (err) {
+        const count = xrState.frameErrs = (xrState.frameErrs ?? 0) + 1;
+        // the way out of a frame that keeps failing: first take back the last change of the workshop (a cut that broke the scene),
+        // then, if it still fails, end the VR session, so nobody is left in a magenta headset
+        const run = (xrState.errRun = (xrState.errRun ?? 0) + 1);
+        const le = xrState.lastEdit;
+        if (run === 3 && le) {
+          xrState.lastEdit = null;
+          const W = le.W ?? groundWS;
+          const o = W.all().find((x) => x.id === le.id);
+          if (o) {
+            try {
+              W.change(o, le.mesh);
+              xrLog('xr: frames failed after a change: it is taken back', true);
+              if (xrState.ws) wsNote(xrState.ws, 'that cut broke the view: taken back');
+            } catch {}
+          }
+        }
+        if (run === 90) {
+          xrLog('xr: frames keep failing: VR ends', true);
+          Promise.resolve(xrState.session?.end()).catch(() => {});
+        }
+        const details = `frame ${xrState.frames}, phase ${xrState.phase ?? 'unknown'}: ${err?.name ?? 'Error'}: ${err?.message ?? err}\n${err?.stack ?? ''}`;
+        if (count <= 5) {
+          xrLog(details, true);
+          // Keep this apart from the capped rolling log so the first error survives.
+          try { localStorage.setItem('3draft-xr-error', details); } catch {}
+        }
+        // If the scene or renderer throws, paint magenta to distinguish a render
+        // exception from a session that never produced any XR frames.
+        const gl = gpu?.context, layer = xrState.session?.renderState.baseLayer;
+        if (gl && layer) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+          gl.disable(gl.SCISSOR_TEST);
+          gl.clearColor(0.6, 0.02, 0.22, 1);
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        }
+        // (the next frame is already asked for: it is the first thing a frame does)
+      }
+    };
+    // the workshop's work is kept when VR ends: saved here as the scene "vr workshop" (+ scene list, saved), and the view turns to
+    // the workpiece
+    const saveWorkshop = () => {
+      if (space()) return; // (in a star map nothing of the workshop is kept: the universe is no workpiece)
+      try {
+        const all = readSaved();
+        all['vr workshop'] = sceneFile('vr workshop');
+        localStorage.setItem(SAVED_KEY, JSON.stringify(all));
+        showSaved();
+        xrLog('workshop: saved as "vr workshop"');
+      } catch (err) {
+        xrLog(`workshop: could not save (${err?.message ?? err})`, true);
+      }
+    };
+    const keepWorkshop = () => {
+      const ws = xrState.ws;
+      if (!ws?.used) return;
+      ws.used = false;
+      ws.dirtyAt = 0;
+      saveWorkshop();
+      const o = ws.piece && allObjects().find((x) => x.id === ws.piece);
+      if (o) {
+        locked = o.id;
+        lookAt(o);
+      }
+    };
+    const endedXr = async () => {
+      try {
+        keepWorkshop();
+      } catch {}
+      xrDashRelease(xrState.ws); // (a [ or ] still held on the dashboard)
+      xrState.pilot = null;
+      xrState.cabin = null;
+      xrState.walk = null;
+      try {
+        vrTape.end();
+      } catch {}
+      xrLog(`session ended after ${xrState.frames} frames`);
+      xrState.session = null;
+      xrState.last = 0;
+      xrButtons();
+      xrSay(`${xrState.mono ? 'EM' : 'VR'} ended`);
+      xrNote?.classList.remove('press');
+      if (xrState.prevMode) await setMode(xrState.prevMode === 'svg' ? 'svg' : 'gpu');
+      xrState.prevMode = null;
+      redraw();
+    };
+    const toggleXr = async (mono = false, offered = null) => {
+      if (xrState.session) {
+        if (offered) return offered.end();
+        if (xrState.mono === mono) return xrState.session.end();
+        xrState.mono = mono; // VR <-> EM in the running session
+        return xrButtons();
+      }
+      xrState.mono = mono;
+      const xr = navigator.xr;
+      xrState.log = [];
+      xrState.frames = 0;
+      xrState.errs = 0;
+      xrState.frameErrs = 0;
+      xrState.phase = 'session setup';
+      try { localStorage.removeItem('3draft-xr-error'); } catch {}
+      xrState.testXPressed = false;
+      xrLog(`start ${mono ? 'EM' : 'VR'} · ${navigator.userAgent}${XR_TEST ? ` · xrtest ${XR_TEST}` : ''}`);
+      if (!xr) return (xrLog('navigator.xr is missing', true), xrSay('no WebXR here (on a Mac: the Immersive Web Emulator)'));
+      // The session first, straight from the click (as three.js does): requestSession needs the user's gesture, and that only
+      // lasts a few seconds; switching the view to WebGL2 (a new renderer, its shaders, the whole scene uploaded) took longer
+      // than that on the Quest, so the session was refused and the headset never showed 3Draft. The view switches after.
+      const t0 = performance.now();
+      let session;
+      try {
+        session = offered ?? (await xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'hand-tracking'] }));
+        xrEnterHide();
+      } catch (err) {
+        xrLog(`requestSession failed: ${err?.name}: ${err?.message ?? err}`, true);
+        return xrSay(`could not start VR: ${err?.message ?? err}`);
+      }
+      xrLog(`session created (${Math.round(performance.now() - t0)} ms after the click) · blend ${session.environmentBlendMode} · visibility ${session.visibilityState}`);
+      if (ui.render.mode !== 'gpu' || ui.render.kind !== 'webgl2') {
+        xrState.prevMode = ui.render.mode !== 'gpu' ? 'svg' : 'gpu';
+        const t1 = performance.now();
+        if (xrWebGlWarmup) await xrWebGlWarmup;
+        await setMode('gl');
+        xrLog(`the view switched to WebGL2 in ${Math.round(performance.now() - t1)} ms`);
+      }
+      const gl = gpu?.context;
+      if (ui.render.kind !== 'webgl2' || !gl) {
+        xrLog(`no WebGL2 context (view ${ui.render.kind})`, true);
+        session.end();
+        return xrSay('WebGL2 is not available');
+      }
+      xrLog(`WebGL2: ${gl.getParameter(gl.VERSION)} · ${gl.getParameter(gl.RENDERER)}`);
+      if (!xrState.lostHook) {
+        xrState.lostHook = true;
+        gl.canvas.addEventListener('webglcontextlost', () => xrLog('WebGL context LOST', true));
+        gl.canvas.addEventListener('webglcontextrestored', () => xrLog('WebGL context restored', true));
+      }
+      session.addEventListener('visibilitychange', () => xrLog(`visibility: ${session.visibilityState}`));
+      try {
+        await gl.makeXRCompatible?.();
+        xrLog('makeXRCompatible: ok');
+      } catch (err) {
+        xrLog(`makeXRCompatible failed: ${err?.message ?? err}`, true);
+        await session.end();
+        return void xrSay(`could not start VR: ${err?.message ?? err}`);
+      }
+      if (gl.isContextLost()) xrLog('the WebGL context is lost after makeXRCompatible', true);
+      try {
+        // (as three.js's WebXRManager: antialias and depth asked for, the layer bound once; the depth range of the eyes'
+        // projections: a star map draws with logarithmic depth, which replaces it, so only the scenes in metres need it)
+        // (?xrscale=0.8: a smaller framebuffer, less for the GPU to fill; 1 = the headset's own size)
+        const xrScale = Math.max(0.4, Math.min(1.5, Number(new URLSearchParams(location.search).get('xrscale')) || 1));
+        const baseLayer = new XRWebGLLayer(session, gl, { antialias: true, depth: true, stencil: false, alpha: true, framebufferScaleFactor: xrScale });  // alpha:false gives FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT (0x8cd7) on the Quest 3 (Oculus Browser 156)
+        if ('fixedFoveation' in baseLayer) baseLayer.fixedFoveation = 1; // (the Quest: less work at the edges of the lenses)
+        session.updateRenderState({ baseLayer, depthNear: 0.05, depthFar: space() ? 1e9 : 1e5 });
+        xrLog(`XRWebGLLayer: framebuffer ${baseLayer.framebufferWidth}×${baseLayer.framebufferHeight} · antialias ${baseLayer.antialias} · foveation ${baseLayer.fixedFoveation ?? '-'} · ${space() ? 'star map: true scale, the head and eyes in metres' : 'scene in metres'}`);
+      } catch (err) {
+        xrLog(`XRWebGLLayer failed: ${err?.message ?? err}`, true);
+        return session.end();
+      }
+      xrState.space = await session.requestReferenceSpace('local');
+      xrLog('reference space: local');
+      xrGlErrors(gl, 'the session setup');
+      xrState.session = session;
+      session.addEventListener('end', endedXr);
+      session.addEventListener('end', () => setTimeout(() => xrAutoOffer(false), 500)); // (autovr: the browser's offer again, no overlay)
+      session.addEventListener('selectstart', (e) => xrLog(`select (${e.inputSource?.handedness})`));
+      xrButtons();
+      xrSay(mono ? 'in EM' : 'in VR');
+      session.requestAnimationFrame(xrFrame);
+    };
+    xrBtn?.addEventListener('click', () => (toggleXr(false), xrBtn.blur()));
+    // autovr on a headset: the browser's own offer, and a full-screen Enter VR on the page (both again after VR ends)
+    let xrEnterEl = null;
+    const xrEnterHide = () => xrEnterEl && (xrEnterEl.remove(), (xrEnterEl = null));
+    const xrAutoOffer = (overlay = true) => {
+      if (!XR_AUTO || !XR_HEADSET || !navigator.xr || xrState.session || EMBED || SHOW) return;
+      navigator.xr.offerSession?.('immersive-vr', { optionalFeatures: ['local-floor', 'hand-tracking'] })
+        .then((session) => toggleXr(false, session))
+        .catch((err) => xrLog(`offerSession: ${err?.message ?? err}`));
+      if (xrEnterEl || !overlay) return;
+      xrEnterEl = Object.assign(document.createElement('button'), { type: 'button', id: 'xrEnter', textContent: 'ENTER VR' });
+      xrEnterEl.style.cssText = 'position:fixed;inset:0;z-index:50;border:0;background:#0b0b0acc;color:#ff7b54;font:700 clamp(28px,7vw,72px)/1 var(--font-mono, monospace);letter-spacing:0.12em;cursor:pointer';
+      xrEnterEl.addEventListener('click', () => (xrEnterHide(), toggleXr(false)));
+      document.body.append(xrEnterEl);
+    };
+    setTimeout(xrAutoOffer, 0);
+    if (!navigator.xr) xrSay('no WebXR in this browser');
+
+    if (EMBED) seedStore();
+    // the starting scene is the deep sky (?empty starts with nothing; a recording to play, a show or an artifact keep their own start)
+    let startScene = null;
+    // ?scene=<a value of the + scene list> starts with that one instead (deepsky, stars, sky:trappist-1, story:…; sky.md links here)
+    const sceneParam = new URLSearchParams(location.search).get('scene');
+    // A link from the public MCP server (mcp/http.js): the scene travels in the #fragment, packed (deflate-raw, base64url), so
+    // nothing is stored anywhere: #scene=<a 3draft-scene> (build_model), #sky=<a 3draft-sky catalogue> (sky_scene) or
+    // #story=<a Spider Build v2 story> (build_story). ?target=<name>
+    // (or &target in the fragment) takes that object as the target once the scene is in, as the find box (Enter) would.
+    const linkHash = new URLSearchParams(location.hash.slice(1));
+    const linkTarget = new URLSearchParams(location.search).get('target') ?? linkHash.get('target');
+    const unpackLink = async (s) => {
+      const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/'));
+      const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+      return JSON.parse(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).text());
+    };
+    const targetByName = (name) => {
+      if (!name) return;
+      findInput.value = name;
+      findShow();
+      const f = found[0];
+      if (f) takeFound(f.o);
+      else sceneNote(`no "${name}" in this scene`);
+    };
+    const linked = linkHash.get('scene') ?? linkHash.get('sky');
+    // #story=<a Spider Build v2 story> (MCP build_story): opens it in the Stories player
+    const linkedStory = linkHash.get('story');
+    if (!EMBED && !SHOW && linkedStory)
+      setTimeout(async () => {
+        try {
+          const data = await unpackLink(linkedStory);
+          await withLoader(data?.metadata?.title ?? 'story', async () => openStory(data));
+        } catch (e) {
+          workshopNotice('native_scene_error');
+          sceneNote(`the link's story could not be read: ${e.message}`);
+        }
+      }, 0);
+    else if (!EMBED && !SHOW && linked)
+      setTimeout(async () => {
+        try {
+          const data = await unpackLink(linked);
+          const sky = linkHash.has('sky');
+          if (sky) startScene = null;
+          await withLoader(data.name ?? (sky ? 'sky catalogue' : 'model'), async () => loadScene(sky ? fromSky(data) : data, true));
+          targetByName(linkTarget);
+        } catch (e) {
+          workshopNotice('native_scene_error');
+          sceneNote(`the link's scene could not be read: ${e.message}`);
+        }
+      }, 0);
+    else if (!EMBED && !SHOW && sceneParam) setTimeout(() => addExample(sceneParam).then(() => targetByName(linkTarget)).catch((e) => sceneNote(`scene: ${e.message}`)), 0);
+
+    // ?import=pdb:1BNA | a model URL | omnimod:<id>: imported once the page (and the scene of ?scene / #scene) is up, as /import does
+    const importParam = !EMBED && !SHOW ? new URLSearchParams(location.search).get('import') : null;
+    if (importParam)
+      setTimeout(async () => {
+        for (let i = 0; i < 100 && loading > 0; i++) await new Promise((r) => setTimeout(r, 100));
+        if (!(await globalThis.__importReady)) return;
+        const m = /^([a-z0-9]+):(.+)$/i.exec(importParam);
+        globalThis.__import?.take(/^https?:/i.test(importParam) ? { url: importParam } : m && m[1].toLowerCase() !== 'pdb' ? { source: m[1].toLowerCase(), id: m[2] } : { source: 'pdb', id: (m?.[2] ?? importParam).toUpperCase() });
+      }, 50);
+
+    draw();
+    // Embedded ChatGPT workshop opens in the existing Zen view; Z, Esc or the native exit button restores the editor.
+    if (WORKSHOP_EMBED) toggleZen(true);
+    // ---- The host page (spider-diorama on Reddit): globalThis.SPIDER_HOST = { commands: [{ names, hint, free, run(arg, api) }],
+    // ready: Promise<{ viewOnly, scene }> } (set before this module runs). Its commands join the find box (api: the scene as a
+    // file, its object count, a note); `ready` may make this a viewer (?view does too: setViewOnly) and open a scene.
+    const HOST = globalThis.SPIDER_HOST ?? null;
+    const hostApi = { scene: (name = 'scene') => sceneFile(name, { plain: true }), objects: () => allObjects().length, note: (t) => sceneNote(t), viewOnly: () => viewOnly };
+    for (const c of HOST?.commands ?? []) FIND_CMDS.push({ ...c, run: (a) => c.run(a, hostApi) });
+    if (viewOnly) setViewOnly(true);
+    HOST?.ready?.then(async (r) => {
+      if (r?.viewOnly) setViewOnly(true);
+      if (r?.scene) await loadScene(r.scene, true);
+    }).catch((e) => sceneNote(`host: ${e?.message ?? e}`));
+    window.__ready = true;
+    workshopNotice('native_editor_ready');
+    // works offline once opened (not in an artifact, nor from a file)
+    if (!EMBED && 'serviceWorker' in navigator && location.protocol.startsWith('http') && !globalThis.claude?.use) navigator.serviceWorker.register('sw.js').catch(() => {});
+    // Leaving by accident: the browser asks first (closing the tab, reloading, typing another address) once something has been made
+    // or changed here, and the back button / back gesture (the phone app's back key too) needs pressing twice within two seconds.
+    if (!EMBED && !SHOW) {
+      window.addEventListener('beforeunload', (e) => {
+        if (!history.length && (!allObjects().length || startScene)) return; // nothing here to lose (the starting scene untouched)
+        e.preventDefault();
+        e.returnValue = ''; // (older browsers want it set)
+      });
+      let backAt = 0;
+      try {
+        window.history.pushState({ stay: true }, '');
+      } catch {}
+      window.addEventListener('popstate', () => {
+        const t = performance.now();
+        if (t - backAt < 2000) return void window.history.back(); // the second back within two seconds: really leave
+        backAt = t;
+        try {
+          window.history.pushState({ stay: true }, '');
+        } catch {}
+        noteObj('back again to leave');
+        setTimeout(() => objNote.startsWith('back again') && noteObj(''), 2000);
+      });
+    }
+    if (SHOW) {
+      // a scene screen: the scene file, framed whole, then the turntable (see SHOW_SPIN in draw)
+      fetch(SHOW)
+        .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`${r.status} ${r.statusText}`))))
+        .then((data) => loadScene(data, true))
+        .then(() => {
+          // lit and without edge lines, whatever the file's view says (a screen has no switches), and framed tighter than the bounding ball
+          applyView({ light: true, edges: false });
+          fly = false;
+          focused = false;
+          const o = overview();
+          goTo({ center: o.center, radius: o.radius * 0.8, yaw, pitch: 0.25 });
+        })
+        .catch((e) => sceneNote(`show: ${e.message}`));
+    }
+    if (plyName && !EMBED && !SHOW) {
+      nameEl.value = plyName;
+      loadScene(readSaved()[plyName], true).then(() => toggleZen(true)).catch((e) => sceneNote(`ply: ${e.message}`));
+    }
+  

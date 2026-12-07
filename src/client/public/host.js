@@ -1,0 +1,50 @@
+// spider-diorama's side of Spider-Paint (it runs before Spider-Paint's module: Spider-Paint reads globalThis.SPIDER_HOST).
+//
+// - /daily [title]: the model on screen goes to the subreddit as a new post. The post opens a viewer: the same Spider-Paint,
+//   with the HUD to look round but without its edit parts (no Q, no VV, no painting).
+// - In a daily post, `ready` hands Spider-Paint that post's scene and asks for the viewer.
+//
+// The scene travels gzipped and base64-coded (a 3Draft scene shrinks 5-10 x), so a bigger model still fits in one request
+// and in one Redis value.
+(() => {
+  const pack = async (obj) => {
+    const gz = new Blob([JSON.stringify(obj)]).stream().pipeThrough(new CompressionStream('gzip'));
+    const bytes = new Uint8Array(await new Response(gz).arrayBuffer());
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(s);
+  };
+  const unpack = async (b64) => {
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    return JSON.parse(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).text());
+  };
+  const call = async (path, body) => {
+    const res = await fetch(path, body === undefined ? undefined : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const data = await res.json().catch(() => ({ status: 'error', message: `${res.status} ${res.statusText}` }));
+    if (!res.ok || data.status === 'error') throw new Error(data.message ?? `${res.status}`);
+    return data;
+  };
+
+  const ready = call('/api/init')
+    .then(async (d) => (d.mode === 'daily' ? { viewOnly: true, scene: d.scene ? await unpack(d.scene) : null, title: d.title, author: d.author } : { mode: d.mode, user: d.user }))
+    .catch(() => ({})); // (outside Reddit: plain Spider-Paint)
+
+  globalThis.SPIDER_HOST = {
+    ready,
+    commands: [
+      {
+        names: ['daily'],
+        hint: 'post this model to the subreddit: a new post that shows it in a viewer (look round, no editing) · /daily <title>',
+        free: true,
+        run: async (arg, api) => {
+          if (api.viewOnly()) return 'daily: this post only shows a model; open Spider Diorama to build one';
+          if (!api.objects()) return 'daily: the scene is empty, make something first';
+          const title = String(arg ?? '').trim().slice(0, 120);
+          api.note('daily: posting…');
+          const r = await call('/api/daily', { title, objects: api.objects(), scene: await pack(api.scene(title || 'daily')) });
+          return `daily: posted "${r.title}"`;
+        },
+      },
+    ],
+  };
+})();
