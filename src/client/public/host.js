@@ -12,6 +12,7 @@
 // The scene travels gzipped and base64-coded (a 3Draft scene shrinks 5-10 x), so a bigger model still fits in one request
 // and in one Redis value.
 (() => {
+  document.documentElement.classList.add('hosted'); // (Spider-Paint keeps its classic bars hidden until it is up)
   const pack = async (obj) => {
     const gz = new Blob([JSON.stringify(obj)]).stream().pipeThrough(new CompressionStream('gzip'));
     const bytes = new Uint8Array(await new Response(gz).arrayBuffer());
@@ -29,7 +30,7 @@
   const cardGif = async (api, whole = false) => {
     for (const o of [{ size: 288, frames: 48 }, { size: 224, frames: 48 }, { size: 160, frames: 48 }]) {
       try {
-        const bytes = await api.gif?.({ ...o, seconds: 3, whole });
+        const bytes = await api.gif?.({ ...o, seconds: 6, whole }); // (a slow turn: 48 frames in 6 s)
         if (!bytes) return null;
         if (bytes.length <= GIF_MAX) return b64(bytes);
       } catch {

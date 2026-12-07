@@ -1480,7 +1480,7 @@
       const word = fold(m[1]);
       const cmd = FIND_CMDS.find((c) => c.names.includes(word));
       if (cmd) return cmd.rows ? cmd.rows(fold((m[3] ?? '').trim())) : cmdRows(cmd, m[3] ?? '');
-      return FIND_CMDS.filter((c) => c.names.some((n) => n.startsWith(word))).map((c) => ({
+      return FIND_CMDS.filter((c) => !c.secret && c.names.some((n) => n.startsWith(word))).map((c) => ({
         label: `/${c.names[0]}`,
         cat: `${c.hint} · /${c.names.slice(1).join(' /')}`,
         right: '',
@@ -6385,11 +6385,11 @@
     const AXIS = { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
     let xf = null; // { kind, obj, mesh0, orig, ids, from, c, p0, s0, sc, dist0, base, lock, axisVec, typed, changed }
     const fmt = (v) => (Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(3));
-    // ---- M in edit mode: mirror. M, then (- for the minus side) X, Y or Z: the selected faces (and lines) get a mirrored copy across a
+    // ---- M in edit mode: mirror, at once across −X (X, Y or Z: another axis, -: the other side): the selected faces (and lines) get a mirrored copy across a
     // plane square to that axis, which starts at the selection's edge on that side; moving the pointer (or a number) shifts the plane.
     // Enter welds what meets: copied points that land on points of the object become those points, faces that end up on top of each
     // other (a face lying in the plane and its mirror) go. What does not close is left for editing.
-    let mirrorWait = null; // { neg } after M, until the axis key
+    let mirrorWait = null; // { neg, k } while the mirror M started is under way (X Y Z, - change it)
     const startMirror = (k, neg) => {
       const m = editing.mesh;
       const ids = selVerts().filter((i) => i < m.positions.length);
@@ -8165,27 +8165,29 @@
         startSelect();
         return true;
       }
-      if (editing && mirrorWait && !xf && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        // after M: an optional - (the copy goes to the minus side), then the axis
+      if (mirrorWait && xf?.kind !== 'mirror') mirrorWait = null; // (that mirror is over)
+      if (editing && mirrorWait && xf?.kind === 'mirror' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        // the mirror under way (it starts on −X): X, Y or Z puts it on another axis, - (before a typed shift) on the other side
         const k = e.key.toLowerCase();
-        e.preventDefault();
-        if (e.key === '-') {
-          mirrorWait.neg = !mirrorWait.neg;
-          noteEdit(`mirror ${mirrorWait.neg ? '−' : '+'}: X, Y or Z · Esc`);
+        const axis = 'xyz'.indexOf(k);
+        if (axis >= 0 || (e.key === '-' && !xf.typed)) {
+          e.preventDefault();
+          if (axis >= 0) mirrorWait.k = axis;
+          else mirrorWait.neg = !mirrorWait.neg;
+          xfCancel();
+          startMirror(mirrorWait.k, mirrorWait.neg);
+          noteEdit(`mirror ${mirrorWait.neg ? '−' : '+'}${'XYZ'[mirrorWait.k]}: X Y Z another axis, - the other side · Enter welds · Esc`);
           return true;
         }
-        const neg = mirrorWait.neg;
-        mirrorWait = null;
-        if (k === 'x' || k === 'y' || k === 'z') startMirror('xyz'.indexOf(k), neg);
-        else noteEdit('');
-        return true;
       }
       if (editing && !xf && !e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'm' || e.key === 'M')) {
         e.preventDefault();
         if (e.repeat) return true;
         if (!(sel.items.length && ['vertex', 'edge', 'face'].includes(sel.kind)) && !cursorItem(['face'])) return (noteEdit('M mirrors: put the cross on a face, or select points, lines or faces (1 2 3)'), true);
-        mirrorWait = { neg: false };
-        noteEdit('mirror: X, Y or Z (- first: to the minus side) · Esc');
+        mirrorWait = { neg: true, k: 0 }; // at once on −X
+        startMirror(0, true);
+        if (xf?.kind === 'mirror') noteEdit('mirror −X: X Y Z another axis, - the other side · Enter welds · Esc');
+        else mirrorWait = null;
         return true;
       }
       if (xf?.place && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'd') {
@@ -9164,15 +9166,11 @@
         <button type="button" data-tool="bevel" title="bevel: drag">⌃B<small>bevel</small></button>
         <button type="button" data-tool="loop" title="loop cut: drag on a line">⌃R<small>loop</small></button>
         <button type="button" data-key="4" title="saw: 2 or 3 points, then enter">4<small>saw</small></button>
-        <button type="button" data-key="5" title="sketch: lines on the surface, then enter">5<small>draw</small></button>
         <button type="button" data-key="6" title="lathe">6<small>lathe</small></button>
         <button type="button" data-key="f" title="fill the hole of the picked points">F<small>fill</small></button>
         <button type="button" data-key="m" title="mirror">M<small>mirr</small></button>
-        <button type="button" data-act="flip" title="flip the faces (Alt+N)">N<small>flip</small></button>
         <button type="button" data-key="X" data-shift="1" title="delete the picked">⇧X<small>del</small></button>
         <button type="button" data-key="a" title="all (again: none)">A<small>all</small></button>
-        <button type="button" data-key="u" title="undo">U<small>undo</small></button>
-        <button type="button" data-key="q" title="leave the edit mode">Q<small>exit</small></button>
       </div>`;
     document.body.append(gameHudEl);
     const hudPress = (key) => {
@@ -9251,7 +9249,6 @@
         if (xf) hudPress(b.dataset.axis); // (a lock tapped during a drag goes to it now)
         hudEditShow();
       });
-    gameHudEl.querySelector('[data-act="flip"]').addEventListener('pointerdown', (e) => (e.preventDefault(), e.stopPropagation(), editing && flipNormals()));
     // The swatches (right side): a few palette materials, the current one ringed, and … for the whole palette (P). A tap makes it
     // the current material and paints: the picked faces in the edit mode, else the face under the cross; a second tap soon after
     // paints the whole model (the edited one, or the one under the cross).
@@ -9532,6 +9529,9 @@
     try {
       if (localStorage.getItem('3draft.hud') === '1') setHud(true);
     } catch {}
+    // a host page (spider-diorama): the HUD from the start (the classic bars only with /hud off, not offered there)
+    if (globalThis.SPIDER_HOST) setHud(true);
+    document.documentElement.classList.add('booted');
 
     // The touch pad of the installed app: every button does what its key does.
     // It is built once, the first time the app look is wanted: in the installed app (or ?pwa), and in any window that is as narrow
@@ -10135,7 +10135,7 @@
       return { yaw: Math.atan2(-d[0], d[2]), pitch: Math.asin(Math.max(-1, Math.min(1, d[1] / dist))), fit: { ...svgCam?.fit, center: b.center, radius: b.radius, dist } };
     };
     // that turntable as an animated GIF (bytes), small enough for a post; null when there is nothing to show
-    const turntableGif = async ({ size = 288, frames = 48, seconds = 3, whole = false } = {}) => {
+    const turntableGif = async ({ size = 288, frames = 48, seconds = 6, whole = false } = {}) => {
       const cam = turntableCam(whole); // (whole: the whole scene from three quarters, wherever the camera is)
       if (!cam) return null;
       return gifOf({ kind: 'turntable', from: 0, to: 360, frames, loop: true, seconds, look: { ...svgLook(), size }, cam });
@@ -10803,7 +10803,7 @@
         { names: ['hud'], hint: 'the HUD over the view: two sticks (W A S D · R F [ ]), Esc Tab T Space, Enter; /hud off: back', free: true, choices: () => [{ label: 'on', value: 'on', right: document.body.classList.contains('hud') ? 'now' : '' }, { label: 'off', value: 'off', right: document.body.classList.contains('hud') ? '' : 'now' }], run: (a) => {
           const off = /^\s*off\s*$/i.test(String(a ?? ''));
           setHud(!off);
-          return off ? 'HUD: off' : 'HUD: on (/hud off: back)';
+          return off ? 'HUD: off' : globalThis.SPIDER_HOST ? 'HUD: on' : 'HUD: on (/hud off: back)';
         } },
         { names: ['store'], hint: 'the store beside the build (7); again: back', run: () => (toggleStore(), document.body.classList.contains('split') ? 'store: open' : 'store: closed') },
         { names: ['fit', 'reset'], hint: 'frame the scene again (the reset button)', run: () => reset() },
@@ -15136,6 +15136,7 @@
     const HOST = globalThis.SPIDER_HOST ?? null;
     const hostApi = { scene: (name = 'scene') => sceneFile(name, { plain: true }), objects: () => allObjects().length, note: (t) => sceneNote(t), viewOnly: () => viewOnly, gif: (o) => turntableGif(o), globe: () => randomGlobe() };
     for (const c of HOST?.commands ?? []) FIND_CMDS.push({ ...c, run: (a) => c.run(a, hostApi) });
+    if (HOST) for (const c of FIND_CMDS) if (c.names[0] === 'hud') c.secret = true; // (it still works typed whole)
     if (viewOnly) setViewOnly(true);
     if (/[?&]planet\b/.test(location.search) && !viewOnly) startPlanet();
     HOST?.ready?.then(async (r) => {

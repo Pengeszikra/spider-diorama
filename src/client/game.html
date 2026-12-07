@@ -412,7 +412,8 @@
     #keyinfo p span { color: var(--cream); font-weight: 600; }
     #keyinfo p.on span { color: var(--teal); }
     #keyinfo .run { justify-self: start; margin-top: 4px; }
-    #zenOff { position: fixed; right: 12px; bottom: 12px; z-index: 7; display: none; opacity: 0.28; padding: 8px 11px; }
+    /* zen's way out: a see-through button at the bottom, as the HUD's (with or without the HUD) */
+    #zenOff { position: fixed; left: 50%; transform: translateX(-50%); bottom: max(12px, env(safe-area-inset-bottom, 0px)); z-index: 7; display: none; opacity: 0.6; min-width: 52px; height: 40px; padding: 0 12px; background: transparent !important; color: var(--hudInk, #f2ead3); border: 1.5px solid currentColor; border-radius: 10px; box-shadow: none; font: 600 13px var(--font-mono); letter-spacing: 0.06em; text-transform: none; }
     #zenOff:hover, #zenOff:focus-visible { opacity: 1; }
 
     /* Zen: only the stage, edge to edge */
@@ -422,6 +423,7 @@
     body.zen #zenOff { display: block; }
     /* the planet choice at the start (?planet, or the host's intro): the 3D alone, no HUD, no bars */
     body.planet { padding: 0; gap: 0; }
+    html.hosted:not(.booted) :is(header.bar, footer, #pad, #enterBtn, .side, #keypanel, #scrim, #zenOff) { visibility: hidden !important; }
     body.planet :is(header.bar, footer, #hud, #editbar, #pad, #enterBtn, #gameHud, .side, #keypanel, #scrim, #zenOff, #flight, #screens, #cmdToast) { display: none !important; }
     body.planet #stage { position: fixed; inset: 0; border: 0; border-radius: 0; z-index: 1; cursor: pointer; }
     #planetPick { position: fixed; inset: 0; z-index: 5; pointer-events: none; color: #f2ead3; font: 500 13px/1.3 var(--font-mono, ui-monospace, monospace); text-shadow: 0 1px 3px #0009; }
@@ -488,7 +490,7 @@
 
     /* Installed app (PWA) or ?pwa: no keyboard, so the keys are buttons: W A S D R F, Space, Tab, Esc, M, V, Shift+X, Q (edit mode, with its own tool set), U and the GPU/SVG switch */
     #pad { display: none; }
-    body.pwa header.bar, body.pwa footer.bar, body.pwa #keypanel, body.pwa #zenOff { display: none; }
+    body.pwa header.bar, body.pwa footer.bar, body.pwa #keypanel, body.pwa:not(.zen) #zenOff { display: none; }
     body.pwa { padding: 0; gap: 0; }
     body.pwa #stage { position: fixed; inset: 0; border-radius: 0; }
     body.pwa #stage svg rect, body.pwa #stage svg text { display: none; }
@@ -579,7 +581,7 @@
     body.hud.zen footer.console { display: none !important; }
     /* zen hides the HUD too; its own small button (or Z, Esc) brings back what it hid */
     body.hud.zen #gameHud { display: none !important; }
-    body.hud.zen #zenOff { display: block; opacity: 0.5; }
+    body.hud.zen #zenOff { display: block; }
     #gameHud button { pointer-events: auto; background: transparent; color: inherit; border: 1.5px solid currentColor; border-radius: 10px; box-shadow: none; font: inherit; text-transform: none; padding: 0 12px; min-width: 52px; height: 40px; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
     #gameHud button:active, #gameHud button.held { background: color-mix(in srgb, currentColor 18%, transparent); }
     #gameHud .topright { position: absolute; top: max(10px, env(safe-area-inset-top, 0px)); right: max(10px, env(safe-area-inset-right, 0px)); display: flex; gap: 8px; }
@@ -602,6 +604,8 @@
     #gameHud .stick.held i { background: color-mix(in srgb, currentColor 18%, transparent); }
     #gameHud .stick b { position: absolute; inset: -1.6em 0 auto; text-align: center; font-size: 10px; font-weight: 600; opacity: 0.8; }
     body.hud #flight { top: calc(max(10px, env(safe-area-inset-top, 0px)) + 52px); } /* (under the HUD's Enter) */
+    body.hud #hud { top: calc(max(10px, env(safe-area-inset-top, 0px)) + 34px) !important; width: min(44%, 220px) !important; } /* (under the modes, top left) */
+    body.hud #flight { right: calc(max(10px, env(safe-area-inset-right, 0px)) + 34px) !important; } /* (clear of the swatches' fold) */
     /* a phone: smaller sticks, the round keys closer, still between them */
     @media (max-width: 560px) {
       #gameHud { --stickW: clamp(84px, 24vw, 124px); }
@@ -643,6 +647,12 @@
     #gameHud.editing .etop { display: flex; position: static; }
     #gameHud .etools button, #gameHud .etop button { min-width: 0; width: 42px; height: 40px; padding: 0; font-size: 12px; }
     #gameHud .etop i { width: 6px; }
+    /* a phone: under the modes, 1 2 3 above X Y Z (the top row keeps room for zen and enter), the tool column under them */
+    @media (max-width: 560px) {
+      #gameHud.editing .etop { display: grid; position: absolute; left: 0; top: 34px; grid-template-columns: repeat(3, 42px); grid-auto-rows: 40px; }
+      #gameHud .etop i { display: none; }
+      #gameHud.editing .etools { top: calc(max(10px, env(safe-area-inset-top, 0px)) + 128px); height: calc(100dvh - 128px - clamp(84px, 24vw, 124px) - 60px); }
+    }
     #gameHud button.on { background: color-mix(in srgb, currentColor 26%, transparent); }
     #gameHud button small { display: block; font-size: 8px; font-weight: 500; opacity: 0.75; margin-top: -2px; }
     body.hud.editing #hud, body.hud.editing #flight { visibility: hidden; } /* (the edit HUD takes the corners) */
@@ -900,7 +910,7 @@
     <div class="row"><input type="text" id="custom" value="#c0392b" maxlength="7" spellcheck="false" autocapitalize="off" aria-label="Colour of the material (hex)" /><button id="addColor" type="button">+ new</button><button id="pickMat" type="button" title="Take the material of a surface (I: from under the cross; the button: then click a surface)">pick</button></div>
   </aside>
 
-  <button id="zenOff" type="button" class="slate" aria-label="Leave zen mode (Z or Esc)" title="Leave zen (Z or Esc)">⤢ zen off</button>
+  <button id="zenOff" type="button" class="slate" aria-label="Leave zen mode (Z or Esc)" title="Leave zen (Z or Esc)">Zoff</button>
 
   <svg id="vec" viewBox="-70 -70 140 140" aria-hidden="true">
     <defs><marker id="vecHead" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" fill="#2fb8c0"/></marker></defs>
