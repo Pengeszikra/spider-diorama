@@ -28,9 +28,9 @@
   // the card's GIF: smaller until it fits (a post carries at most GIF_MAX bytes of it); null when it cannot be made
   const GIF_MAX = 900_000;
   const cardGif = async (api, whole = false) => {
-    for (const o of [{ size: 288, frames: 48 }, { size: 224, frames: 48 }, { size: 160, frames: 48 }]) {
+    for (const o of [{ size: 288, frames: 96 }, { size: 224, frames: 96 }, { size: 160, frames: 96 }]) {
       try {
-        const bytes = await api.gif?.({ ...o, seconds: 6, whole }); // (a slow turn: 48 frames in 6 s)
+        const bytes = await api.gif?.({ ...o, seconds: 6, whole }); // (a slow turn: 96 frames in 6 s)
         if (!bytes) return null;
         if (bytes.length <= GIF_MAX) return b64(bytes);
       } catch {
