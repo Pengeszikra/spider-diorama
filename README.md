@@ -44,4 +44,4 @@ npm run deploy                    # vite build + devvit upload
 npm run bump                      # the date version (YY.M.DNNN), each commit
 ```
 
-The Devvit app is `spiderdiorama` (devvit.json); the first `devvit upload` registers it.
+The Devvit app is `spider-diorama` (devvit.json; registered with `npm run init`), its playtest subreddit r/spider_diorama_dev.
