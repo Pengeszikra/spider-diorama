@@ -9460,9 +9460,10 @@
     const STICK_DEAD = 0.12; // the middle that does nothing (a resting thumb)
     const gameHudEl = document.createElement('div');
     gameHudEl.id = 'gameHud';
-    gameHudEl.innerHTML = `<div class="topright"><button type="button" class="zen" data-key="z" title="Z: zen (only the model)">zen</button><button type="button" class="enter" data-key="Enter">enter</button></div>
+    gameHudEl.innerHTML = `<div class="topright"><button type="button" class="zen" data-key="z" title="Z: zen (only the model)">zen</button><button type="button" class="daily" title="/daily: post the model on screen to the subreddit (a title can be typed)" hidden>/daily</button><button type="button" class="enter" data-key="Enter" title="Enter: the find / command box">⏎</button></div>
+      <button type="button" class="ukey" data-key="u" title="U: undo">U</button><button type="button" class="xkey" data-key="X" data-shift="1" title="Shift+X: delete (the object under the cross; in the edit mode the picked ones)">sh+X</button>
       <div class="stick l" aria-label="Move: forward, back, sideways (W A S D)"><i></i><b>W A S D</b></div>
-      <div class="mid"><button type="button" data-key="Escape" style="--x:0px;--y:66px">esc</button><button type="button" data-key="u" title="U: undo" style="--x:14px;--y:8px">U</button><button type="button" data-key="Tab" style="--x:64px;--y:40px">tab</button><button type="button" data-key="v" title="V: a spider bar (in the edit mode: lines of the sketch)" style="--x:114px;--y:80px">V</button><button type="button" data-key="q" title="the edit mode (Q): in, out" style="--x:122px;--y:6px;--d:52px">Q</button><button type="button" data-key="0" title="0: the orbit mode (round the middle of what is in front; in a star scene: the orbit)" style="--x:170px;--y:64px">0</button><button type="button" data-key="t" style="--x:186px;--y:8px">t</button><button type="button" data-key=" " style="--x:232px;--y:58px;--d:58px">spc</button><button type="button" data-key="m" title="M: a prism on the surface under the cross (into empty space: shot out)" style="--x:244px;--y:4px">M</button><button type="button" data-key="X" data-shift="1" title="Shift+X: delete (the object under the cross; in the edit mode the picked ones)" style="--x:298px;--y:40px">sh+X</button><button type="button" data-key="H" data-shift="1" title="Shift+H: a random human on the surface under the cross, with the gg gizmo" style="--x:350px;--y:22px">sh+H</button><button type="button" class="ggkey" title="gg: the gizmo on the object under the cross (with its group); again: off" style="--x:352px;--y:78px">gg</button><button type="button" class="vvkey" title="VV: straight lines / free hand (7)" style="--x:296px;--y:-16px">/~</button><button type="button" class="bladekey" title="blade (4): a katana on the surface the cursor points at; while it is out this key cuts (.); Esc takes it away" style="--x:-52px;--y:20px">blade</button></div>
+      <div class="mid"><button type="button" data-key="Escape" style="--x:0px;--y:66px">esc</button><button type="button" data-key="Tab" style="--x:64px;--y:40px">tab</button><button type="button" data-key="v" title="V: a spider bar (in the edit mode: lines of the sketch)" style="--x:114px;--y:80px">V</button><button type="button" data-key="q" title="the edit mode (Q): in, out" style="--x:122px;--y:6px;--d:52px">Q</button><button type="button" data-key="0" title="0: the orbit mode (round the middle of what is in front; in a star scene: the orbit)" style="--x:170px;--y:64px">0</button><button type="button" data-key="t" style="--x:186px;--y:8px">t</button><button type="button" data-key=" " style="--x:232px;--y:58px;--d:58px">spc</button><button type="button" data-key="m" title="M: a prism on the surface under the cross (into empty space: shot out)" style="--x:244px;--y:4px">M</button><button type="button" data-key="H" data-shift="1" title="Shift+H: a random human on the surface under the cross, with the gg gizmo" style="--x:350px;--y:22px">sh+H</button><button type="button" class="ggkey" title="gg: the gizmo on the object under the cross (with its group); again: off" style="--x:352px;--y:78px">gg</button><button type="button" class="vvkey" title="VV: straight lines / free hand (7)" style="--x:296px;--y:-16px">/~</button><button type="button" class="bladekey" title="blade (4): a katana on the surface the cursor points at; while it is out this key cuts (.); Esc takes it away" style="--x:-52px;--y:20px">blade</button></div>
       <div class="stick r" aria-label="Up, down and the roll (R F [ ])"><i></i><b>R F [ ]</b></div>
       <div class="swatches" aria-label="Materials: a tap paints the face, a double tap the whole model"></div>
       <button type="button" class="fold side" title="the materials: in, out">›</button>
@@ -10480,9 +10481,12 @@
         const s = k / N;
         const x = x0 + (x1 - x0) * s;
         const e = (0.2 * x * x) / L; // the curve (sori): the edge bulges down, lowest at the foot (the cut's point), rising to both ends
-        const h = hb * (k === N ? 0.0 : 1 - 0.55 * s ** 6); // (narrowing to the tip)
+        // the tip (kissaki): the spine (the longer upper line, the sword's stiffness) runs on; the edge (the shorter curved lower line, the
+        // sharp one) sweeps up in the last eighth to meet it
+        const tip = Math.max(0, (s - 0.875) / 0.125);
+        const raise = hb * (1 - Math.sqrt(Math.max(0, 1 - tip * tip)));
         const i = positions.length;
-        positions.push(P(x, e, 0), P(x, e + h, t / 2), P(x, e + h, -t / 2)); // edge, spine front, spine back
+        positions.push(P(x, e + raise, 0), P(x, e + hb, t / 2 * (1 - tip * 0.6)), P(x, e + hb, -t / 2 * (1 - tip * 0.6))); // edge, spine front, spine back
         st.push([i, i + 1, i + 2]);
       }
       const face = (v, color) => faces.push({ v, color });
@@ -16507,6 +16511,23 @@
     const hostApi = { scene: (name = 'scene') => sceneFile(name, { plain: true }), objects: () => allObjects().length, note: (t) => sceneNote(t), viewOnly: () => viewOnly, gif: (o) => turntableGif(o), globe: () => randomGlobe() };
     for (const c of HOST?.commands ?? []) FIND_CMDS.push({ ...c, run: (a) => c.run(a, hostApi) });
     if (HOST) for (const c of FIND_CMDS) if (c.names[0] === 'hud') c.secret = true; // (it still works typed whole)
+    // the HUD's /daily key (when the host page has the command): the command box opens with /daily typed, a title may follow
+    {
+      const dk = gameHudEl.querySelector('.topright .daily');
+      if (dk && FIND_CMDS.some((c) => c.names[0] === 'daily')) {
+        dk.hidden = false;
+        dk.addEventListener('pointerdown', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (editing) leaveEdit();
+          openFind();
+          findInput.value = '/daily ';
+          findInput.dispatchEvent(new Event('input', { bubbles: true }));
+          findInput.focus();
+          findInput.setSelectionRange(findInput.value.length, findInput.value.length);
+        });
+      }
+    }
     if (viewOnly) setViewOnly(true);
     if (/[?&]planet\b/.test(location.search) && !viewOnly) startPlanet();
     HOST?.ready?.then(async (r) => {
