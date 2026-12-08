@@ -4624,6 +4624,13 @@
     };
     stage.addEventListener('pointerup', vvUp, true);
     stage.addEventListener('pointercancel', vvUp, true);
+    // another function (a key that is not VV's own, the flying, the view or undo) ends VV first, then does what it does
+    const VV_KEEP = new Set(['v', 'V', '7', 't', 'T', 'Escape', 'Enter', 'Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'w', 'a', 's', 'd', 'r', 'f', 'W', 'A', 'S', 'D', 'R', 'F', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', '[', ']', 'ő', 'ú', 'Ő', 'Ú', 'u', 'U', 'Backspace', '0', 'ö', 'z', 'Z', 'Tab', ';', 'é', 'l', 'L', 'k', 'K', 'n', 'N', 'c', 'C', '9', 'e', 'E', '?']);
+    window.addEventListener('keydown', (e) => {
+      if (!vv.on || e.ctrlKey || e.metaKey || VV_KEEP.has(e.key) || findHooks.open()) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      vvSet(false);
+    }, true);
     // Enter keeps the preview, Esc drops it (then leaves VV)
     window.addEventListener('keydown', (e) => {
       if (!vv.on || findHooks.open() || editing || e.repeat) return;
@@ -6330,6 +6337,8 @@
     };
     const enterEdit = () => {
       if (viewOnly) return void sceneNote('view only: nothing to edit here');
+      bladeOff(); // (the blade works outside the edit mode)
+      if (vv.on) vvSet(false);
       let o = hitObj() ?? lockedObject() ?? null;
       if (!o) {
         // nothing under the cursor and no target: a new 1 x 1 x 1 m cube of the selected material in front of the camera, toward
@@ -6387,7 +6396,6 @@
       redraw();
     };
     const leaveEdit = () => {
-      bladeOff();
       const b = bench;
       editing = null;
       sawPts = [];
@@ -9282,8 +9290,8 @@
       } else if (editing && e.key === '6') {
         e.preventDefault();
         if (!e.repeat) startLathe();
-      } else if (editing && e.key === '4') {
-        e.preventDefault(); // 4: the blade (it was the saw); again: away
+      } else if (e.key === '4' && !e.ctrlKey && !e.metaKey && !e.altKey && !boolPair) {
+        e.preventDefault(); // 4: the blade (it was the saw), outside the edit mode; again: away
         if (!e.repeat) (!blade ? bladeOn() : gg?.ids.includes(blade.id) ? bladeOff() : (ggOn([bladeObj()]), redraw())); // (the gizmo gone with Esc: 4 brings it back)
       } else if (editing && /^[12345]$/.test(e.key)) {
         e.preventDefault();
@@ -9399,7 +9407,7 @@
     gameHudEl.id = 'gameHud';
     gameHudEl.innerHTML = `<div class="topright"><button type="button" class="zen" data-key="z" title="Z: zen (only the model)">zen</button><button type="button" class="enter" data-key="Enter">enter</button></div>
       <div class="stick l" aria-label="Move: forward, back, sideways (W A S D)"><i></i><b>W A S D</b></div>
-      <div class="mid"><button type="button" data-key="Escape" style="--x:0px;--y:66px">esc</button><button type="button" data-key="u" title="U: undo" style="--x:14px;--y:8px">U</button><button type="button" data-key="Tab" style="--x:64px;--y:40px">tab</button><button type="button" data-key="v" title="V: a spider bar (in the edit mode: lines of the sketch)" style="--x:114px;--y:80px">V</button><button type="button" data-key="q" title="the edit mode (Q): in, out" style="--x:122px;--y:6px;--d:52px">Q</button><button type="button" data-key="0" title="0: the orbit mode (round the middle of what is in front; in a star scene: the orbit)" style="--x:170px;--y:64px">0</button><button type="button" data-key="t" style="--x:186px;--y:8px">t</button><button type="button" data-key=" " style="--x:232px;--y:58px;--d:58px">spc</button><button type="button" data-key="m" title="M: a prism on the surface under the cross (into empty space: shot out)" style="--x:244px;--y:4px">M</button><button type="button" data-key="X" data-shift="1" title="Shift+X: delete (the object under the cross; in the edit mode the picked ones)" style="--x:298px;--y:40px">sh+X</button><button type="button" data-key="H" data-shift="1" title="Shift+H: a random human on the surface under the cross, with the gg gizmo" style="--x:350px;--y:22px">sh+H</button><button type="button" class="ggkey" title="gg: the gizmo on the object under the cross (with its group); again: off" style="--x:352px;--y:78px">gg</button><button type="button" class="vvkey" title="VV: straight lines / free hand (7)" style="--x:296px;--y:-16px">/~</button></div>
+      <div class="mid"><button type="button" data-key="Escape" style="--x:0px;--y:66px">esc</button><button type="button" data-key="u" title="U: undo" style="--x:14px;--y:8px">U</button><button type="button" data-key="Tab" style="--x:64px;--y:40px">tab</button><button type="button" data-key="v" title="V: a spider bar (in the edit mode: lines of the sketch)" style="--x:114px;--y:80px">V</button><button type="button" data-key="q" title="the edit mode (Q): in, out" style="--x:122px;--y:6px;--d:52px">Q</button><button type="button" data-key="0" title="0: the orbit mode (round the middle of what is in front; in a star scene: the orbit)" style="--x:170px;--y:64px">0</button><button type="button" data-key="t" style="--x:186px;--y:8px">t</button><button type="button" data-key=" " style="--x:232px;--y:58px;--d:58px">spc</button><button type="button" data-key="m" title="M: a prism on the surface under the cross (into empty space: shot out)" style="--x:244px;--y:4px">M</button><button type="button" data-key="X" data-shift="1" title="Shift+X: delete (the object under the cross; in the edit mode the picked ones)" style="--x:298px;--y:40px">sh+X</button><button type="button" data-key="H" data-shift="1" title="Shift+H: a random human on the surface under the cross, with the gg gizmo" style="--x:350px;--y:22px">sh+H</button><button type="button" class="ggkey" title="gg: the gizmo on the object under the cross (with its group); again: off" style="--x:352px;--y:78px">gg</button><button type="button" class="vvkey" title="VV: straight lines / free hand (7)" style="--x:296px;--y:-16px">/~</button><button type="button" data-key="4" class="bladekey" title="4: the blade on the model under the cross (led by the gizmo); again: away" style="--x:-52px;--y:20px">blade</button><button type="button" data-key="." class="cutkey" title=". : the blade cuts (the smaller part goes)" style="--x:-52px;--y:76px">cut</button></div>
       <div class="stick r" aria-label="Up, down and the roll (R F [ ])"><i></i><b>R F [ ]</b></div>
       <div class="swatches" aria-label="Materials: a tap paints the face, a double tap the whole model"></div>
       <button type="button" class="fold side" title="the materials: in, out">›</button>
@@ -9414,8 +9422,6 @@
         <button type="button" data-tool="e" title="extrude: drag">E<small>extr</small></button>
         <button type="button" data-tool="bevel" title="bevel: drag">⌃B<small>bevel</small></button>
         <button type="button" data-tool="loop" title="loop cut: drag on a line">⌃R<small>loop</small></button>
-        <button type="button" data-key="4" title="blade: a steel plate on the object, led by the gizmo; . cuts; 4 again: away">4<small>blade</small></button>
-        <button type="button" data-key="." title="blade: cut (it goes down through the object and back up)">.<small>cut</small></button>
         <button type="button" data-key="6" title="lathe">6<small>lathe</small></button>
         <button type="button" data-key="f" title="fill the hole of the picked points">F<small>fill</small></button>
         <button type="button" data-key="m" title="mirror">M<small>mirr</small></button>
@@ -9527,6 +9533,7 @@
     };
     const hudPaintMode = (on) => {
       paintMode = Boolean(on) && !viewOnly;
+      if (paintMode && vv.on) vvSet(false); // (another function: VV ends)
       paintTap = null;
       stage.style.cursor = paintMode ? 'cell' : picking ? 'copy' : '';
       hudModes();
@@ -9871,6 +9878,7 @@
       if (!members.length || viewOnly || (editing && !members.every((o) => o.temp))) return; // (in the edit mode: the blade only)
       if (picking) armPick(false);
       if (paintMode) hudPaintMode(false);
+      if (vv.on) vvSet(false); // (another function: VV ends)
       const or = foot && normal ? { at: [...foot], up: vnormz(normal) } : originOf(members);
       ggSetOrigin(members, or.at, or.up);
       const name = (members.length > 1 ? members[0].group : null) ?? members[0].name ?? ''; // (a whole human: its name; one object: its own)
@@ -10250,6 +10258,12 @@
         }
         ggDrag = null;
       }
+      if (blade && gg?.ids.includes(blade.id)) {
+        const bo = bladeObj();
+        const c = bo && bladeCarrier(bo);
+        blade.carrier = c?.id ?? null;
+        blade.carrierMesh = c?.mesh ?? null;
+      }
       const now = new Map(ggMembers().map((x) => [x.id, x]));
       if (!d.meshes0.some(([id, m0]) => now.get(id) && now.get(id).mesh !== m0)) return;
       // one undo step: the model (every member) and the gizmo's foot / up go back
@@ -10395,8 +10409,10 @@
       return m;
     };
     const bladeOn = () => {
-      if (!editing || blade) return;
-      const o = editing;
+      if (editing || blade || viewOnly) return void (editing && noteEdit('the blade works outside the edit mode: Q out, then 4'));
+      const o = hitObj() ?? lockedObject();
+      if (!o || o.temp) return void noteObj('blade: aim the cross at a model first');
+      if (vv.on) vvSet(false);
       const b = bounds(o.mesh);
       // where it stands: the surface under the cross, or the top of the object
       let F, n;
@@ -10411,17 +10427,30 @@
       const L = Math.max(b.radius * 1.6, 0.05);
       const obj = { id: uid('blade'), name: 'blade', temp: true, pickable: false, mesh: bladeMesh(F, n, u, L, L * 0.35, L * 0.015), origin: { at: [...F], up: [...n] }, bladeU: u };
       blade = { id: obj.id, carrier: o.id, carrierMesh: o.mesh, L };
+      document.body.classList.add('blading');
       mine.push(obj);
       rebuild();
       ggOn([obj], F, n);
-      noteEdit('blade: lead it with the gizmo, . cuts (a solid: closed pieces; a surface: cut through) · 4: away');
+      noteObj('blade: lead it with the gizmo, . cuts (the smaller part goes) · 4: away');
       redraw();
+    };
+    // the model under the blade's foot (it is what the blade cuts), or null
+    const bladeCarrier = (o) => {
+      const F = o.origin.at, n = o.origin.up, L = blade.L;
+      let best = null;
+      for (const x of allObjects()) {
+        if (x.temp || x.pickable === false || !x.mesh.faces.length) continue;
+        const h = ggDown3(x.mesh, vadd(F, n.map((c) => c * L * 0.25)), n.map((c) => -c), L * 0.5);
+        if (h && (!best || h.t < best.t)) best = { t: h.t, x };
+      }
+      return best?.x ?? null;
     };
     const bladeOff = () => {
       if (!blade) return;
       const o = bladeObj();
       if (gg && gg.ids.includes(blade.id)) ggOff();
       blade = null;
+      document.body.classList.remove('blading');
       if (o) mine.splice(mine.indexOf(o), 1);
       rebuild();
       redraw();
@@ -10429,7 +10458,7 @@
     // the edited object moved (G, the gizmo, a whole-object change): the blade goes with it, so it stays on its surface
     const bladeFollow = () => {
       if (!blade) return;
-      const c = allObjects().find((x) => x.id === blade.carrier);
+      const c = blade.carrier && allObjects().find((x) => x.id === blade.carrier);
       const o = bladeObj();
       if (!c || !o || c.mesh === blade.carrierMesh) return;
       const aff = affineBetween(blade.carrierMesh.positions, c.mesh.positions);
@@ -10561,11 +10590,29 @@
       if (!cut) throw new Error('the blade does not go through it');
       return [...out.front, ...out.back];
     };
+    // how much there is of some pieces: the volume of the closed ones, the area of the open ones (counted as a thin plate)
+    const piecesMeasure = (pieces) => {
+      let v = 0;
+      for (const { mesh } of pieces) {
+        const P = mesh.positions;
+        let vol = 0, area = 0;
+        for (const f of mesh.faces)
+          for (let i = 1; i + 1 < f.v.length; i++) {
+            const a = P[f.v[0]], b = P[f.v[i]], c = P[f.v[i + 1]];
+            vol += vdot(a, vcross(b, c));
+            area += Math.hypot(...vcross(vsub(b, a), vsub(c, a))) / 2;
+          }
+        const r = Math.max(bounds(mesh).radius, 1e-9);
+        v += validate(mesh).closed ? Math.abs(vol) / 6 : area * r * 1e-3;
+      }
+      return v;
+    };
     let bladeBusy = false;
     const bladeCut = () => {
       const o = bladeObj();
-      const target = editing;
-      if (!o || !target || bladeBusy) return;
+      if (!o || bladeBusy) return;
+      const target = bladeCarrier(o);
+      if (!target) return void noteObj('blade: it stands on nothing to cut (lead it onto a model)');
       const F = o.origin.at, n = o.origin.up, u = o.bladeU;
       const plane = { point: [...F], n: vnormz(vcross(u, n)) };
       // how deep it goes: down through the whole object under its foot
@@ -10589,28 +10636,29 @@
           try {
             const m = materials[ui.paint.current];
             const pieces = bladeSplit(target, plane, { color: m.color, mat: m.name });
+            // the two sides: the smaller one goes (thrown away), the bigger one stays
+            const side = (p) => (vdot(vsub(bounds(p.mesh).center, plane.point), plane.n) >= 0 ? 'front' : 'back');
+            const front = pieces.filter((p) => side(p) === 'front'), back = pieces.filter((p) => side(p) === 'back');
+            const keep = !front.length || !back.length ? pieces : piecesMeasure(front) >= piecesMeasure(back) ? front : back;
             let made = [];
             asOneStep(() => {
               erase(target);
               history.push(() => has(target) || restore(target));
-              made = pieces.map((p) => {
+              made = keep.map((p) => {
                 const c = create(`${target.name.startsWith('prism-') ? 'prism' : target.name.replace(/-[a-z0-9]{4}$/, '')}-${shortId()}`, p.mesh);
                 const live1 = live(c) ?? c;
                 if (p.wire.length) live1.wire = p.wire;
+                if (target.group) live1.group = target.group;
                 return live1;
               });
             });
-            // on in the edit mode with the piece under the blade's foot (the first one else)
-            const under = made.find((p) => ggDown3(p.mesh, vadd(F, n.map((c) => c * blade.L)), n.map((c) => -c), blade.L * 2)) ?? made[0];
-            sawPts = [];
-            sel = emptySel();
-            editing = under;
-            if (bench) ((bench.origin = benchOrigin(editing)), bench.seen.push(editing.id));
-            blade.carrier = under.id;
-            blade.carrierMesh = under.mesh;
-            noteEdit(`blade: cut into ${made.length}; now editing ${editing.name} · . again cuts, 4: away`);
+            // the blade stays where it is, on what is left (the biggest piece)
+            const big = made.reduce((a, p) => (!a || piecesMeasure([p]) > piecesMeasure([a]) ? p : a), null);
+            blade.carrier = big?.id ?? null;
+            blade.carrierMesh = big?.mesh ?? null;
+            noteObj(`blade: cut, ${pieces.length - keep.length} piece${pieces.length - keep.length === 1 ? '' : 's'} thrown away · . cuts again, 4: away`);
           } catch (err) {
-            noteEdit(`blade: not cut (${err.message})`);
+            noteObj(`blade: not cut (${err.message})`);
           }
         }
         rebuild();
