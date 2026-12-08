@@ -589,6 +589,12 @@
     /* the keys in the middle: round, spread in a loose arc as a controller's face buttons (each placed by --x, --y in the cluster) */
     #gameHud { --strip: 18px; --stickW: clamp(110px, 30vmin, 170px); }
     #gameHud .mid { position: absolute; left: 50%; bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)) + var(--strip)); transform: translateX(-50%); width: 400px; height: 128px; }
+    /* driving: the top of a see-through steering wheel above the round keys (it turns with the wheel), so the mode is plain to see */
+    #gameHud .carwheel { display: none; position: absolute; left: 50%; bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)) + var(--strip) + 134px); width: 300px; height: 118px; transform: translateX(-50%); overflow: hidden; pointer-events: none; opacity: 0.5; }
+    body.car #gameHud .carwheel { display: block; }
+    #gameHud .carwheel svg { width: 300px; height: 300px; display: block; }
+    #gameHud .carwheel g { transition: transform 0.08s linear; }
+    @media (max-width: 780px) { #gameHud .carwheel { width: 190px; height: 76px; } #gameHud .carwheel svg { width: 190px; height: 190px; } }
     #gameHud .mid button[data-shift] { font-size: 11px; letter-spacing: 0; }
     #gameHud .mid button.vvkey { display: none; font-size: 13px; letter-spacing: 0; }
     body.vv #gameHud .mid button.vvkey { display: block; }
