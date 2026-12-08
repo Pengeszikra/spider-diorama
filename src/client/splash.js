@@ -1,8 +1,17 @@
 // The feed card (inline): the app's post opens Spider Paint, a daily post (made with /daily) opens its model in the viewer.
 // Kept light: no 3D here, the expanded post does that.
 import { requestExpandedMode } from '@devvit/web/client';
+import { version } from '../../package.json';
+
+// the app's version on the card (top right), as 3Draft shows it: YY.MM.DD.NNN
+const shown = (v) => {
+  const [yy, mm, packed] = String(v).split('.').map(Number);
+  const pad = (n, w) => String(n).padStart(w, '0');
+  return [yy, mm, packed].every(Number.isInteger) ? `${pad(yy, 2)}.${pad(mm, 2)}.${pad(Math.floor(packed / 1000), 2)}.${pad(packed % 1000, 3)}` : String(v);
+};
 
 const $ = (id) => document.getElementById(id);
+$('ver').textContent = `spider-diorama ${shown(version)}`;
 $('start').addEventListener('click', (e) => requestExpandedMode(e, 'game'));
 
 const start = async () => {

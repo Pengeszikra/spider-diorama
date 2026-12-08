@@ -18,3 +18,4 @@ h1 { margin: 0; font-size: clamp(22px, 5.5vw, 34px); line-height: 1.15; text-sha
 .start:active { background: #f2ead3; color: #101216; }
 .pic { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; image-rendering: auto; }
 @media (min-width: 720px) { .card { padding-bottom: clamp(20px, 6vh, 48px); } }
+.ver { position: fixed; top: 8px; right: 12px; z-index: 2; margin: 0; font-size: 11px; letter-spacing: 0.04em; color: #f2ead3cc; text-shadow: 0 1px 3px #000; pointer-events: none; }

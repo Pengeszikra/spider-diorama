@@ -33,5 +33,7 @@ const run = () => {
   if (process.argv.includes('--dry')) return;
   pkg.version = version;
   writeFileSync(pkgUrl, JSON.stringify(pkg, null, 2) + '\n');
+  // (the start screen's version; the build writes it again)
+  writeFileSync(new URL('../src/client/public/version.json', import.meta.url), `${JSON.stringify({ version, shown: displayVersion(version) })}\n`);
 };
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) run();

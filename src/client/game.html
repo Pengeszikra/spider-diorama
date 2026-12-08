@@ -599,11 +599,10 @@
     #ggGizmo .gg-line { fill: none; stroke: currentColor; stroke-width: 2.2; paint-order: stroke; filter: drop-shadow(0 0 1.5px rgba(0, 0, 0, 0.85)); }
     #ggGizmo .gg-dash { stroke-dasharray: 7 6; stroke-width: 1.8; }
     #ggGizmo .gg-fill, #ggGizmo .gg-dot { fill: currentColor; stroke: none; filter: drop-shadow(0 0 1.5px rgba(0, 0, 0, 0.85)); }
-    #ggGizmo .gg-size { pointer-events: all; cursor: ns-resize; }
-    #ggGizmo .gg-line.gg-size { fill: rgba(0, 0, 0, 0.01); }
-    #ggGizmo .gg-hit { fill: none; stroke: transparent; stroke-width: 26; pointer-events: stroke; cursor: grab; }
-    #ggGizmo .gg-hitc { fill: transparent; stroke: none; pointer-events: all; cursor: move; }
-    #ggGizmo .gg-h:hover .gg-line, #ggGizmo .gg-ring:hover { stroke-width: 3.2; }
+    #ggGizmo * { pointer-events: none; } /* (the view grabs the handles by nearness: see ggNearest) */
+    #ggGizmo .gg-hit, #ggGizmo .gg-hitc { display: none; }
+    #ggGizmo .hot .gg-line, #ggGizmo .gg-line.hot { stroke-width: 3.6; }
+    #ggGizmo .gg-dot.hot, #ggGizmo .gg-size.hot { transform-box: fill-box; transform-origin: center; transform: scale(1.35); }
     body.zen #ggGizmo { display: none !important; }
     #gameHud .swatches button.pip.on { background: color-mix(in srgb, currentColor 26%, transparent); }
     #gameHud .mid button { position: absolute; left: var(--x); top: var(--y); width: var(--d, 48px); height: var(--d, 48px); min-width: 0; padding: 0; border-radius: 50%; }

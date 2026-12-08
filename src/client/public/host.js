@@ -13,6 +13,17 @@
 // and in one Redis value.
 (() => {
   document.documentElement.classList.add('hosted'); // (Spider-Paint keeps its classic bars hidden until it is up)
+  // spider-diorama's version (version.json, written from package.json by the build) on the start screen, the planet choice
+  addEventListener('DOMContentLoaded', () => {
+    const el = document.createElement('div');
+    el.id = 'dioramaVer';
+    el.style.cssText = 'position:fixed;top:8px;right:12px;z-index:50;font:11px ui-monospace,monospace;letter-spacing:.04em;color:#f2ead3cc;text-shadow:0 1px 3px #000;pointer-events:none';
+    document.body.append(el);
+    const shown = () => (el.style.display = document.body.classList.contains('planet') ? '' : 'none');
+    new MutationObserver(shown).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+    shown();
+    fetch('version.json').then((r) => r.json()).then((d) => (el.textContent = `spider-diorama ${d.shown ?? d.version}`)).catch(() => el.remove());
+  });
   const pack = async (obj) => {
     const gz = new Blob([JSON.stringify(obj)]).stream().pipeThrough(new CompressionStream('gzip'));
     const bytes = new Uint8Array(await new Response(gz).arrayBuffer());
