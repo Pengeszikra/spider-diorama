@@ -1,7 +1,7 @@
-/* The feed card (the default inline entrypoint). The app's post: cover.webp fills the card, the words and the button sit at the
+/* The feed card (the default inline entrypoint). The app's post: the spider (spider.svg) in the middle of the card, the words and the button sit at the
    bottom on a dark gradient. A daily post: its turntable GIF instead of the cover (splash.js adds .pictured). */
 html, body { margin: 0; height: 100%; background: #101216; color: #f2ead3; font: 15px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
-.cover { position: fixed; inset: 0; background: #101216 url('cover.webp') center / cover no-repeat; }
+.cover { position: fixed; inset: 0; background: #101216 url('spider.svg') center 18% / auto min(56vh, 78vw) no-repeat; } /* the spider (the Spider Paint logo, animated) */
 .pictured .cover { display: none; }
 .card {
   position: relative; height: 100%; box-sizing: border-box;
