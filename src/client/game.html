@@ -569,7 +569,7 @@
     #gameHud { display: none; position: fixed; inset: 0; z-index: 6; pointer-events: none; color: var(--hudInk, #f2ead3); font: 600 13px var(--font-mono); letter-spacing: 0.06em; user-select: none; -webkit-user-select: none; }
     body.hud #gameHud { display: block; }
     /* the viewer (?view, a daily post): the HUD without its edit parts */
-    body.viewonly #gameHud :is([data-key="q"], [data-key="v"], [data-key="u"], .mid [data-key="m"], .mid [data-key="X"], .mid [data-key="H"], .mid .ggkey, .mid .vvkey, .mid .bladekey, .mid .cutkey, .pip, .swatches, .fold.side, .matedit, .etop, .etools) { display: none !important; }
+    body.viewonly #gameHud :is([data-key="q"], [data-key="v"], [data-key="u"], .mid [data-key="m"], .mid [data-key="X"], .mid [data-key="H"], .mid .ggkey, .mid .vvkey, .mid .bladekey, .pip, .swatches, .fold.side, .matedit, .etop, .etools) { display: none !important; }
     body.hud header.bar, body.hud #pad, body.hud #enterBtn, body.hud:not(.zen) #zenOff { display: none !important; }
     /* HUD: of the footer only its readout strip stays (objects, mode, live, the surface, the notes: saved, …), at the bottom edge */
     body.hud footer.console { display: block !important; position: fixed; inset: auto 0 0 0; height: 0; padding: 0; margin: 0; border: 0; background: none; overflow: visible; max-height: none; pointer-events: none; z-index: 7; }
@@ -593,9 +593,7 @@
     #gameHud .mid button.vvkey { display: none; font-size: 13px; letter-spacing: 0; }
     body.vv #gameHud .mid button.vvkey { display: block; }
     #gameHud .mid button.bladekey { font-size: 10px; letter-spacing: 0; }
-    #gameHud .mid button.cutkey { display: none; font-size: 11px; letter-spacing: 0; }
-    body.blading #gameHud .mid button.cutkey { display: block; }
-    body.blading #gameHud .mid button.bladekey { background: color-mix(in srgb, currentColor 26%, transparent); }
+    body.blading #gameHud .mid button.bladekey { background: color-mix(in srgb, currentColor 26%, transparent); font-size: 18px; }
     /* the swatches on the right: a few palette materials (the current one ringed); a tap paints, a double tap paints the whole model */
     #gameHud .swatches { position: absolute; right: max(12px, env(safe-area-inset-right, 0px)); top: 50%; transform: translateY(-62%); display: flex; flex-direction: column; gap: 8px; align-items: center; }
     #gameHud .swatches button { width: 34px; height: 34px; min-width: 0; padding: 0; border-radius: 50%; background: var(--c); }
@@ -635,7 +633,7 @@
       #gameHud .mid button[data-key='t'] { left: 90px; top: 4px; } #gameHud .mid button[data-key='Tab'] { left: 136px; top: 10px; }
       #gameHud .mid button[data-key='Escape'] { left: 0; top: 56px; } #gameHud .mid button[data-key='v'] { left: 46px; top: 50px; }
       #gameHud .mid button[data-key='0'] { left: 92px; top: 56px; } #gameHud .mid button[data-key=' '] { left: 136px; top: 62px; }
-      #gameHud .mid button[data-key='m'] { left: 46px; top: 106px; } #gameHud .mid button[data-key='X'] { left: 92px; top: 106px; font-size: 10px; } #gameHud .mid button[data-key='H'] { left: 138px; top: 106px; font-size: 10px; } #gameHud .mid button.ggkey { left: 0; top: 106px; } #gameHud .mid button.vvkey { left: 136px; top: -40px; } #gameHud .mid button.bladekey { left: 182px; top: 106px; } #gameHud .mid button.cutkey { left: 182px; top: 56px; }
+      #gameHud .mid button[data-key='m'] { left: 46px; top: 106px; } #gameHud .mid button[data-key='X'] { left: 92px; top: 106px; font-size: 10px; } #gameHud .mid button[data-key='H'] { left: 138px; top: 106px; font-size: 10px; } #gameHud .mid button.ggkey { left: 0; top: 106px; } #gameHud .mid button.vvkey { left: 136px; top: -40px; } #gameHud .mid button.bladekey { left: 182px; top: 106px; }
     }
     /* the bottom (sticks, round keys) folds down, the swatches fold to the right */
     #gameHud button.fold { position: absolute; min-width: 0; width: 44px; height: 22px; padding: 0; border-radius: 11px; font-size: 12px; opacity: 0.8; }
