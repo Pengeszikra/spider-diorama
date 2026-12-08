@@ -14,7 +14,7 @@ export const kindOf = async (postId: string | undefined): Promise<Kind | null> =
 
 /** The app's post: the door to Spider Paint. */
 export const createAppPost = async () => {
-  const post = await reddit.submitCustomPost({ title: 'Spider Diorama: build a little world in 3D' });
+  const post = await reddit.submitCustomPost({ title: 'Spider-Diorama: build a little world in 3D' });
   await redis.set(`post:${post.id}`, 'app');
   return post;
 };

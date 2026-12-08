@@ -10,7 +10,7 @@ triggers.post('/on-app-install', async (c) => {
   try {
     const input = await c.req.json<OnAppInstallRequest>();
     const post = await createAppPost();
-    return c.json<TriggerResponse>({ status: 'success', message: `Spider Diorama post ${post.id} in r/${context.subredditName} (trigger: ${input.type})` }, 200);
+    return c.json<TriggerResponse>({ status: 'success', message: `Spider-Diorama post ${post.id} in r/${context.subredditName} (trigger: ${input.type})` }, 200);
   } catch (error) {
     console.error(`Error creating post: ${error}`);
     return c.json<TriggerResponse>({ status: 'error', message: 'Failed to create the post' }, 400);

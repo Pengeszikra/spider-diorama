@@ -11,7 +11,7 @@ const shown = (v) => {
 };
 
 const $ = (id) => document.getElementById(id);
-$('ver').textContent = `spider-diorama ${shown(version)}`;
+$('ver').textContent = `Spider-Diorama ${shown(version)}`;
 $('start').addEventListener('click', (e) => requestExpandedMode(e, 'game'));
 
 const start = async () => {
@@ -23,7 +23,7 @@ const start = async () => {
         $('pic').hidden = false;
         document.body.classList.add('pictured');
       }
-      $('kicker').textContent = 'Spider Diorama · daily';
+      $('kicker').textContent = 'Spider-Diorama · daily';
       $('title').textContent = d.title || 'A model';
       $('text').textContent = `by u/${d.author ?? '?'} · ${d.objects ?? '?'} object${d.objects === 1 ? '' : 's'} · look round it in 3D`;
       $('start').textContent = 'View in 3D';

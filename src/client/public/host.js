@@ -22,7 +22,7 @@
     const shown = () => (el.style.display = document.body.classList.contains('planet') ? '' : 'none');
     new MutationObserver(shown).observe(document.body, { attributes: true, attributeFilter: ['class'] });
     shown();
-    fetch('version.json').then((r) => r.json()).then((d) => (el.textContent = `spider-diorama ${d.shown ?? d.version}`)).catch(() => el.remove());
+    fetch('version.json').then((r) => r.json()).then((d) => (el.textContent = `Spider-Diorama ${d.shown ?? d.version}`)).catch(() => el.remove());
   });
   const pack = async (obj) => {
     const gz = new Blob([JSON.stringify(obj)]).stream().pipeThrough(new CompressionStream('gzip'));
@@ -76,7 +76,7 @@
         hint: `post this model to the subreddit: a new post that shows it in a viewer (look round, no editing) · /daily <title> · ${NOTICE}`,
         free: true,
         run: async (arg, api) => {
-          if (api.viewOnly()) return 'daily: this post only shows a model; open Spider Diorama to build one';
+          if (api.viewOnly()) return 'daily: this post only shows a model; open Spider-Diorama to build one';
           let whole = false;
           if (!api.objects()) {
             // nothing made: the post shows the globe, its lands in random materials (its card: the whole globe turning)

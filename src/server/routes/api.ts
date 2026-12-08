@@ -41,7 +41,7 @@ api.post('/daily', async (c) => {
   const body = await c.req.json<{ title?: unknown; scene?: unknown; objects?: unknown; gif?: unknown }>().catch(() => ({}) as Record<string, unknown>);
   if (typeof body.scene !== 'string' || !body.scene) return c.json(fail('No scene to post'), 400);
   if (body.scene.length > MAX_SCENE) return c.json(fail(`The model is too big to post (${Math.round(body.scene.length / 1e6)} MB packed, at most ${MAX_SCENE / 1e6} MB)`), 413);
-  const name = typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 120) : 'A Spider Diorama model';
+  const name = typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 120) : 'A Spider-Diorama model';
   const objects = typeof body.objects === 'number' && Number.isFinite(body.objects) ? Math.max(0, Math.round(body.objects)) : 0;
   try {
     const title = `${name} · by u/${u}`;

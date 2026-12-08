@@ -3,6 +3,6 @@
 import('./main.mjs').catch((e) => {
   const p = document.createElement('pre');
   p.style.cssText = 'position:fixed;inset:auto 8px 8px 8px;z-index:99;background:#300;color:#fdd;padding:8px;white-space:pre-wrap;font:12px monospace';
-  p.textContent = `Spider Diorama could not start: ${e?.stack ?? e}`;
+  p.textContent = `Spider-Diorama could not start: ${e?.stack ?? e}`;
   document.body.append(p);
 });

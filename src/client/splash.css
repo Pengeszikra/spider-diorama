@@ -2,7 +2,11 @@
    bottom on a dark gradient. A daily post: its turntable GIF instead of the cover (splash.js adds .pictured). */
 html, body { margin: 0; height: 100%; background: #101216; color: #f2ead3; font: 15px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .cover { position: fixed; inset: 0; background: #101216 url('spider.svg') center 18% / auto min(56vh, 78vw) no-repeat; } /* the spider (the Spider Paint logo, animated) */
-.pictured .cover { display: none; }
+.pictured .cover, .pictured .thread { display: none; }
+/* the spider's thread from the top of the card down to the logo (the logo's own thread starts at its top edge: 18% of the free height down) */
+.thread { position: fixed; top: 0; left: 50%; width: calc(min(56vh, 78vw) * 3 / 512); height: calc(0.18 * (100vh - min(56vh, 78vw)) + 0.5px); transform: translateX(-50%); transform-origin: top; background: #3ee6f0; opacity: 0.7; animation: thread 0.4s ease-out both; }
+@keyframes thread { from { transform: translateX(-50%) scaleY(0); } }
+@media (prefers-reduced-motion: reduce) { .thread { animation: none; } }
 .card {
   position: relative; height: 100%; box-sizing: border-box;
   display: flex; flex-direction: column; justify-content: flex-end; align-items: flex-start; gap: 8px;
@@ -10,7 +14,7 @@ html, body { margin: 0; height: 100%; background: #101216; color: #f2ead3; font:
   background: linear-gradient(to bottom, transparent 40%, #10121699 65%, #101216eb 100%);
 }
 .card > * { max-width: min(640px, 100%); }
-.kicker { margin: 0; color: #ff922b; letter-spacing: 0.08em; text-transform: uppercase; font-size: 12px; text-shadow: 0 1px 2px #000a; }
+.kicker { margin: 0; color: #ff922b; letter-spacing: 0.08em; font-size: 12px; text-shadow: 0 1px 2px #000a; }
 h1 { margin: 0; font-size: clamp(22px, 5.5vw, 34px); line-height: 1.15; text-shadow: 0 2px 8px #000c; }
 .text { margin: 0; color: #d6cfbd; font-size: clamp(13px, 3.4vw, 15px); text-shadow: 0 1px 4px #000c; }
 .start { margin-top: 6px; padding: 10px 18px; border: 1px solid #f2ead3; border-radius: 999px; background: #10121680; color: #f2ead3; font: 600 15px ui-monospace, monospace; cursor: pointer; backdrop-filter: blur(4px); }
