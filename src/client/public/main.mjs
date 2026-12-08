@@ -8343,7 +8343,7 @@
             const mesh = { ...o.mesh, positions: o.mesh.positions.map((q) => turn(vsub(q, foot))) };
             parent.postMessage({ type: 'brush-place', name: o.name.replace(/-[a-z0-9]{4}$/, ''), mesh }, location.origin);
             noteEdit(`${o.name}: place it in the build`);
-          } else if (document.body.classList.contains('hud')) ggOn(o.members ?? o); // (the HUD: gg is the gizmo, on the model's origin)
+          } else if (document.body.classList.contains('hud')) ggOn(hitObj() ?? (o.members ? null : o)); // (the HUD: gg is the gizmo, on the chosen object alone)
           else placeGrabbed(o, g.point, g.normal);
         }
         else if (e.key === 'ArrowUp' || e.key === 'PageUp') bevelSegments(1);
@@ -9289,7 +9289,7 @@
     gameHudEl.id = 'gameHud';
     gameHudEl.innerHTML = `<div class="topright"><button type="button" class="zen" data-key="z" title="Z: zen (only the model)">zen</button><button type="button" class="enter" data-key="Enter">enter</button></div>
       <div class="stick l" aria-label="Move: forward, back, sideways (W A S D)"><i></i><b>W A S D</b></div>
-      <div class="mid"><button type="button" data-key="Escape" style="--x:0px;--y:66px">esc</button><button type="button" data-key="u" title="U: undo" style="--x:14px;--y:8px">U</button><button type="button" data-key="Tab" style="--x:64px;--y:40px">tab</button><button type="button" data-key="v" title="V: a spider bar (in the edit mode: lines of the sketch)" style="--x:114px;--y:80px">V</button><button type="button" data-key="q" title="the edit mode (Q): in, out" style="--x:122px;--y:6px;--d:52px">Q</button><button type="button" data-key="0" title="0: the orbit mode (round the middle of what is in front; in a star scene: the orbit)" style="--x:170px;--y:64px">0</button><button type="button" data-key="t" style="--x:186px;--y:8px">t</button><button type="button" data-key=" " style="--x:232px;--y:58px;--d:58px">spc</button><button type="button" data-key="m" title="M: a prism on the surface under the cross (into empty space: shot out)" style="--x:244px;--y:4px">M</button><button type="button" data-key="X" data-shift="1" title="Shift+X: delete (the object under the cross; in the edit mode the picked ones)" style="--x:298px;--y:40px">sh+X</button><button type="button" data-key="H" data-shift="1" title="Shift+H: a random human on the surface under the cross, with the gg gizmo" style="--x:350px;--y:22px">sh+H</button></div>
+      <div class="mid"><button type="button" data-key="Escape" style="--x:0px;--y:66px">esc</button><button type="button" data-key="u" title="U: undo" style="--x:14px;--y:8px">U</button><button type="button" data-key="Tab" style="--x:64px;--y:40px">tab</button><button type="button" data-key="v" title="V: a spider bar (in the edit mode: lines of the sketch)" style="--x:114px;--y:80px">V</button><button type="button" data-key="q" title="the edit mode (Q): in, out" style="--x:122px;--y:6px;--d:52px">Q</button><button type="button" data-key="0" title="0: the orbit mode (round the middle of what is in front; in a star scene: the orbit)" style="--x:170px;--y:64px">0</button><button type="button" data-key="t" style="--x:186px;--y:8px">t</button><button type="button" data-key=" " style="--x:232px;--y:58px;--d:58px">spc</button><button type="button" data-key="m" title="M: a prism on the surface under the cross (into empty space: shot out)" style="--x:244px;--y:4px">M</button><button type="button" data-key="X" data-shift="1" title="Shift+X: delete (the object under the cross; in the edit mode the picked ones)" style="--x:298px;--y:40px">sh+X</button><button type="button" data-key="H" data-shift="1" title="Shift+H: a random human on the surface under the cross, with the gg gizmo" style="--x:350px;--y:22px">sh+H</button><button type="button" class="ggkey" title="gg: the gizmo on the object under the cross (that object alone); again: off" style="--x:352px;--y:78px">gg</button></div>
       <div class="stick r" aria-label="Up, down and the roll (R F [ ])"><i></i><b>R F [ ]</b></div>
       <div class="swatches" aria-label="Materials: a tap paints the face, a double tap the whole model"></div>
       <button type="button" class="fold side" title="the materials: in, out">›</button>
@@ -9375,6 +9375,7 @@
     const hudEditShow = () => {
       hudModes();
       gameHudEl.classList.toggle('editing', Boolean(editing));
+      gameHudEl.querySelector('.mid .ggkey')?.classList.toggle('on', Boolean(gg));
       for (const b of gameHudEl.querySelectorAll('[data-tool]')) b.classList.toggle('on', b.dataset.tool === hudTool);
       for (const b of gameHudEl.querySelectorAll('[data-mode]')) b.classList.toggle('on', Boolean(editing) && ui.edit.mode === b.dataset.mode);
       for (const b of gameHudEl.querySelectorAll('[data-axis]')) b.classList.toggle('on', b.dataset.axis === hudAxis);
@@ -9716,8 +9717,9 @@
       ggGroupMemo = { meshes: ms.map((o) => o.mesh), obj: { id: 'gg', name: gg.name, mesh: merge(...ms.map((o) => o.mesh)), members: ms } };
       return ggGroupMemo.obj;
     };
-    // what the gizmo takes for a model: its group (a character, a Ctrl+G group) or itself
-    const ggTargetOf = (o) => (o?.group ? allObjects().filter((x) => x.group === o.group) : o ? [o] : []);
+    // what the gizmo takes when a model is chosen with gg (G G, the gg key, a double tap): that object alone, never its group (a
+    // human just put down with Shift+H gets it whole: that is handed over as a list)
+    const ggTargetOf = (o) => (o ? [o] : []);
     const rotAbout = (axis, a) => {
       const k = vnormz(axis);
       const cs = Math.cos(a);
@@ -9758,7 +9760,7 @@
       if (paintMode) hudPaintMode(false);
       const or = foot && normal ? { at: [...foot], up: vnormz(normal) } : originOf(members);
       ggSetOrigin(members, or.at, or.up);
-      const name = members[0].group ?? members[0].name ?? '';
+      const name = (members.length > 1 ? members[0].group : null) ?? members[0].name ?? ''; // (a whole human: its name; one object: its own)
       gg = { ids: members.map((o) => o.id), name, F: or.at, n: or.up, u: ggPerp(or.up, gg && gg.u) };
       ggGroupMemo = { meshes: [], obj: null };
       ggSvg.style.display = 'block';
@@ -10246,11 +10248,11 @@
         foot = s ? s.point : at;
         up = s ? s.normal : gg.n;
       }
-      if (ms.some((m) => m.modular)) return void (await ggHuman(foot, up));
+      if (ms.length > 1 && ms.every((m) => m.modular && m.group === ms[0].group)) return void (await ggHuman(foot, up)); // (a whole human: another random one)
       const F = gg.F;
       const turn = turnBetween(gg.n, up);
       const move = (q) => vadd(foot, turn(vsub(q, F)));
-      const group = ms[0].group ? `${ms[0].group.replace(/-[a-z0-9]{4}$/, '')}-${shortId()}` : null;
+      const group = ms.length > 1 && ms[0].group ? `${ms[0].group.replace(/-[a-z0-9]{4}$/, '')}-${shortId()}` : null; // (one object: a copy of its own)
       const copies = asOneStep(() =>
         ms.map((m) => {
           const c = create(`${m.name.replace(/-[a-z0-9]{4}$/, '')}-${shortId()}`, { ...m.mesh, positions: m.mesh.positions.map(move), faces: m.mesh.faces.map((f) => ({ ...f, v: [...f.v] })) });
@@ -10264,6 +10266,18 @@
       ggOn(copies, foot, up);
       redraw();
     };
+    // the round gg key: the gizmo on the object under the cross (alone); with the gizmo on: off
+    gameHudEl.querySelector('.mid .ggkey').addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (gg) return void (ggOff(), hudEditShow());
+      if (editing || viewOnly) return;
+      const o = hitObj();
+      if (!o) return void noteObj('gg: aim the cross at a model first');
+      if (xf) xfCancel();
+      ggOn([o]);
+      hudEditShow();
+    });
     // a double tap (a double click) on a model, with the HUD on, outside the edit mode: the gizmo on it, standing on the side
     // opposite the tapped point
     let ggTap = null;
