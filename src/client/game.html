@@ -568,7 +568,7 @@
     #gameHud { display: none; position: fixed; inset: 0; z-index: 6; pointer-events: none; color: var(--hudInk, #f2ead3); font: 600 13px var(--font-mono); letter-spacing: 0.06em; user-select: none; -webkit-user-select: none; }
     body.hud #gameHud { display: block; }
     /* the viewer (?view, a daily post): the HUD without its edit parts */
-    body.viewonly #gameHud :is([data-key="q"], [data-key="v"], [data-key="u"], .swatches, .fold.side, .matedit, .etop, .etools) { display: none !important; }
+    body.viewonly #gameHud :is([data-key="q"], [data-key="v"], [data-key="u"], .mid [data-key="m"], .mid [data-key="X"], .pip, .swatches, .fold.side, .matedit, .etop, .etools) { display: none !important; }
     body.hud header.bar, body.hud #pad, body.hud #enterBtn, body.hud:not(.zen) #zenOff { display: none !important; }
     /* HUD: of the footer only its readout strip stays (objects, mode, live, the surface, the notes: saved, …), at the bottom edge */
     body.hud footer.console { display: block !important; position: fixed; inset: auto 0 0 0; height: 0; padding: 0; margin: 0; border: 0; background: none; overflow: visible; max-height: none; pointer-events: none; z-index: 7; }
@@ -587,12 +587,25 @@
     #gameHud .topright { position: absolute; top: max(10px, env(safe-area-inset-top, 0px)); right: max(10px, env(safe-area-inset-right, 0px)); display: flex; gap: 8px; }
     /* the keys in the middle: round, spread in a loose arc as a controller's face buttons (each placed by --x, --y in the cluster) */
     #gameHud { --strip: 18px; --stickW: clamp(110px, 30vmin, 170px); }
-    #gameHud .mid { position: absolute; left: 50%; bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)) + var(--strip)); transform: translateX(-50%); width: 290px; height: 128px; }
+    #gameHud .mid { position: absolute; left: 50%; bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)) + var(--strip)); transform: translateX(-50%); width: 346px; height: 128px; }
+    #gameHud .mid button[data-shift] { font-size: 11px; letter-spacing: 0; }
     /* the swatches on the right: a few palette materials (the current one ringed); a tap paints, a double tap paints the whole model */
     #gameHud .swatches { position: absolute; right: max(12px, env(safe-area-inset-right, 0px)); top: 50%; transform: translateY(-62%); display: flex; flex-direction: column; gap: 8px; align-items: center; }
     #gameHud .swatches button { width: 34px; height: 34px; min-width: 0; padding: 0; border-radius: 50%; background: var(--c); }
     #gameHud .swatches button.on { background: var(--c); outline: 2px solid currentColor; outline-offset: 3px; }
-    #gameHud .swatches button.more { background: transparent; font-size: 12px; }
+    #gameHud .swatches button.more, #gameHud .swatches button.pip { background: transparent; font-size: 12px; display: grid; place-items: center; }
+    /* the gg gizmo (the HUD): drawn over the view in the HUD's ink with a dark rim; the handles catch the pointer, the rest lets it through */
+    #ggGizmo { position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 5; pointer-events: none; overflow: visible; color: var(--hudInk, #f2ead3); }
+    #ggGizmo .gg-line { fill: none; stroke: currentColor; stroke-width: 2.2; paint-order: stroke; filter: drop-shadow(0 0 1.5px rgba(0, 0, 0, 0.85)); }
+    #ggGizmo .gg-dash { stroke-dasharray: 7 6; stroke-width: 1.8; }
+    #ggGizmo .gg-fill, #ggGizmo .gg-dot { fill: currentColor; stroke: none; filter: drop-shadow(0 0 1.5px rgba(0, 0, 0, 0.85)); }
+    #ggGizmo .gg-size { pointer-events: all; cursor: ns-resize; }
+    #ggGizmo .gg-line.gg-size { fill: rgba(0, 0, 0, 0.01); }
+    #ggGizmo .gg-hit { fill: none; stroke: transparent; stroke-width: 26; pointer-events: stroke; cursor: grab; }
+    #ggGizmo .gg-hitc { fill: transparent; stroke: none; pointer-events: all; cursor: move; }
+    #ggGizmo .gg-h:hover .gg-line, #ggGizmo .gg-ring:hover { stroke-width: 3.2; }
+    body.zen #ggGizmo { display: none !important; }
+    #gameHud .swatches button.pip.on { background: color-mix(in srgb, currentColor 26%, transparent); }
     #gameHud .mid button { position: absolute; left: var(--x); top: var(--y); width: var(--d, 48px); height: var(--d, 48px); min-width: 0; padding: 0; border-radius: 50%; }
     #gameHud .toprow { position: absolute; left: max(10px, env(safe-area-inset-left, 0px)); top: max(10px, env(safe-area-inset-top, 0px)); display: flex; gap: 6px; align-items: center; }
     #gameHud .modes { display: flex; gap: 4px; }
@@ -610,17 +623,18 @@
     @media (max-width: 560px) {
       #gameHud { --stickW: clamp(84px, 24vw, 124px); }
       #gameHud .stick.l { left: 8px; } #gameHud .stick.r { right: 8px; }
-      #gameHud .mid { width: 176px; height: 104px; }
+      #gameHud .mid { width: 176px; height: 150px; }
       #gameHud .mid button { width: 40px !important; height: 40px !important; font-size: 11px; }
       #gameHud .mid button[data-key='u'] { left: 0; top: 4px; } #gameHud .mid button[data-key='q'] { left: 44px; top: 0; }
       #gameHud .mid button[data-key='t'] { left: 90px; top: 4px; } #gameHud .mid button[data-key='Tab'] { left: 136px; top: 10px; }
       #gameHud .mid button[data-key='Escape'] { left: 0; top: 56px; } #gameHud .mid button[data-key='v'] { left: 46px; top: 50px; }
       #gameHud .mid button[data-key='0'] { left: 92px; top: 56px; } #gameHud .mid button[data-key=' '] { left: 136px; top: 62px; }
+      #gameHud .mid button[data-key='m'] { left: 46px; top: 106px; } #gameHud .mid button[data-key='X'] { left: 92px; top: 106px; font-size: 10px; }
     }
     /* the bottom (sticks, round keys) folds down, the swatches fold to the right */
     #gameHud button.fold { position: absolute; min-width: 0; width: 44px; height: 22px; padding: 0; border-radius: 11px; font-size: 12px; opacity: 0.8; }
     #gameHud .fold.bot { left: 50%; transform: translateX(-50%); bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)) + var(--strip) + 136px); }
-    @media (max-width: 560px) { #gameHud .fold.bot { bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)) + var(--strip) + 112px); } }
+    @media (max-width: 560px) { #gameHud .fold.bot { bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)) + var(--strip) + 158px); } }
     #gameHud.botclosed .stick, #gameHud.botclosed .mid { display: none; }
     #gameHud.botclosed .fold.bot { bottom: calc(max(6px, env(safe-area-inset-bottom, 0px)) + var(--strip)); }
     #gameHud .fold.side { right: max(8px, env(safe-area-inset-right, 0px)); top: max(64px, calc(50% - 262px)); width: 22px; height: 40px; }

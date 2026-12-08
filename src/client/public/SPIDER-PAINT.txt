@@ -1,2 +1,2 @@
-Spider-Paint 26.12.7021
-from /home/claude/spider-paint
+Spider-Paint 26.12.8001
+from /home/claude/Spider-Paint
