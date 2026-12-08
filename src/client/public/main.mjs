@@ -4364,9 +4364,33 @@
     const vvCasts = new WeakMap(); // mesh -> its ray caster (the sketch's object)
     const vvPx = (p) => (gcam ? (gcam.ortho ? 1 : Math.max(1e-9, project(gcam, p).depth)) / gcam.k : 0.01); // one pixel there, in model units
     const vvSame = (a, b) => a.kind === b.kind && (a.kind === 'object' ? a.id === b.id : a.radius === b.radius && a.center.every((x, i) => x === b.center[i]));
+    // 7 in VV: straight lines (a stroke goes from where it was pressed to where the pointer is, laid on the surface under that line
+    // on the screen) or free hand again
+    const vvAt = (cam, q, carrier) => {
+      const ph = hit, pp = panelPointer;
+      hit = null;
+      panelPointer = q;
+      try {
+        return vvUnder(cam, carrier);
+      } finally {
+        hit = ph;
+        panelPointer = pp;
+      }
+    };
     vvHooks.sample = (cam) => {
       const d = vv.drawing;
       if (!d) return;
+      if (vv.straight && d.p0 && panelPointer) {
+        const a = d.p0, b = panelPointer;
+        const n = Math.max(1, Math.min(64, Math.round(Math.hypot(b.x - a.x, b.y - a.y) / 8)));
+        const pts = [d.start.point];
+        for (let k = 1; k <= n; k++) {
+          const u = vvAt(cam, { x: a.x + ((b.x - a.x) * k) / n, y: a.y + ((b.y - a.y) * k) / n }, d.carrier);
+          if (u) pts.push(u.point);
+        }
+        d.pts = pts;
+        return;
+      }
       const u = vvUnder(cam, d.carrier);
       if (!u) return;
       const last = d.pts[d.pts.length - 1];
@@ -4568,7 +4592,7 @@
       e.stopImmediatePropagation();
       e.preventDefault();
       stage.setPointerCapture(e.pointerId);
-      vv.drawing = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), carrier: u.carrier, start: u, pts: [u.point] };
+      vv.drawing = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), carrier: u.carrier, start: u, pts: [u.point], p0: panelPointer ? { ...panelPointer } : null };
       redraw();
     }, true);
     stage.addEventListener('pointermove', (e) => {
@@ -4603,6 +4627,19 @@
       if (!vv.on || findHooks.open() || editing || e.repeat) return;
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.key === 'Enter' && vv.preview) return void (e.preventDefault(), e.stopImmediatePropagation(), vvCommit());
+      if (e.key === '7' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        vv.straight = !vv.straight;
+        sceneNote(vv.straight ? 'VV: straight lines (7: free hand)' : 'VV: free hand (7: straight lines)');
+        return void redraw();
+      }
+      if ((e.key === 't' || e.key === 'T') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        // T in VV: a caption (text) where the cross is, as Y does (Shift+Enter in the box: a new line)
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return void startTextHere();
+      }
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -8205,11 +8242,22 @@
     let textJob = null;
     const askText = (job) => {
       textJob = job;
-      textBox.placeholder = job.lathe ? 'segments: 4 or more (Enter again = 7)' : 'text (Enter: make it, Esc: cancel)';
+      textBox.placeholder = job.lathe ? 'segments: 4 or more (Enter again = 7)' : 'text (Enter: make it, Shift+Enter: a new line, Esc: cancel)';
       textBox.value = job.text;
       textBox.hidden = false;
+      textFit();
       textBox.focus();
       textBox.select();
+    };
+    // the box grows with its lines (Shift+Enter)
+    const textFit = () => {
+      textBox.rows = Math.min(8, Math.max(1, textBox.value.split('\n').length));
+    };
+    textBox.addEventListener('input', textFit);
+    // the words as a text model: line under line (Shift+Enter in the box), each line 1.6 letter heights below the one before
+    const textLines = (text, frame, style) => {
+      const parts = String(text).split('\n').map((line, i) => (line.trim() ? textMesh(line, { ...frame, origin: frame.origin.map((c, k) => c - frame.up[k] * frame.height * 1.6 * i) }, style) : null)).filter(Boolean);
+      return parts.length === 1 ? parts[0] : merge(...parts);
     };
     const closeText = () => {
       textJob = null;
@@ -8225,7 +8273,8 @@
     };
     const putText = () => {
       const job = textJob;
-      const text = textBox.value.trim();
+      const raw = textBox.value.replace(/[ \t]+$/gm, '').replace(/^\n+|\n+$/g, ''); // (the lines kept, their trailing spaces and the empty ends gone)
+      const text = raw.trim() ? raw : '';
       closeText();
       if (job?.lathe) {
         const n = text === '' ? 7 : Number(text);
@@ -8237,11 +8286,11 @@
       if (job.fix) {
         const o = live(job.fix) ?? job.fix;
         const before = { mesh: o.mesh, text: o.text };
-        change(o, textMesh(text, o.textFrame, { mat: m.name, color: m.color }));
+        change(o, textLines(text, o.textFrame, { mat: m.name, color: m.color }));
         o.text = text;
         history.push(() => has(o) && (change(o, before.mesh), (o.text = before.text)));
       } else {
-        const made = create(`text-${shortId()}`, textMesh(text, job.frame, { mat: m.name, color: m.color }));
+        const made = create(`text-${shortId()}`, textLines(text, job.frame, { mat: m.name, color: m.color }));
         Object.assign(live(made) ?? made, { text, textFrame: job.frame });
       }
       redraw();
@@ -8288,7 +8337,7 @@
     };
     textBox.addEventListener('keydown', (e) => {
       e.stopPropagation(); // typing words is not a command
-      if (e.key === 'Enter') putText();
+      if (e.key === 'Enter' && !e.shiftKey) (e.preventDefault(), putText()); // (Shift+Enter: a new line, as the box does)
       else if (e.key === 'Escape') closeText();
     });
     const editKey = (e) => {
@@ -9391,6 +9440,7 @@
       else if (orbit && space()) m('0', '#69db7c', 'orbit');
       if (locked) m('T', '#3bc9db', 'target');
       if (vv.on) m('VV', '#ff922b', 'vector sketch');
+      if (vv.on) m(vv.straight ? '7 /' : '7 ~', '#ffc078', vv.straight ? 'straight lines (7: free hand)' : 'free hand (7: straight lines)');
       if (editing) {
         const em = { vertex: ['1', '#74c0fc', 'points'], edge: ['2', '#74c0fc', 'lines'], face: ['3', '#74c0fc', 'faces'], saw: ['4', '#ffa94d', 'saw'], draw: ['5', '#ffd43b', 'sketch'], lathe: ['6', '#e599f7', 'lathe'] }[ui.edit.mode];
         if (em) m(...em);
