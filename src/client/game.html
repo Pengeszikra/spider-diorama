@@ -598,6 +598,28 @@
     #gameHud .swatches { position: absolute; right: max(12px, env(safe-area-inset-right, 0px)); top: 50%; transform: translateY(-62%); display: flex; flex-direction: column; gap: 8px; align-items: center; }
     #gameHud .swatches button { width: 34px; height: 34px; min-width: 0; padding: 0; border-radius: 50%; background: var(--c); }
     #gameHud .swatches button.on { background: var(--c); outline: 2px solid currentColor; outline-offset: 3px; }
+    /* a short view: the swatches smaller and from the top, clear of the Shift+X over the right stick */
+    @media (max-height: 820px) {
+      #gameHud .swatches { top: 96px; transform: none; gap: 4px; }
+      #gameHud .swatches button { width: 26px; height: 26px; }
+      #gameHud .fold.side { top: 62px !important; height: 30px; }
+      #gameHud .matedit { top: 96px; transform: none; max-height: calc(100dvh - 120px); }
+    }
+    /* a very narrow frame (a Reddit post's mobile view is ~325 px): smaller round keys and sticks, so they still fit side by side */
+    @media (max-width: 380px) {
+      body.hud #gameHud { --stickW: 74px; }
+      body.hud #gameHud .mid { width: 158px !important; height: 128px !important; }
+      body.hud #gameHud .mid button { width: 35px !important; height: 35px !important; font-size: 10px !important; }
+      body.hud #gameHud .mid button[data-key='q'], body.hud #gameHud .mid button[data-key='Escape'], body.hud #gameHud .mid button.ggkey { left: 0 !important; }
+      body.hud #gameHud .mid button[data-key='t'], body.hud #gameHud .mid button[data-key='v'], body.hud #gameHud .mid button[data-key='H'] { left: 41px !important; }
+      body.hud #gameHud .mid button[data-key='Tab'], body.hud #gameHud .mid button[data-key=' '], body.hud #gameHud .mid button.bladekey { left: 82px !important; }
+      body.hud #gameHud .mid button[data-key='0'], body.hud #gameHud .mid button[data-key='m'], body.hud #gameHud .mid button.vvkey { left: 123px !important; }
+      body.hud #gameHud .mid button[data-key='q'], body.hud #gameHud .mid button[data-key='t'], body.hud #gameHud .mid button[data-key='Tab'], body.hud #gameHud .mid button[data-key='0'] { top: 0 !important; }
+      body.hud #gameHud .mid button[data-key='Escape'], body.hud #gameHud .mid button[data-key='v'], body.hud #gameHud .mid button[data-key=' '], body.hud #gameHud .mid button[data-key='m'] { top: 45px !important; }
+      body.hud #gameHud .mid button.ggkey, body.hud #gameHud .mid button[data-key='H'], body.hud #gameHud .mid button.bladekey, body.hud #gameHud .mid button.vvkey { top: 90px !important; }
+      body.hud #gameHud .fold.bot { bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)) + var(--strip) + 134px) !important; }
+      body.hud #gameHud .ukey, body.hud #gameHud .xkey { width: 38px; height: 38px; }
+    }
     #gameHud .swatches button.more, #gameHud .swatches button.pip { background: transparent; font-size: 12px; display: grid; place-items: center; }
     /* the gg gizmo (the HUD): drawn over the view in the HUD's ink with a dark rim; the handles catch the pointer, the rest lets it through */
     #ggGizmo { position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 5; pointer-events: none; overflow: visible; color: var(--hudInk, #f2ead3); }
@@ -630,8 +652,9 @@
     body.hud #flight { top: calc(max(10px, env(safe-area-inset-top, 0px)) + 52px); } /* (under the HUD's Enter) */
     body.hud #hud { top: calc(max(10px, env(safe-area-inset-top, 0px)) + 34px) !important; width: min(44%, 220px) !important; } /* (under the modes, top left) */
     body.hud #flight { right: calc(max(10px, env(safe-area-inset-right, 0px)) + 34px) !important; } /* (clear of the swatches' fold) */
-    /* a phone: smaller sticks, the round keys closer, still between them */
-    @media (max-width: 560px) {
+    /* a phone (or a narrow window: a Reddit post's own frame is ~625 px wide even on a desktop): smaller sticks, the round keys closer,
+       still between them */
+    @media (max-width: 780px) {
       #gameHud { --stickW: clamp(84px, 24vw, 124px); }
       #gameHud .stick.l { left: 8px; } #gameHud .stick.r { right: 8px; }
       #gameHud .mid { width: 176px; height: 150px; }
@@ -646,7 +669,7 @@
     /* the bottom (sticks, round keys) folds down, the swatches fold to the right */
     #gameHud button.fold { position: absolute; min-width: 0; width: 44px; height: 22px; padding: 0; border-radius: 11px; font-size: 12px; opacity: 0.8; }
     #gameHud .fold.bot { left: 50%; transform: translateX(-50%); bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)) + var(--strip) + 136px); }
-    @media (max-width: 560px) { #gameHud .fold.bot { bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)) + var(--strip) + 158px); } }
+    @media (max-width: 780px) { #gameHud .fold.bot { bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)) + var(--strip) + 158px); } }
     #gameHud.botclosed .stick, #gameHud.botclosed .mid { display: none; }
     #gameHud.botclosed .fold.bot { bottom: calc(max(6px, env(safe-area-inset-bottom, 0px)) + var(--strip)); }
     #gameHud .fold.side { right: max(8px, env(safe-area-inset-right, 0px)); top: max(64px, calc(50% - 262px)); width: 22px; height: 40px; }

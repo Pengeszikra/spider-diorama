@@ -560,10 +560,33 @@
       }
       return best;
     };
+    // the ground under the car on any surface (a planet: round the globe, under the disc's rim…): along its own down from a little
+    // above it; on a level world the quick grid (groundAt), else the scene's faces
+    const carGround = (p, up) => {
+      if (up[1] > 0.999) {
+        const g = groundAt(p[0], p[1] + CAR_STEP, p[2]);
+        if (g !== null && p[1] - g < CAR_STEP * 3) return { point: [p[0], g, p[2]], normal: [0, 1, 0] };
+      }
+      const mesh = pickTarget().mesh;
+      if (!mesh.faces.length) return null;
+      const h = ggDown3(mesh, p.map((c, i) => c + up[i] * CAR_STEP), up.map((c) => -c), CAR_STEP * 3);
+      return h && { point: h.point, normal: h.normal };
+    };
     const startCar = () => {
       const eye = eyeNow();
-      const g = groundAt(eye[0], eye[1], eye[2]) ?? groundAt(eye[0], eye[1] + 1e4, eye[2]);
-      car = { p: [eye[0], g ?? eye[1] - CAR_EYE, eye[2]], heading: yaw, v: 0, steer: 0, throttle: 0, steerAt: 0, touchHold: false, lookYaw: 0, lookPitch: CAR_LOOK_PITCH };
+      // on the surface the cross is on (a planet in view), facing the way the camera looks along it; else under the eye
+      // (no cross on a surface: where the view's middle meets the scene)
+      const ahead = !hit && gcam && scene.faces.length ? ggDown3(pickTarget().mesh, gcam.eye, gcam.f, 1e7) : null;
+      const at = hit && scene.faces[hit.face] ? { point: hit.point, normal: hit.normal } : ahead;
+      if (at) {
+        const up = vnormz(at.normal);
+        const f0 = gcam ? gcam.f : [Math.sin(yaw), 0, -Math.cos(yaw)];
+        const f = ggPerp(up, f0);
+        car = { p: [...at.point], up, f, heading: yaw, v: 0, steer: 0, throttle: 0, steerAt: 0, touchHold: false, lookYaw: 0, lookPitch: CAR_LOOK_PITCH };
+      } else {
+        const g = groundAt(eye[0], eye[1], eye[2]) ?? groundAt(eye[0], eye[1] + 1e4, eye[2]);
+        car = { p: [eye[0], g ?? eye[1] - CAR_EYE, eye[2]], up: [0, 1, 0], f: [Math.sin(yaw), 0, -Math.cos(yaw)], heading: yaw, v: 0, steer: 0, throttle: 0, steerAt: 0, touchHold: false, lookYaw: 0, lookPitch: CAR_LOOK_PITCH };
+      }
       fly = true;
       travel = null;
       locked = null;
@@ -593,10 +616,23 @@
       driveText.innerHTML = `${Math.round(st * CAR_STEER * 57.3)}°<br>${th < 0 ? `<span class="brake">${rev ? 'reverse' : 'brake'} ${Math.round(-th * 100)}%</span>` : `${Math.round(th * 100)}%`}`;
     };
     const placeCarCamera = () => {
-      yaw = car.heading + car.lookYaw;
-      pitch = car.lookPitch;
+      // the view from the car's own frame (its up: the surface's normal), so round a planet the horizon tilts with it (the roll)
+      const U = car.up ?? [0, 1, 0];
+      const F0 = car.f ?? [Math.sin(car.heading), 0, -Math.cos(car.heading)];
+      const F1 = rotAbout(U, -car.lookYaw)(F0);
+      const lp = car.lookPitch + (car.dip ?? 0) * 0.9;
+      const D = vnormz(F1.map((c, i) => c * Math.cos(lp) - U[i] * Math.sin(lp)));
+      if (Math.abs(D[1]) < 0.999) yaw = Math.atan2(D[0], -D[2]);
+      pitch = Math.asin(Math.max(-1, Math.min(1, -D[1])));
+      // the roll that turns the picture's up onto the car's up: measured on the camera itself (its screen up and right unrolled),
+      // and checked (the sign is the one whose camera really has that up)
+      const Uo = vnormz(vsub(U, D.map((c) => c * vdot(U, D))));
+      const cam0 = makeCamera(orbitView({ yaw, pitch, roll: 0 }), nothing, 100, { center: [0, 0, 0], radius: 1, dist: FLY_DIST });
+      const a = Math.atan2(vdot(Uo, cam0.r), vdot(Uo, cam0.u));
+      const camA = makeCamera(orbitView({ yaw, pitch, roll: a }), nothing, 100, { center: [0, 0, 0], radius: 1, dist: FLY_DIST });
+      roll = vdot(camA.u, Uo) > 0.99 ? a : -a;
       const f = makeCamera(orbit_({ yaw, pitch }), nothing, 100, { center: [0, 0, 0], radius: 1, dist: FLY_DIST }).f;
-      const eye = [car.p[0], car.p[1] + CAR_EYE, car.p[2]];
+      const eye = car.p.map((c, i) => c + U[i] * CAR_EYE);
       fit.center = eye.map((c, i) => c + f[i] * FLY_DIST);
       fit.dist = FLY_DIST;
       backoff = 1;
@@ -674,13 +710,37 @@
       // the faster, the less the wheels turn for the same wheel position: never more than CAR_GRIP sideways (v² / R), so a fast car
       // does not spin round; slow, the full CAR_STEER
       const lock = Math.min(CAR_STEER, Math.atan((CAR_GRIP * CAR_BASE) / Math.max(1e-6, car.v * car.v)));
-      car.heading += (car.v / CAR_BASE) * Math.tan(car.steer * lock) * dt;
-      const fwd = [Math.sin(car.heading), 0, -Math.cos(car.heading)];
-      const nx = car.p[0] + fwd[0] * car.v * dt, nz = car.p[2] + fwd[2] * car.v * dt;
-      const g = groundAt(nx, car.p[1] + CAR_STEP, nz);
-      car.p = [nx, g ?? car.p[1], nz];
+      const dh = (car.v / CAR_BASE) * Math.tan(car.steer * lock) * dt;
+      car.heading += dh;
+      // on any surface: forward turns round the car's up, the car goes along it, then stands on the ground found under it, its up
+      // easing to the ground's normal (round a ball it keeps turning, so it drives round the planet; on the water as well)
+      let U = car.up ?? [0, 1, 0];
+      let F = rotAbout(U, -dh)(car.f ?? [Math.sin(car.heading - dh), 0, -Math.cos(car.heading - dh)]);
+      const np = car.p.map((c, i) => c + F[i] * car.v * dt - U[i] * (car.fall ?? 0) * dt);
+      const g = carGround(np, U);
+      if (g) {
+        car.p = g.point;
+        car.fall = 0;
+        U = vnormz(U.map((c, i) => c + (g.normal[i] - c) * Math.min(1, dt * 12)));
+      } else ((car.p = np), (car.fall = Math.min(40, (car.fall ?? 0) + 9.8 * dt))); // (off every surface: it falls, along its own down)
+      F = ggPerp(U, F);
+      car.up = U;
+      car.f = F;
+      // a small planet: its horizon dips (from 1.3 m over a 21 m ball by ~27°); how much the ground ahead curves away gives its radius,
+      // and the view looks down by that much, so the road stays in the picture
+      const L = 6;
+      const ahead = g && carGround(car.p.map((c, i) => c + F[i] * L), U);
+      let dip = 0;
+      if (ahead) {
+        const th = Math.acos(Math.max(-1, Math.min(1, vdot(ahead.normal, U))));
+        if (th > 0.02) {
+          const R = Math.hypot(...vsub(ahead.point, car.p)) / (2 * Math.sin(th / 2));
+          dip = Math.acos(Math.min(1, R / (R + CAR_EYE)));
+        }
+      }
+      car.dip = (car.dip ?? 0) + (dip - (car.dip ?? 0)) * Math.min(1, dt * 4);
       placeCarCamera();
-      if (car.v || car.steer || t || carKeys.size || car.lookYaw || car.lookPitch !== CAR_LOOK_PITCH) redraw();
+      if (car.v || car.steer || t || carKeys.size || car.fall || car.lookYaw || car.lookPitch !== CAR_LOOK_PITCH) redraw();
     };
     // the keys (capture phase: while driving they are the car's, not the scene's)
     const carKey = (down) => (e) => {
@@ -9605,8 +9665,9 @@
       hudPaintMode(false);
     }, true);
     const hudSwatches = () => {
-      const shown = materials.slice(0, 7).map((m, i) => i);
-      if (ui.paint.current >= 7 && materials[ui.paint.current]) shown.push(ui.paint.current);
+      const few = innerHeight < 700 ? 4 : 7; // (a short view: fewer swatches, the rest under …)
+      const shown = materials.slice(0, few).map((m, i) => i);
+      if (ui.paint.current >= few && materials[ui.paint.current]) shown.push(ui.paint.current);
       const sig = shown.map((i) => `${i}:${materials[i].name}:${materials[i].color}`).join('|') + `#${ui.paint.current}`;
       if (sig === swatchSig) return;
       swatchSig = sig;
