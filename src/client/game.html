@@ -639,6 +639,14 @@
     #ggGizmo .hot .gg-line, #ggGizmo .gg-line.hot { stroke-width: 3.6; }
     #ggGizmo .gg-dot.hot, #ggGizmo .gg-size.hot { transform-box: fill-box; transform-origin: center; transform: scale(1.35); }
     body.zen #ggGizmo { display: none !important; }
+    #vvHeight { position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 5; pointer-events: none; overflow: visible; color: #3ee6f0; display: none; }
+    #vvHeight * { pointer-events: none; }
+    #vvHeight .gg-line { fill: none; stroke: currentColor; stroke-width: 2; filter: drop-shadow(0 0 1.5px rgba(0, 0, 0, 0.85)); }
+    #vvHeight .gg-dash { stroke-dasharray: 6 5; }
+    #vvHeight .gg-fill { fill: currentColor; filter: drop-shadow(0 0 1.5px rgba(0, 0, 0, 0.85)); }
+    #vvHeight .vh-knob { fill: rgba(16, 18, 22, 0.55); stroke: currentColor; stroke-width: 2.6; filter: drop-shadow(0 0 1.5px rgba(0, 0, 0, 0.85)); }
+    #vvHeight .vh-knob.hot { stroke-width: 4; }
+    #vvHeight .vh-label { fill: currentColor; font: 600 13px ui-monospace, monospace; paint-order: stroke; stroke: rgba(0, 0, 0, 0.7); stroke-width: 3px; }
     #gameHud .swatches button.pip.on { background: color-mix(in srgb, currentColor 26%, transparent); }
     #gameHud .mid button { position: absolute; left: var(--x); top: var(--y); width: var(--d, 48px); height: var(--d, 48px); min-width: 0; padding: 0; border-radius: 50%; }
     #gameHud .toprow { position: absolute; left: max(10px, env(safe-area-inset-left, 0px)); top: max(10px, env(safe-area-inset-top, 0px)); display: flex; gap: 6px; align-items: center; }
